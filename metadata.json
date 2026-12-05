@@ -1,0 +1,6 @@
+{
+  "name": "AURIX",
+  "description": "AURIX — Music without limits. Minimalist monochrome music streaming, real-time synchronized Jam Rooms, timestamped lyrics, and Gemini AI discovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,706 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Copy,
+  Flag,
+  LogOut,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  Send,
+  SkipForward,
+  ThumbsUp,
+  Trash2,
+  UserMinus,
+  Users,
+} from 'lucide-react';
+import { usePlayer } from '../context/PlayerContext';
+import { aurixApi } from '../services/api';
+import { jamSyncService, type JamSyncSnapshot } from '../services/jamSyncService';
+import { useAurixStore } from '../store/useAurixStore';
+import { formatDuration } from '../utils/audioSync';
+import { Artwork } from '../components/common/Artwork';
+
+const REACTIONS = ['♫', '✦', '◎', '▲'];
+
+export const JamPage: React.FC = () => {
+  const { user, guestId, tracks, jamRooms, friends, bootstrap, pushToast } = useAurixStore();
+  const { currentTime, duration, isPlaying } = usePlayer();
+
+  const [jamSnap, setJamSnap] = useState<JamSyncSnapshot>(() => jamSyncService.getSnapshot());
+  const [roomName, setRoomName] = useState('');
+  const [isPublic, setIsPublic] = useState(true);
+  const [allowControls, setAllowControls] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [chatInput, setChatInput] = useState('');
+  const [queueTrackId, setQueueTrackId] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const actorId = user?.id || guestId;
+  const actorName = user?.displayName || 'Guest Listener';
+  const actorUsername = user?.username || guestId;
+  const actorAvatar =
+    user?.avatarUrl || '/src/assets/images/album_nocturne_glass_1796450253769.jpg';
+
+  useEffect(() => {
+    return jamSyncService.subscribe(setJamSnap);
+  }, []);
+
+  const joinRoomById = (roomId: string) => {
+    jamSyncService.connectToRoom({
+      roomId,
+      userId: actorId,
+      displayName: actorName,
+      username: actorUsername,
+      avatarUrl: actorAvatar,
+    });
+  };
+
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roomName.trim()) return;
+    setCreating(true);
+    try {
+      const res = await aurixApi.createJamRoom({
+        name: roomName.trim(),
+        isPublic,
+        allowParticipantControls: allowControls,
+        initialTrackId: tracks[0]?.id,
+        guestId: actorId,
+        guestName: actorName,
+      });
+      setRoomName('');
+      await bootstrap();
+      joinRoomById(res.room.id);
+      pushToast(`Created Jam Room "${res.room.name}" (${res.room.roomCode})`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Unable to create Jam Room', 'error');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleJoinByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinCode.trim()) return;
+    try {
+      const res = await aurixApi.findJamRoomByCode(joinCode.trim());
+      setJoinCode('');
+      joinRoomById(res.room.id);
+      pushToast(`Joined "${res.room.name}"`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Room code not found', 'error');
+    }
+  };
+
+  const activeRoom = jamSnap.room;
+
+  if (!activeRoom) {
+    return (
+      <div className="space-y-10 pb-8">
+        <div>
+          <p className="text-xs text-[#A0A0A0] tracking-wide">AURIX JAM</p>
+          <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5] mt-1">
+            Jam with Friends
+          </h1>
+          <p className="text-sm text-[#A0A0A0] mt-1 max-w-2xl">
+            Real-time synchronized listening rooms powered by WebSockets and server-authoritative timestamps. All participants listen to authorized streams in sync.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Create Jam Room */}
+          <form
+            onSubmit={handleCreateRoom}
+            className="lg:col-span-7 liquid-glass rounded-2xl p-6 space-y-4"
+          >
+            <h2 className="text-base font-semibold text-[#F5F5F5]">Create a Jam Room</h2>
+            <div>
+              <label htmlFor="jam-room-name" className="block text-xs text-[#A0A0A0] mb-1.5">
+                Room name
+              </label>
+              <input
+                id="jam-room-name"
+                type="text"
+                required
+                minLength={2}
+                value={roomName}
+                onChange={(e) => setRoomName(e.target.value)}
+                placeholder="Midnight Minimal Session"
+                className="w-full rounded-xl bg-[#111111] border border-white/10 px-3.5 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-5 text-xs text-[#A0A0A0]">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isPublic}
+                  onChange={(e) => setIsPublic(e.target.checked)}
+                  className="accent-white"
+                />
+                <span>Public room (discoverable in Search)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowControls}
+                  onChange={(e) => setAllowControls(e.target.checked)}
+                  className="accent-white"
+                />
+                <span>Allow participants to control playback</span>
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={creating || !roomName.trim()}
+              className="px-5 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-40"
+            >
+              {creating ? 'Opening Room…' : 'Create Jam Room'}
+            </button>
+          </form>
+
+          {/* Join by Code */}
+          <form
+            onSubmit={handleJoinByCode}
+            className="lg:col-span-5 bg-[#111111] border border-white/10 rounded-2xl p-6 flex flex-col justify-between space-y-4"
+          >
+            <div className="space-y-3">
+              <h2 className="text-base font-semibold text-[#F5F5F5]">Join with Room Code</h2>
+              <p className="text-xs text-[#A0A0A0]">
+                Enter an invitation code (for example, AURX-01) to join an existing synchronized room.
+              </p>
+              <div>
+                <label htmlFor="jam-join-code" className="block text-xs text-[#A0A0A0] mb-1.5">
+                  Room code
+                </label>
+                <input
+                  id="jam-join-code"
+                  type="text"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                  placeholder="AURX-01"
+                  className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2.5 text-sm font-mono-tabular text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={!joinCode.trim()}
+              className="w-full py-2.5 rounded-xl bg-[#171717] border border-white/15 text-xs font-semibold text-[#F5F5F5] hover:bg-[#202020] disabled:opacity-40"
+            >
+              Join Room
+            </button>
+          </form>
+        </div>
+
+        {/* Public Active Jam Rooms */}
+        <section>
+          <div className="flex items-baseline justify-between mb-4">
+            <h2 className="text-base font-semibold text-[#F5F5F5]">Active Public Rooms</h2>
+            <span className="text-xs font-mono-tabular text-[#666666]">
+              {jamRooms.length} live
+            </span>
+          </div>
+          {jamRooms.length === 0 ? (
+            <div className="p-8 rounded-2xl bg-[#111111] border border-white/10 text-center">
+              <p className="text-sm text-[#F5F5F5]">No active public Jam Rooms right now.</p>
+              <p className="text-xs text-[#A0A0A0] mt-1">Create one above to start listening together.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {jamRooms.map((room) => {
+                const currentTrack = tracks.find((t) => t.id === room.playback.currentTrackId);
+                return (
+                  <div
+                    key={room.id}
+                    className="p-5 rounded-2xl bg-[#111111] border border-white/10 flex flex-col justify-between gap-4"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs font-mono-tabular text-[#666666]">
+                        <span>{room.roomCode}</span>
+                        <span>{room.participants.length} participants</span>
+                      </div>
+                      <h3 className="mt-2 text-base font-semibold text-[#F5F5F5] truncate">
+                        {room.name}
+                      </h3>
+                      <p className="text-xs text-[#A0A0A0] mt-0.5 truncate">
+                        Hosted by {room.hostName}
+                      </p>
+                      {currentTrack && (
+                        <div className="mt-3 flex items-center gap-2.5 p-2 rounded-xl bg-[#171717]">
+                          <Artwork src={currentTrack.coverUrl} alt={currentTrack.title} className="w-9 h-9" rounded="md" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[#F5F5F5] truncate">
+                              {currentTrack.title}
+                            </p>
+                            <p className="text-[11px] text-[#666666] truncate">
+                              {currentTrack.artistName}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => joinRoomById(room.id)}
+                      className="w-full py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white transition-colors"
+                    >
+                      Join Room
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  // LIVE JAM ROOM VIEW
+  const isHost = activeRoom.hostId === actorId;
+  const canControl = isHost || activeRoom.allowParticipantControls;
+  const currentTrack = tracks.find((t) => t.id === activeRoom.playback.currentTrackId) || null;
+
+  const handleCopyInvite = async () => {
+    const inviteUrl = `${window.location.origin}/?room=${activeRoom.roomCode}`;
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      pushToast(`Invite link copied (${activeRoom.roomCode})`);
+    } catch {
+      pushToast(`Room code: ${activeRoom.roomCode}`);
+    }
+  };
+
+  const handleSendChat = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    jamSyncService.send({ type: 'jam:chat', content: chatInput.trim() });
+    setChatInput('');
+  };
+
+  const handleReportRoom = async () => {
+    try {
+      await aurixApi.submitReport({
+        targetType: 'jam_room',
+        targetId: activeRoom.id,
+        reason: 'User flagged Jam Room activity for moderation review.',
+      });
+      pushToast('Report submitted to AURIX moderation');
+    } catch {
+      pushToast('Unable to submit report right now', 'error');
+    }
+  };
+
+  return (
+    <div className="space-y-6 pb-8">
+      {/* Room Header */}
+      <div className="liquid-glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-xs text-[#A0A0A0]">
+            {/* Real WebSocket connection state indicator */}
+            <span
+              className={`w-2 h-2 rounded-full ${
+                jamSnap.status === 'connected' ? 'bg-[#F5F5F5]' : 'bg-[#666666]'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="capitalize">{jamSnap.status}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-tabular text-[#F5F5F5]">{activeRoom.roomCode}</span>
+            <span aria-hidden="true">·</span>
+            <span>Host: {activeRoom.hostName}</span>
+          </div>
+          <h1 className="text-xl sm:text-2xl font-semibold text-[#F5F5F5] mt-1">
+            {activeRoom.name}
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCopyInvite}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>Copy Invite</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleReportRoom()}
+            aria-label="Report Jam Room"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+          >
+            <Flag className="w-3.5 h-3.5" />
+            <span>Report</span>
+          </button>
+          {isHost && (
+            <button
+              type="button"
+              onClick={() => {
+                jamSyncService.endRoom();
+                void bootstrap();
+              }}
+              className="px-3.5 py-2 rounded-xl bg-[#202020] border border-white/15 text-xs text-[#F5F5F5] hover:bg-white/15"
+            >
+              End Room
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => jamSyncService.leaveRoom()}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Leave</span>
+          </button>
+        </div>
+      </div>
+
+      {jamSnap.lastError && (
+        <div role="alert" className="p-3.5 rounded-xl bg-[#171717] border border-white/15 text-xs text-[#F5F5F5]">
+          {jamSnap.lastError}
+        </div>
+      )}
+
+      {/* Room 2-Column Body */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Synchronized Playback & Shared Queue */}
+        <div className="lg:col-span-7 space-y-6">
+          {/* Synchronized Player Card */}
+          <div className="bg-[#111111] border border-white/10 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between text-xs text-[#666666]">
+              <span className="flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 text-[#F5F5F5]" />
+                <span>Synchronized Session Playback</span>
+              </span>
+              {isHost && (
+                <label className="flex items-center gap-2 text-[#A0A0A0] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={activeRoom.allowParticipantControls}
+                    onChange={(e) =>
+                      jamSyncService.send({
+                        type: 'jam:toggle-controls',
+                        allow: e.target.checked,
+                      })
+                    }
+                    className="accent-white"
+                  />
+                  <span>Shared controls</span>
+                </label>
+              )}
+            </div>
+
+            {currentTrack ? (
+              <div className="flex flex-col sm:flex-row items-center gap-5">
+                <Artwork
+                  src={currentTrack.coverUrl}
+                  alt={currentTrack.title}
+                  className="w-28 h-28"
+                  rounded="xl"
+                />
+                <div className="min-w-0 flex-1 w-full">
+                  <h2 className="text-lg font-semibold text-[#F5F5F5] truncate">
+                    {currentTrack.title}
+                  </h2>
+                  <p className="text-xs text-[#A0A0A0] truncate">
+                    {currentTrack.artistName} · {currentTrack.albumTitle}
+                  </p>
+
+                  <div className="mt-3">
+                    <input
+                      type="range"
+                      aria-label="Synchronized playback position"
+                      min={0}
+                      max={duration || currentTrack.durationSeconds}
+                      step={0.5}
+                      disabled={!canControl}
+                      value={Math.min(currentTime, duration || currentTrack.durationSeconds)}
+                      onChange={(e) =>
+                        jamSyncService.send({
+                          type: 'jam:seek',
+                          positionSeconds: Number(e.target.value),
+                        })
+                      }
+                      className="aurix-range w-full"
+                    />
+                    <div className="flex justify-between text-[11px] font-mono-tabular text-[#666666] mt-1">
+                      <span>{formatDuration(currentTime)}</span>
+                      <span>{formatDuration(duration || currentTrack.durationSeconds)}</span>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!canControl}
+                      onClick={() =>
+                        jamSyncService.send({
+                          type: isPlaying ? 'jam:pause' : 'jam:play',
+                          trackId: currentTrack.id,
+                        })
+                      }
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-40"
+                    >
+                      {isPlaying ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5 fill-[#080808]" />
+                          <span>Pause Room</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 fill-[#080808]" />
+                          <span>Play Synced</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canControl || activeRoom.queue.length === 0}
+                      onClick={() => jamSyncService.send({ type: 'jam:next' })}
+                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020] disabled:opacity-40"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" />
+                      <span>Next Upvoted</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#666666]">Add a track below to start playback.</p>
+            )}
+          </div>
+
+          {/* Shared Queue & Voting */}
+          <div className="bg-[#111111] border border-white/10 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">Shared Queue & Voting</h2>
+              <span className="text-xs font-mono-tabular text-[#666666]">
+                {activeRoom.queue.length} queued
+              </span>
+            </div>
+
+            <div className="flex gap-2">
+              <label htmlFor="jam-queue-select" className="sr-only">
+                Add authorized track to shared queue
+              </label>
+              <select
+                id="jam-queue-select"
+                value={queueTrackId}
+                onChange={(e) => setQueueTrackId(e.target.value)}
+                className="flex-1 rounded-xl bg-[#171717] border border-white/10 px-3 py-2 text-xs text-[#F5F5F5]"
+              >
+                <option value="">Queue an authorized catalog track…</option>
+                {tracks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title} — {t.artistName}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!queueTrackId}
+                onClick={() => {
+                  if (!queueTrackId) return;
+                  jamSyncService.send({ type: 'jam:queue-add', trackId: queueTrackId });
+                  setQueueTrackId('');
+                }}
+                className="flex items-center gap-1 px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Queue</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {activeRoom.queue.length === 0 ? (
+                <p className="text-xs text-[#666666] py-4 text-center">
+                  Queue is empty. Anyone in the room can add authorized tracks and vote.
+                </p>
+              ) : (
+                activeRoom.queue.map((item, idx) => {
+                  const track = tracks.find((t) => t.id === item.trackId);
+                  if (!track) return null;
+                  const voted = item.voterIds.includes(actorId);
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-3 p-2.5 rounded-xl bg-[#171717] border border-white/[0.06]"
+                    >
+                      <span className="text-xs font-mono-tabular text-[#666666] w-5 text-center">
+                        {idx === 0 ? 'Next' : idx + 1}
+                      </span>
+                      <Artwork src={track.coverUrl} alt={track.title} className="w-10 h-10" rounded="lg" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-medium text-[#F5F5F5] truncate">{track.title}</p>
+                        <p className="text-[11px] text-[#666666] truncate">
+                          {track.artistName} · Added by {item.addedByName}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => jamSyncService.send({ type: 'jam:queue-vote', itemId: item.id })}
+                        aria-label={`Vote for ${track.title}`}
+                        className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular border ${
+                          voted
+                            ? 'bg-[#F5F5F5] text-[#080808] border-[#F5F5F5]'
+                            : 'bg-[#111111] text-[#A0A0A0] border-white/10 hover:text-[#F5F5F5]'
+                        }`}
+                      >
+                        <ThumbsUp className="w-3 h-3" />
+                        <span>{item.voterIds.length}</span>
+                      </button>
+                      {(isHost || item.addedByUserId === actorId) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            jamSyncService.send({ type: 'jam:queue-remove', itemId: item.id })
+                          }
+                          aria-label={`Remove ${track.title} from Jam queue`}
+                          className="w-8 h-8 flex items-center justify-center rounded-lg text-[#666666] hover:text-[#F5F5F5]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Participants, Invites & Real-Time Chat */}
+        <div className="lg:col-span-5 space-y-6">
+          {/* Participants */}
+          <div className="bg-[#111111] border border-white/10 rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F5F5F5] flex items-center gap-2">
+                <Users className="w-4 h-4" />
+                <span>Participants ({activeRoom.participants.length})</span>
+              </h2>
+            </div>
+            <div className="space-y-2 max-h-40 overflow-y-auto">
+              {activeRoom.participants.map((p) => (
+                <div key={p.userId} className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Artwork src={p.avatarUrl} alt={p.displayName} className="w-8 h-8" rounded="full" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-[#F5F5F5] truncate">{p.displayName}</p>
+                      <p className="text-[11px] text-[#666666] truncate">
+                        {p.isHost ? 'Host' : `@${p.username}`}
+                      </p>
+                    </div>
+                  </div>
+                  {isHost && !p.isHost && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        jamSyncService.send({ type: 'jam:remove-participant', targetUserId: p.userId })
+                      }
+                      aria-label={`Remove ${p.displayName} from room`}
+                      className="w-8 h-8 flex items-center justify-center rounded-lg text-[#666666] hover:text-[#F5F5F5]"
+                    >
+                      <UserMinus className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {user && friends.length > 0 && (
+              <div className="pt-3 border-t border-white/10">
+                <p className="text-xs text-[#666666] mb-2">Invite friends</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {friends.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await aurixApi.inviteFriendToJam(activeRoom.id, f.id);
+                          pushToast(`Invited ${f.displayName}`);
+                        } catch (err) {
+                          pushToast(
+                            err instanceof Error ? err.message : 'Unable to invite friend',
+                            'error'
+                          );
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                    >
+                      + {f.displayName}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Real-Time Chat */}
+          <div className="bg-[#111111] border border-white/10 rounded-2xl p-5 flex flex-col h-[380px]">
+            <div className="flex items-center justify-between pb-3 border-b border-white/10">
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">Jam Chat</h2>
+              <div className="flex items-center gap-1">
+                {REACTIONS.map((sym) => (
+                  <button
+                    key={sym}
+                    type="button"
+                    onClick={() => jamSyncService.send({ type: 'jam:chat', reaction: sym })}
+                    aria-label={`Send reaction ${sym}`}
+                    className="w-7 h-7 flex items-center justify-center rounded-lg bg-[#171717] text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                  >
+                    {sym}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto py-3 space-y-2.5 pr-1">
+              {activeRoom.messages.map((m) => (
+                <div key={m.id} className="text-xs">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-medium text-[#F5F5F5]">{m.userName}</span>
+                    <span className="text-[10px] font-mono-tabular text-[#666666]">
+                      {new Date(m.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+                  <p className="text-[#A0A0A0] mt-0.5 break-words">{m.content}</p>
+                </div>
+              ))}
+            </div>
+
+            <form onSubmit={handleSendChat} className="pt-3 border-t border-white/10 flex gap-2">
+              <label htmlFor="jam-chat-input" className="sr-only">
+                Send a message to Jam Chat
+              </label>
+              <input
+                id="jam-chat-input"
+                type="text"
+                maxLength={320}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Message the room…"
+                className="flex-1 rounded-xl bg-[#171717] border border-white/10 px-3 py-2 text-xs text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+              />
+              <button
+                type="submit"
+                disabled={!chatInput.trim()}
+                aria-label="Send Jam message"
+                className="w-10 h-10 flex items-center justify-center rounded-xl bg-[#F5F5F5] text-[#080808] disabled:opacity-35 shrink-0"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,519 @@
+import React, { useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Copy,
+  Heart,
+  Lock,
+  Play,
+  Plus,
+  Share2,
+  Shuffle,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import { usePlayer } from '../context/PlayerContext';
+import { useAurixStore } from '../store/useAurixStore';
+import { formatDuration, reorderList } from '../utils/audioSync';
+import { Artwork } from '../components/common/Artwork';
+import { TrackRow } from '../components/music/TrackRow';
+
+export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> = ({ mode }) => {
+  const {
+    user,
+    tracks,
+    artists,
+    playlists,
+    favourites,
+    likedPlaylists,
+    follows,
+    listeningHistory,
+    selectedPlaylistId,
+    openPlaylist,
+    openArtist,
+    createPlaylist,
+    updatePlaylist,
+    duplicatePlaylist,
+    likePlaylist,
+    deletePlaylist,
+    setAuthModalOpen,
+    pushToast,
+  } = useAurixStore();
+  const { playTrack, toggleShuffle } = usePlayer();
+
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [isPublic, setIsPublic] = useState(true);
+  const [isCollaborative, setIsCollaborative] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [addingTrackId, setAddingTrackId] = useState('');
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (!title.trim()) {
+      setFormError('Please enter a playlist title.');
+      return;
+    }
+    try {
+      const created = await createPlaylist({
+        title: title.trim(),
+        description: description.trim(),
+        isPublic,
+        isCollaborative,
+      });
+      if (created) {
+        setTitle('');
+        setDescription('');
+        setShowCreateForm(false);
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to create playlist.');
+    }
+  };
+
+  if (mode === 'library') {
+    const likedTrackObjs = favourites
+      .map((id) => tracks.find((t) => t.id === id))
+      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+    const followedArtistObjs = follows
+      .map((id) => artists.find((a) => a.id === id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    const historyTracks = listeningHistory
+      .map((h) => tracks.find((t) => t.id === h.trackId))
+      .filter((t): t is NonNullable<typeof t> => Boolean(t))
+      .slice(0, 8);
+
+    return (
+      <div className="space-y-10 pb-8">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Your Library</h1>
+            <p className="text-sm text-[#A0A0A0] mt-1">
+              Liked tracks, followed artists, playlists, and listening history.
+            </p>
+          </div>
+          {!user && (
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+            >
+              Sign In to Sync Library
+            </button>
+          )}
+        </div>
+
+        {/* Liked Tracks */}
+        <section>
+          <div className="flex items-baseline justify-between mb-3">
+            <h2 className="text-base font-semibold text-[#F5F5F5]">Liked Tracks</h2>
+            <span className="text-xs font-mono-tabular text-[#666666]">
+              {likedTrackObjs.length} saved
+            </span>
+          </div>
+          {likedTrackObjs.length === 0 ? (
+            <div className="p-6 rounded-2xl bg-[#111111] border border-white/10">
+              <p className="text-sm text-[#F5F5F5]">No liked tracks yet</p>
+              <p className="text-xs text-[#A0A0A0] mt-1">
+                Tap the heart icon on any track to save it permanently to your library.
+              </p>
+            </div>
+          ) : (
+            <div className="bg-[#111111] border border-white/10 rounded-2xl p-2 divide-y divide-white/[0.06]">
+              {likedTrackObjs.map((t, i) => (
+                <TrackRow key={t.id} track={t} index={i} queueContext={likedTrackObjs} />
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Followed Artists */}
+        <section>
+          <h2 className="text-base font-semibold text-[#F5F5F5] mb-3">Followed Artists</h2>
+          {followedArtistObjs.length === 0 ? (
+            <p className="text-xs text-[#666666] p-5 rounded-2xl bg-[#111111] border border-white/10">
+              Follow artists to receive new release notifications.
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              {followedArtistObjs.map((artist) => (
+                <button
+                  key={artist.id}
+                  type="button"
+                  onClick={() => openArtist(artist.id)}
+                  className="p-4 rounded-2xl bg-[#111111] border border-white/10 hover:bg-[#171717] text-center"
+                >
+                  <Artwork src={artist.avatarUrl} alt={artist.name} className="w-16 h-16 mx-auto mb-2.5" rounded="full" />
+                  <p className="text-sm font-medium text-[#F5F5F5] truncate">{artist.name}</p>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Listening History */}
+        <section>
+          <h2 className="text-base font-semibold text-[#F5F5F5] mb-3">Listening History</h2>
+          {historyTracks.length === 0 ? (
+            <p className="text-xs text-[#666666] p-5 rounded-2xl bg-[#111111] border border-white/10">
+              Your recent listening sessions will appear here once you sign in and play music.
+            </p>
+          ) : (
+            <div className="bg-[#111111] border border-white/10 rounded-2xl p-2 divide-y divide-white/[0.06]">
+              {historyTracks.map((t, i) => (
+                <TrackRow key={`${t.id}-${i}`} track={t} index={i} queueContext={historyTracks} />
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  // PLAYLISTS VIEW
+  const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId) || playlists[0] || null;
+  const activeTracks = activePlaylist
+    ? activePlaylist.trackIds
+        .map((id) => tracks.find((t) => t.id === id))
+        .filter((t): t is NonNullable<typeof t> => Boolean(t))
+    : [];
+  const totalDurationSec = activeTracks.reduce((sum, t) => sum + t.durationSeconds, 0);
+  const canEditActive =
+    Boolean(activePlaylist && user) &&
+    (activePlaylist!.ownerId === user!.id || activePlaylist!.isCollaborative);
+  const isOwner = Boolean(activePlaylist && user && activePlaylist.ownerId === user.id);
+
+  return (
+    <div className="space-y-8 pb-8">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Playlists</h1>
+          <p className="text-sm text-[#A0A0A0] mt-1">
+            Curate private, public, and collaborative collections.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowCreateForm((s) => !s)}
+          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white whitespace-nowrap"
+        >
+          <Plus className="w-4 h-4" />
+          <span>New Playlist</span>
+        </button>
+      </div>
+
+      {/* Create Playlist Form */}
+      {showCreateForm && (
+        <form onSubmit={handleCreate} className="liquid-glass rounded-2xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Create New Playlist</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="pl-title" className="block text-xs text-[#A0A0A0] mb-1.5">
+                Title
+              </label>
+              <input
+                id="pl-title"
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Late Night Minimal"
+                className="w-full rounded-xl bg-[#111111] border border-white/10 px-3.5 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+              />
+            </div>
+            <div>
+              <label htmlFor="pl-desc" className="block text-xs text-[#A0A0A0] mb-1.5">
+                Description
+              </label>
+              <input
+                id="pl-desc"
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Calm instrumental focus tracks"
+                className="w-full rounded-xl bg-[#111111] border border-white/10 px-3.5 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-5 text-xs text-[#A0A0A0]">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isPublic}
+                onChange={(e) => setIsPublic(e.target.checked)}
+                className="accent-white"
+              />
+              <span>Public playlist</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isCollaborative}
+                onChange={(e) => setIsCollaborative(e.target.checked)}
+                className="accent-white"
+              />
+              <span>Collaborative (friends can add tracks)</span>
+            </label>
+          </div>
+
+          {formError && <p className="text-xs text-[#F5F5F5]">{formError}</p>}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+            >
+              Create Playlist
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCreateForm(false)}
+              className="px-4 py-2 rounded-xl bg-[#171717] text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Split Layout: Playlist List + Active Playlist Details */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="lg:col-span-4 space-y-2">
+          {playlists.map((pl) => (
+            <button
+              key={pl.id}
+              type="button"
+              onClick={() => openPlaylist(pl.id)}
+              className={`w-full flex items-center gap-3 p-3 rounded-2xl border text-left transition-colors ${
+                activePlaylist?.id === pl.id
+                  ? 'bg-[#171717] border-white/20'
+                  : 'bg-[#111111] border-white/10 hover:bg-[#171717]'
+              }`}
+            >
+              <Artwork src={pl.coverUrl} alt={pl.title} className="w-12 h-12" rounded="lg" />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-[#F5F5F5] truncate">{pl.title}</p>
+                <p className="text-xs text-[#666666] truncate">
+                  {pl.ownerName} · {pl.trackIds.length} tracks
+                  {!pl.isPublic ? ' · Private' : ''}
+                </p>
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="lg:col-span-8">
+          {activePlaylist ? (
+            <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-6">
+              <div className="flex flex-col sm:flex-row gap-5 items-start">
+                <Artwork
+                  src={activePlaylist.coverUrl}
+                  alt={activePlaylist.title}
+                  className="w-32 h-32 sm:w-40 sm:h-40"
+                  rounded="2xl"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs text-[#666666] flex items-center gap-1.5">
+                    {!activePlaylist.isPublic && <Lock className="w-3 h-3" />}
+                    {activePlaylist.isCollaborative && <Users className="w-3 h-3" />}
+                    <span>
+                      {activePlaylist.isPublic ? 'Public Playlist' : 'Private Playlist'}
+                      {activePlaylist.isCollaborative ? ' · Collaborative' : ''}
+                    </span>
+                  </p>
+                  <h2 className="text-2xl font-semibold text-[#F5F5F5] mt-1">
+                    {activePlaylist.title}
+                  </h2>
+                  {activePlaylist.description && (
+                    <p className="text-sm text-[#A0A0A0] mt-1.5">{activePlaylist.description}</p>
+                  )}
+                  <p className="text-xs text-[#666666] mt-2 font-mono-tabular">
+                    By {activePlaylist.ownerName} · {activeTracks.length} tracks ·{' '}
+                    {formatDuration(totalDurationSec)} · {activePlaylist.likeCount} likes
+                  </p>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={activeTracks.length === 0}
+                      onClick={() => activeTracks[0] && playTrack(activeTracks[0], activeTracks)}
+                      className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-40"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-[#080808]" />
+                      <span>Play All</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeTracks.length === 0}
+                      onClick={() => {
+                        if (activeTracks.length === 0) return;
+                        toggleShuffle();
+                        playTrack(activeTracks[0], activeTracks);
+                      }}
+                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020] disabled:opacity-40"
+                    >
+                      <Shuffle className="w-3.5 h-3.5" />
+                      <span>Shuffle</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void likePlaylist(activePlaylist.id)}
+                      aria-label="Like playlist"
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                    >
+                      <Heart
+                        className={`w-3.5 h-3.5 ${
+                          likedPlaylists.includes(activePlaylist.id)
+                            ? 'fill-[#F5F5F5] text-[#F5F5F5]'
+                            : ''
+                        }`}
+                      />
+                      <span>Like</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void duplicatePlaylist(activePlaylist.id)}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Duplicate</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(
+                            `${window.location.origin}/?playlist=${activePlaylist.id}`
+                          );
+                          pushToast('Playlist share link copied');
+                        } catch {
+                          pushToast('Share link ready');
+                        }
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Share</span>
+                    </button>
+                    {isOwner && (
+                      <button
+                        type="button"
+                        onClick={() => void deletePlaylist(activePlaylist.id)}
+                        aria-label={`Delete playlist ${activePlaylist.title}`}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Add Track Control */}
+              {canEditActive && (
+                <div className="pt-4 border-t border-white/10 flex flex-wrap items-center gap-2">
+                  <label htmlFor="add-track-select" className="sr-only">
+                    Add a track to this playlist
+                  </label>
+                  <select
+                    id="add-track-select"
+                    value={addingTrackId}
+                    onChange={(e) => setAddingTrackId(e.target.value)}
+                    className="flex-1 min-w-[200px] rounded-xl bg-[#171717] border border-white/10 px-3 py-2 text-xs text-[#F5F5F5]"
+                  >
+                    <option value="">Select a catalog track to add…</option>
+                    {tracks
+                      .filter((t) => !activePlaylist.trackIds.includes(t.id))
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} — {t.artistName}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!addingTrackId}
+                    onClick={async () => {
+                      if (!addingTrackId) return;
+                      await updatePlaylist(activePlaylist.id, {
+                        trackIds: [...activePlaylist.trackIds, addingTrackId],
+                      });
+                      setAddingTrackId('');
+                      pushToast('Track added to playlist');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold disabled:opacity-40"
+                  >
+                    Add Track
+                  </button>
+                </div>
+              )}
+
+              {/* Tracks List with Reorder/Remove */}
+              <div className="divide-y divide-white/[0.06]">
+                {activeTracks.length === 0 ? (
+                  <p className="text-xs text-[#666666] py-6 text-center">
+                    This playlist has no tracks yet.
+                  </p>
+                ) : (
+                  activeTracks.map((track, idx) => (
+                    <div key={track.id} className="flex items-center gap-2">
+                      <div className="flex-1 min-w-0">
+                        <TrackRow track={track} index={idx} queueContext={activeTracks} />
+                      </div>
+                      {canEditActive && (
+                        <div className="flex items-center gap-1 pr-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              void updatePlaylist(activePlaylist.id, {
+                                trackIds: reorderList(activePlaylist.trackIds, idx, idx - 1),
+                              })
+                            }
+                            aria-label={`Move ${track.title} up`}
+                            className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5] disabled:opacity-25"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === activeTracks.length - 1}
+                            onClick={() =>
+                              void updatePlaylist(activePlaylist.id, {
+                                trackIds: reorderList(activePlaylist.trackIds, idx, idx + 1),
+                              })
+                            }
+                            aria-label={`Move ${track.title} down`}
+                            className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5] disabled:opacity-25"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void updatePlaylist(activePlaylist.id, {
+                                trackIds: activePlaylist.trackIds.filter((id) => id !== track.id),
+                              })
+                            }
+                            aria-label={`Remove ${track.title} from playlist`}
+                            className="w-8 h-8 flex items-center justify-center rounded-lg text-[#666666] hover:text-[#F5F5F5]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+};
