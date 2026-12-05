@@ -1,5 +1,6 @@
 import type { JamRoom, Track } from '../types/aurix';
 import { computeExpectedJamPosition, shouldCorrectJamDrift } from '../utils/audioSync';
+import { resolveJamWebSocketUrl } from '../utils/endpoints';
 import { audioPlayerService } from './audioPlayerService';
 
 export type JamConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -92,8 +93,7 @@ class JamSyncService {
 
     if (!this.activeJoinParams) return;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/jam`;
+    const wsUrl = resolveJamWebSocketUrl(window.location, import.meta.env.VITE_API_BASE_URL);
     this.patch({
       status: this.state.room ? 'reconnecting' : 'connecting',
       lastError: null,

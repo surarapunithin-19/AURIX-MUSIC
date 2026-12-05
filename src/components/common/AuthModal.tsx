@@ -3,12 +3,13 @@ import { X } from 'lucide-react';
 import { useAurixStore } from '../../store/useAurixStore';
 
 export const AuthModal: React.FC = () => {
-  const { authModalOpen, setAuthModalOpen, login, register } = useAurixStore();
+  const { authModalOpen, inviteCodeRequired, setAuthModalOpen, login, register } = useAurixStore();
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('register');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [accountType, setAccountType] = useState<'listener' | 'artist'>('listener');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,12 +44,14 @@ export const AuthModal: React.FC = () => {
           displayName: displayName.trim(),
           password,
           accountType,
+          inviteCode: inviteCode.trim() || undefined,
         });
       }
       setEmail('');
       setPassword('');
       setUsername('');
       setDisplayName('');
+      setInviteCode('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
@@ -63,7 +66,7 @@ export const AuthModal: React.FC = () => {
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
-      <div className="liquid-glass-floating w-full max-w-md rounded-[32px] p-6 relative">
+      <div className="liquid-glass-floating w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-[28px] sm:rounded-[32px] p-5 sm:p-6 relative">
         <button
           type="button"
           onClick={() => setAuthModalOpen(false)}
@@ -137,6 +140,21 @@ export const AuthModal: React.FC = () => {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="alexmercer"
+                  className="w-full rounded-xl bg-[#111111] border border-white/10 px-3.5 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+                />
+              </div>
+              <div>
+                <label htmlFor="auth-invite-code" className="block text-xs text-[#A0A0A0] mb-1.5">
+                  Invite code {inviteCodeRequired ? '(required)' : '(if provided by host)'}
+                </label>
+                <input
+                  id="auth-invite-code"
+                  type="text"
+                  required={inviteCodeRequired}
+                  autoComplete="off"
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  placeholder="Enter your friends-only invite code"
                   className="w-full rounded-xl bg-[#111111] border border-white/10 px-3.5 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
                 />
               </div>

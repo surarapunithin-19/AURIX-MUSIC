@@ -20,6 +20,15 @@ import {
   parseYouTubeTitleAndArtist,
 } from '../../src/utils/youtubeParsing';
 import { sanitizeYouTubeErrorMessage } from '../../server/youtube';
+import {
+  evaluateAdminClaim,
+  hashSessionToken,
+  signSessionToken,
+  verifyInviteCode,
+  verifySessionTokenSignature,
+} from '../../server/security';
+import { toStableUuid } from '../../server/supabaseSync';
+import { resolveApiUrl, resolveJamWebSocketUrl } from '../../src/utils/endpoints';
 import type { Album, Artist, Track } from '../../src/types/aurix';
 
 test('formatDuration formats valid and invalid seconds consistently', () => {
@@ -103,7 +112,7 @@ test('computeFallbackRecommendations returns only approved catalog tracks and ra
       artistName: 'Kaito Sorel',
       title: 'Midnight Glass',
       durationSeconds: 180,
-      audioUrl: '/audio/nocturne-in-glass.wav',
+      audioUrl: '/audio/nocturne-in-glass.mp3',
       coverUrl: '/cover.jpg',
       genre: 'Modern Classical',
       moods: ['calm evening', 'focus', 'relaxing'],
@@ -121,7 +130,7 @@ test('computeFallbackRecommendations returns only approved catalog tracks and ra
       artistName: 'Vespera',
       title: 'Pulse Runner',
       durationSeconds: 190,
-      audioUrl: '/audio/silver-frequency.wav',
+      audioUrl: '/audio/silver-frequency.mp3',
       coverUrl: '/cover2.jpg',
       genre: 'Minimal Electronic',
       moods: ['workout', 'party'],
@@ -139,7 +148,7 @@ test('computeFallbackRecommendations returns only approved catalog tracks and ra
       artistName: 'Vespera',
       title: 'Unapproved Track',
       durationSeconds: 150,
-      audioUrl: '/audio/basalt-mist.wav',
+      audioUrl: '/audio/basalt-mist.mp3',
       coverUrl: '/cover2.jpg',
       genre: 'Ambient',
       moods: ['relaxing'],
@@ -209,7 +218,7 @@ test('isFullLengthAudioTrack blocks 30-second and iTunes previews while allowing
   );
   assert.equal(
     isFullLengthAudioTrack({
-      audioUrl: '/audio/nocturne-in-glass.wav',
+      audioUrl: '/audio/nocturne-in-glass.mp3',
       durationSeconds: 36,
       isExternal: false,
     }),
@@ -236,7 +245,7 @@ test('rankTrackSearchMatches ranks exact title above prefix and artist/genre mat
       artistName: 'Kaito Sorel',
       title: 'Quiet Rain',
       durationSeconds: 180,
-      audioUrl: '/audio/a.wav',
+      audioUrl: '/audio/a.mp3',
       coverUrl: '/c.jpg',
       genre: 'Ambient',
       moods: ['nocturne'],
@@ -254,7 +263,7 @@ test('rankTrackSearchMatches ranks exact title above prefix and artist/genre mat
       artistName: 'Nora Vale',
       title: 'Nocturne in Glass',
       durationSeconds: 200,
-      audioUrl: '/audio/b.wav',
+      audioUrl: '/audio/b.mp3',
       coverUrl: '/c.jpg',
       genre: 'Piano',
       moods: ['calm'],
@@ -272,7 +281,7 @@ test('rankTrackSearchMatches ranks exact title above prefix and artist/genre mat
       artistName: 'Sora',
       title: 'Nocturne',
       durationSeconds: 210,
-      audioUrl: '/audio/c.wav',
+      audioUrl: '/audio/c.mp3',
       coverUrl: '/c.jpg',
       genre: 'Electronic',
       moods: ['night'],
@@ -482,6 +491,87 @@ test('parseIso8601Duration parses YouTube durations cleanly and mapYouTubeVideoT
     null
   );
 });
+
+test('resolveApiUrl and resolveJamWebSocketUrl support same-origin and VITE_API_BASE_URL', () => {
+  assert.equal(resolveApiUrl('/api/catalog', ''), '/api/catalog');
+  assert.equal(
+    resolveApiUrl('/api/catalog', 'https://aurix-friends.onrender.com/'),
+    'https://aurix-friends.onrender.com/api/catalog'
+  );
+  assert.equal(
+    resolveJamWebSocketUrl({ protocol: 'https:', host: 'aurix.onrender.com' }, ''),
+    'wss://aurix.onrender.com/ws/jam'
+  );
+  assert.equal(
+    resolveJamWebSocketUrl({ protocol: 'http:', host: 'aurix.local:3000' }, ''),
+    'ws://aurix.local:3000/ws/jam'
+  );
+  assert.equal(
+    resolveJamWebSocketUrl(
+      { protocol: 'https:', host: 'aurix.netlify.app' },
+      'https://aurix-api.onrender.com/'
+    ),
+    'wss://aurix-api.onrender.com/ws/jam'
+  );
+});
+
+test('verifyInviteCode enforces private INVITE_CODE when configured', () => {
+  assert.equal(verifyInviteCode(undefined, '').ok, true);
+  assert.equal(verifyInviteCode('', 'FRIENDS-2026').ok, false);
+  assert.equal(verifyInviteCode('WRONG-CODE', 'FRIENDS-2026').ok, false);
+  assert.equal(verifyInviteCode('FRIENDS-2026', 'FRIENDS-2026').ok, true);
+});
+
+test('signSessionToken and verifySessionTokenSignature validate HMAC tokens server-side', () => {
+  const secret = 'test-signing-secret-1234567890';
+  const token = signSessionToken('usr-friend1', secret);
+  assert.equal(verifySessionTokenSignature(token, 'usr-friend1', secret), true);
+  assert.equal(verifySessionTokenSignature(token, 'usr-other', secret), false);
+  assert.equal(verifySessionTokenSignature(`${token}x`, 'usr-friend1', secret), false);
+  assert.equal(hashSessionToken(token).length, 64);
+});
+
+test('evaluateAdminClaim disables admin claim in production when ADMIN_PASSCODE is unset', () => {
+  const prodDisabled = evaluateAdminClaim({
+    isProduction: true,
+    envPasscode: '',
+    storedHash: null,
+    providedPasscode: 'secret123',
+    verifyHash: () => false,
+  });
+  assert.equal(prodDisabled.allowed, false);
+  assert.equal(prodDisabled.status, 403);
+
+  const prodAllowed = evaluateAdminClaim({
+    isProduction: true,
+    envPasscode: 'ultra-secret-pass',
+    storedHash: null,
+    providedPasscode: 'ultra-secret-pass',
+    verifyHash: () => false,
+  });
+  assert.equal(prodAllowed.allowed, true);
+  assert.equal(prodAllowed.mode, 'env');
+
+  const devBootstrap = evaluateAdminClaim({
+    isProduction: false,
+    envPasscode: '',
+    storedHash: null,
+    providedPasscode: 'local-dev-pass',
+    verifyHash: () => false,
+  });
+  assert.equal(devBootstrap.allowed, true);
+  assert.equal(devBootstrap.mode, 'bootstrap');
+});
+
+test('toStableUuid maps string IDs deterministically to valid UUIDs', () => {
+  const u1 = toStableUuid('usr-kaito');
+  const u2 = toStableUuid('usr-kaito');
+  assert.equal(u1, u2);
+  assert.match(u1, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  const existing = '123e4567-e89b-12d3-a456-426614174000';
+  assert.equal(toStableUuid(existing), existing);
+});
+
 
 
 

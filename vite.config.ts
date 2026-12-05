@@ -52,9 +52,20 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/audio\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws(\/|$)/, /^\/audio\//],
           runtimeCaching: [
+            {
+              urlPattern: /\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/ws(\/.*)?$/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -74,7 +85,7 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /\/audio\/.+\.wav$/i,
+              urlPattern: /\/audio\/.+\.(mp3|wav)$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'aurix-offline-audio',
@@ -82,20 +93,10 @@ export default defineConfig(() => {
                 cacheableResponse: { statuses: [0, 200] },
               },
             },
-            {
-              urlPattern: /\/api\/catalog/i,
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'aurix-catalog-cache',
-                expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 7 },
-                cacheableResponse: { statuses: [0, 200] },
-              },
-            },
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -121,6 +122,9 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    build: {
+      sourcemap: false,
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

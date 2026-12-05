@@ -5,7 +5,8 @@ import { useAurixStore } from '../store/useAurixStore';
 import type { AdminAuditLog, JamRoom, ModerationReport, Track, UserProfile } from '../types/aurix';
 
 export const AdminPage: React.FC = () => {
-  const { user, adminClaimed, setUser, setAuthModalOpen, bootstrap, pushToast } = useAurixStore();
+  const { user, adminClaimed, adminClaimEnabled, setUser, setAuthModalOpen, bootstrap, pushToast } =
+    useAurixStore();
   const [passcode, setPasscode] = useState('');
   const [claimError, setClaimError] = useState<string | null>(null);
   const [claiming, setClaiming] = useState(false);
@@ -84,6 +85,21 @@ export const AdminPage: React.FC = () => {
   }
 
   if (!isAdmin) {
+    if (!adminClaimEnabled) {
+      return (
+        <div className="max-w-lg py-8 space-y-4">
+          <div className="flex items-center gap-2 text-xs text-[#A0A0A0]">
+            <Lock className="w-4 h-4 text-[#F5F5F5]" />
+            <span>Production Protection</span>
+          </div>
+          <h1 className="text-2xl font-semibold text-[#F5F5F5]">Admin Claim Disabled</h1>
+          <p className="text-sm text-[#A0A0A0] leading-relaxed">
+            Administrator access is disabled in production until <code className="text-[#F5F5F5]">ADMIN_PASSCODE</code> is configured in your server environment variables.
+          </p>
+        </div>
+      );
+    }
+
     return (
       <div className="max-w-lg py-8 space-y-5">
         <div className="flex items-center gap-2 text-xs text-[#A0A0A0]">

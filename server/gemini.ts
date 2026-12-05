@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { RecommendationResult, Track } from '../src/types/aurix';
-import { computeFallbackRecommendations } from '../src/utils/audioSync';
+import type { RecommendationResult, Track } from '../src/types/aurix.ts';
+import { computeFallbackRecommendations } from '../src/utils/audioSync.ts';
 
 const getGeminiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY?.trim();

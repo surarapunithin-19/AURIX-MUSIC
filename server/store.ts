@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type {
   AdminAuditLog,
@@ -15,8 +16,13 @@ import type {
   TrackLyrics,
   UserPreferences,
   UserProfile,
-} from '../src/types/aurix';
-import { parseLrcLyrics } from '../src/utils/audioSync';
+} from '../src/types/aurix.ts';
+import { parseLrcLyrics } from '../src/utils/audioSync.ts';
+import {
+  isSupabaseConfigured,
+  loadAppStateFromSupabase,
+  saveAppStateToSupabase,
+} from './supabaseSync.ts';
 
 export interface StoredUser extends UserProfile {
   passwordHash: string;
@@ -42,8 +48,10 @@ export interface DatabaseSchema {
   adminPasscodeHash: string | null;
 }
 
-const DATA_DIR = path.resolve('.aurix-data');
-const DB_PATH = path.join(DATA_DIR, 'aurix-db.json');
+let activeDataDir = process.env.AURIX_DATA_DIR
+  ? path.resolve(process.env.AURIX_DATA_DIR)
+  : path.resolve('.aurix-data');
+const getDbPath = () => path.join(activeDataDir, 'aurix-db.json');
 
 export function hashSecret(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -598,7 +606,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Rohan Chatterjee',
       title: 'Monsoon Raga (Yaman)',
       durationSeconds: 60,
-      audioUrl: '/audio/monsoon-raga.wav',
+      audioUrl: '/audio/monsoon-raga.mp3',
       coverUrl: ART_MONSOON,
       genre: 'Bengali Classical',
       moods: ['indian', 'bengali', 'calm evening', 'focus'],
@@ -623,7 +631,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Kabir Deshmukh',
       title: 'Midnight Mumbai',
       durationSeconds: 60,
-      audioUrl: '/audio/midnight-mumbai.wav',
+      audioUrl: '/audio/midnight-mumbai.mp3',
       coverUrl: PORTRAIT_KABIR,
       genre: 'Marathi Indie',
       moods: ['indian', 'marathi', 'travel', 'lofi'],
@@ -648,7 +656,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Meera Krishnan',
       title: 'Deccan Echoes',
       durationSeconds: 60,
-      audioUrl: '/audio/deccan-echoes.wav',
+      audioUrl: '/audio/deccan-echoes.mp3',
       coverUrl: PORTRAIT_MEERA,
       genre: 'Tamil Classical',
       moods: ['indian', 'tamil', 'relaxing', 'calm evening'],
@@ -673,7 +681,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Aarav Menon',
       title: 'Shyam Velvet',
       durationSeconds: 60,
-      audioUrl: '/audio/shyam-velvet.wav',
+      audioUrl: '/audio/shyam-velvet.mp3',
       coverUrl: PORTRAIT_AARAV,
       genre: 'Hindi Indie',
       moods: ['indian', 'hindi', 'emotional', 'acoustic'],
@@ -698,7 +706,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Ananya Sharma',
       title: 'Jaipur Dusk (Shaam-e-Jaipur)',
       durationSeconds: 68,
-      audioUrl: '/audio/jaipur-dusk.wav',
+      audioUrl: '/audio/jaipur-dusk.mp3',
       coverUrl: PORTRAIT_ANANYA,
       genre: 'Hindi Folk',
       moods: ['indian', 'hindi', 'acoustic', 'sufi'],
@@ -723,7 +731,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Vikramaditya Rao',
       title: 'Charminar Rain',
       durationSeconds: 74,
-      audioUrl: '/audio/charminar-rain.wav',
+      audioUrl: '/audio/charminar-rain.mp3',
       coverUrl: PORTRAIT_VIKRAM,
       genre: 'Telugu Cinematic',
       moods: ['indian', 'telugu', 'cinematic', 'piano'],
@@ -748,7 +756,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Devika Nair',
       title: 'Backwater Stillness',
       durationSeconds: 70,
-      audioUrl: '/audio/backwater-stillness.wav',
+      audioUrl: '/audio/backwater-stillness.mp3',
       coverUrl: PORTRAIT_DEVIKA,
       genre: 'Malayalam Indie',
       moods: ['indian', 'malayalam', 'ambient', 'relaxing'],
@@ -773,7 +781,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Arjun Malhotra',
       title: 'Chandigarh Midnight',
       durationSeconds: 66,
-      audioUrl: '/audio/chandigarh-midnight.wav',
+      audioUrl: '/audio/chandigarh-midnight.mp3',
       coverUrl: PORTRAIT_ARJUN,
       genre: 'Punjabi Chill',
       moods: ['indian', 'punjabi', 'lofi', 'night drive'],
@@ -798,7 +806,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Aarav Menon',
       title: 'Khamosh Barish',
       durationSeconds: 68,
-      audioUrl: '/audio/khamosh-barish.wav',
+      audioUrl: '/audio/khamosh-barish.mp3',
       coverUrl: PORTRAIT_AARAV,
       genre: 'Hindi Indie',
       moods: ['indian', 'hindi', 'romantic', 'rain'],
@@ -823,7 +831,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Ananya Sharma',
       title: 'Sufi Hawayein',
       durationSeconds: 70,
-      audioUrl: '/audio/sufi-hawayein.wav',
+      audioUrl: '/audio/sufi-hawayein.mp3',
       coverUrl: PORTRAIT_ANANYA,
       genre: 'Hindi Folk',
       moods: ['indian', 'hindi', 'sufi', 'calm evening'],
@@ -848,7 +856,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Vikramaditya Rao',
       title: 'Vennela Raagam',
       durationSeconds: 74,
-      audioUrl: '/audio/vennela-raagam.wav',
+      audioUrl: '/audio/vennela-raagam.mp3',
       coverUrl: PORTRAIT_VIKRAM,
       genre: 'Telugu Cinematic',
       moods: ['indian', 'telugu', 'melody', 'romantic'],
@@ -873,7 +881,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Meera Krishnan',
       title: 'Mazhai Kaatru',
       durationSeconds: 72,
-      audioUrl: '/audio/mazhai-kaatru.wav',
+      audioUrl: '/audio/mazhai-kaatru.mp3',
       coverUrl: PORTRAIT_MEERA,
       genre: 'Tamil Classical',
       moods: ['indian', 'tamil', 'rain', 'melody'],
@@ -898,7 +906,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Devika Nair',
       title: 'Nilavu Ozhukunnu',
       durationSeconds: 68,
-      audioUrl: '/audio/nilavu-ozhukunnu.wav',
+      audioUrl: '/audio/nilavu-ozhukunnu.mp3',
       coverUrl: PORTRAIT_DEVIKA,
       genre: 'Malayalam Indie',
       moods: ['indian', 'malayalam', 'dream pop', 'calm evening'],
@@ -923,7 +931,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Arjun Malhotra',
       title: 'Raat Di Roshni',
       durationSeconds: 66,
-      audioUrl: '/audio/raat-di-roshni.wav',
+      audioUrl: '/audio/raat-di-roshni.mp3',
       coverUrl: PORTRAIT_ARJUN,
       genre: 'Punjabi Chill',
       moods: ['indian', 'punjabi', 'night drive', 'electronic'],
@@ -948,7 +956,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Kabir Deshmukh',
       title: 'Pausachi Dhun',
       durationSeconds: 64,
-      audioUrl: '/audio/pausachi-dhun.wav',
+      audioUrl: '/audio/pausachi-dhun.mp3',
       coverUrl: PORTRAIT_KABIR,
       genre: 'Marathi Indie',
       moods: ['indian', 'marathi', 'rain', 'lofi'],
@@ -973,7 +981,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Rohan Chatterjee',
       title: 'Brishtir Gaan',
       durationSeconds: 72,
-      audioUrl: '/audio/brishtir-gaan.wav',
+      audioUrl: '/audio/brishtir-gaan.mp3',
       coverUrl: ART_MONSOON,
       genre: 'Bengali Classical',
       moods: ['indian', 'bengali', 'rain', 'acoustic'],
@@ -998,7 +1006,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Siddharth Kulkarni',
       title: 'Bengaluru Neralu',
       durationSeconds: 70,
-      audioUrl: '/audio/bengaluru-neralu.wav',
+      audioUrl: '/audio/bengaluru-neralu.mp3',
       coverUrl: PORTRAIT_SIDDHARTH,
       genre: 'Kannada Indie',
       moods: ['indian', 'kannada', 'acoustic', 'calm evening'],
@@ -1023,7 +1031,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Kavya Patel',
       title: 'Sabarmati Saanj',
       durationSeconds: 68,
-      audioUrl: '/audio/sabarmati-saanj.wav',
+      audioUrl: '/audio/sabarmati-saanj.mp3',
       coverUrl: PORTRAIT_KAVYA,
       genre: 'Gujarati Folk',
       moods: ['indian', 'gujarati', 'folk', 'calm evening'],
@@ -1048,7 +1056,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Subham Mohanty',
       title: 'Konark Lahari',
       durationSeconds: 72,
-      audioUrl: '/audio/konark-lahari.wav',
+      audioUrl: '/audio/konark-lahari.mp3',
       coverUrl: PORTRAIT_SUBHAM,
       genre: 'Odia Classical',
       moods: ['indian', 'odia', 'bansuri', 'relaxing'],
@@ -1073,7 +1081,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Pritam Baruah',
       title: 'Brahmaputra Kuoli',
       durationSeconds: 70,
-      audioUrl: '/audio/brahmaputra-kuoli.wav',
+      audioUrl: '/audio/brahmaputra-kuoli.mp3',
       coverUrl: PORTRAIT_PRITAM,
       genre: 'Assamese Folk',
       moods: ['indian', 'assamese', 'folk', 'ambient'],
@@ -1098,7 +1106,7 @@ function buildIndianCatalogSeed(now: string) {
       artistName: 'Zoya Dar',
       title: 'Dal Lake Khamoshi',
       durationSeconds: 76,
-      audioUrl: '/audio/dal-lake-khamoshi.wav',
+      audioUrl: '/audio/dal-lake-khamoshi.mp3',
       coverUrl: PORTRAIT_ZOYA,
       genre: 'Kashmiri Santoor',
       moods: ['indian', 'kashmiri', 'urdu', 'ghazal'],
@@ -1432,7 +1440,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Elena Vance',
       title: 'Nocturne in Glass',
       durationSeconds: 36,
-      audioUrl: '/audio/nocturne-in-glass.wav',
+      audioUrl: '/audio/nocturne-in-glass.mp3',
       coverUrl: ART_NOCTURNE,
       genre: 'Modern Classical',
       moods: ['calm evening', 'relaxing', 'focus', 'emotional'],
@@ -1455,7 +1463,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Kaito Sorel',
       title: 'Monolith Drift',
       durationSeconds: 36,
-      audioUrl: '/audio/monolith-drift.wav',
+      audioUrl: '/audio/monolith-drift.mp3',
       coverUrl: ART_STATIC,
       genre: 'Minimal Electronic',
       moods: ['focus', 'travel', 'calm evening'],
@@ -1478,7 +1486,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Monolith Ensemble',
       title: 'Basalt Mist',
       durationSeconds: 36,
-      audioUrl: '/audio/basalt-mist.wav',
+      audioUrl: '/audio/basalt-mist.mp3',
       coverUrl: ART_HORIZON,
       genre: 'Ambient',
       moods: ['relaxing', 'calm evening', 'focus'],
@@ -1501,7 +1509,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Vespera',
       title: 'Silver Frequency',
       durationSeconds: 36,
-      audioUrl: '/audio/silver-frequency.wav',
+      audioUrl: '/audio/silver-frequency.mp3',
       coverUrl: ART_SILENCE,
       genre: 'Minimal Electronic',
       moods: ['workout', 'party', 'travel'],
@@ -1524,7 +1532,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Kaito Sorel',
       title: 'Velvet Static',
       durationSeconds: 36,
-      audioUrl: '/audio/velvet-static.wav',
+      audioUrl: '/audio/velvet-static.mp3',
       coverUrl: ART_STATIC,
       genre: 'Lo-Fi',
       moods: ['focus', 'calm evening', 'relaxing'],
@@ -1547,7 +1555,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Elena Vance',
       title: 'Still Water Etude',
       durationSeconds: 36,
-      audioUrl: '/audio/still-water-etude.wav',
+      audioUrl: '/audio/still-water-etude.mp3',
       coverUrl: ART_SILENCE,
       genre: 'Modern Classical',
       moods: ['emotional', 'relaxing', 'calm evening'],
@@ -1570,7 +1578,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Vespera',
       title: 'Obsidian Horizon',
       durationSeconds: 36,
-      audioUrl: '/audio/obsidian-horizon.wav',
+      audioUrl: '/audio/obsidian-horizon.mp3',
       coverUrl: ART_HORIZON,
       genre: 'Minimal Electronic',
       moods: ['workout', 'travel', 'party'],
@@ -1593,7 +1601,7 @@ function buildSeedData(): DatabaseSchema {
       artistName: 'Monolith Ensemble',
       title: 'Kinetic Silence',
       durationSeconds: 36,
-      audioUrl: '/audio/kinetic-silence.wav',
+      audioUrl: '/audio/kinetic-silence.mp3',
       coverUrl: ART_NOCTURNE,
       genre: 'Ambient',
       moods: ['focus', 'travel', 'emotional'],
@@ -1859,10 +1867,58 @@ function buildSeedData(): DatabaseSchema {
 
 class AurixDatabase {
   private data: DatabaseSchema;
+  private supabaseSyncTimer: NodeJS.Timeout | null = null;
+  private supabaseHydrated = false;
 
   constructor() {
     this.data = this.load();
     this.ensureIndianCatalogMerged();
+  }
+
+  public async hydrateFromSupabase(): Promise<boolean> {
+    if (!isSupabaseConfigured()) return false;
+    try {
+      const remote = await loadAppStateFromSupabase();
+      if (remote && Array.isArray(remote.users) && remote.users.length > 0) {
+        this.data = {
+          ...this.data,
+          ...remote,
+          likedPlaylists: remote.likedPlaylists ?? {},
+          favourites: remote.favourites ?? {},
+          follows: remote.follows ?? {},
+          listeningHistory: Array.isArray(remote.listeningHistory) ? remote.listeningHistory : [],
+          friendRequests: Array.isArray(remote.friendRequests) ? remote.friendRequests : [],
+          friendships: Array.isArray(remote.friendships) ? remote.friendships : [],
+          jamRooms: Array.isArray(remote.jamRooms) ? remote.jamRooms : this.data.jamRooms,
+          notifications: Array.isArray(remote.notifications) ? remote.notifications : [],
+          reports: Array.isArray(remote.reports) ? remote.reports : [],
+          adminAuditLogs: Array.isArray(remote.adminAuditLogs) ? remote.adminAuditLogs : [],
+        };
+        this.supabaseHydrated = true;
+        this.ensureIndianCatalogMerged();
+        return true;
+      }
+      // First run on an empty Supabase database: seed initial state remotely
+      this.supabaseHydrated = true;
+      await saveAppStateToSupabase(this.data);
+      return true;
+    } catch (err) {
+      console.warn('Supabase hydration failed; continuing with local .aurix-data store:', err);
+      return false;
+    }
+  }
+
+  private scheduleSupabaseSync(): void {
+    if (!isSupabaseConfigured() || !this.supabaseHydrated) return;
+    if (this.supabaseSyncTimer) {
+      clearTimeout(this.supabaseSyncTimer);
+    }
+    this.supabaseSyncTimer = setTimeout(() => {
+      this.supabaseSyncTimer = null;
+      void saveAppStateToSupabase(this.data).catch((err) => {
+        console.warn('Background Supabase state sync failed; local backup preserved:', err);
+      });
+    }, 350);
   }
 
   private ensureIndianCatalogMerged(): void {
@@ -1886,6 +1942,14 @@ class AurixDatabase {
     const prevArtistCount = this.data.artists.length;
     this.data.artists = this.data.artists.filter((a) => !a.id.startsWith('jam-art-'));
     if (this.data.artists.length !== prevArtistCount) changed = true;
+
+    // Migrate legacy uncompressed local .wav track URLs to compressed .mp3 equivalents
+    for (const track of this.data.tracks) {
+      if (track.audioUrl.startsWith('/audio/') && track.audioUrl.endsWith('.wav')) {
+        track.audioUrl = track.audioUrl.replace(/\.wav$/i, '.mp3');
+        changed = true;
+      }
+    }
 
     for (const artist of [...indian.artists].reverse()) {
       const existing = this.data.artists.find((a) => a.id === artist.id);
@@ -1942,8 +2006,9 @@ class AurixDatabase {
 
   private load(): DatabaseSchema {
     try {
-      if (fs.existsSync(DB_PATH)) {
-        const raw = fs.readFileSync(DB_PATH, 'utf-8');
+      const dbPath = getDbPath();
+      if (fs.existsSync(dbPath)) {
+        const raw = fs.readFileSync(dbPath, 'utf-8');
         const parsed = JSON.parse(raw) as DatabaseSchema;
         if (parsed && Array.isArray(parsed.tracks) && parsed.tracks.length > 0) {
           return parsed;
@@ -1963,10 +2028,27 @@ class AurixDatabase {
   }
 
   public save(): void {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${DB_PATH}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');
-    fs.renameSync(tmp, DB_PATH);
+    const tryWrite = (dir: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.join(dir, 'aurix-db.json');
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');
+      fs.renameSync(tmp, target);
+    };
+
+    try {
+      tryWrite(activeDataDir);
+    } catch {
+      const fallbackDir = path.join(os.tmpdir(), 'aurix-data');
+      activeDataDir = fallbackDir;
+      try {
+        tryWrite(fallbackDir);
+      } catch (err) {
+        console.warn('Unable to persist AURIX database to disk; continuing in memory:', err);
+      }
+    }
+
+    this.scheduleSupabaseSync();
   }
 
   public sanitizeUser(u: StoredUser): UserProfile {

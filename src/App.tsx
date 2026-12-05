@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Bell, User, WifiOff } from 'lucide-react';
+import { Bell, Settings, User, WifiOff } from 'lucide-react';
 import { Artwork } from './components/common/Artwork';
 import { AurixLogo } from './components/common/AurixLogo';
 import { AuthModal } from './components/common/AuthModal';
@@ -198,31 +198,39 @@ const AurixShell: React.FC = () => {
         )}
       </div>
 
-      <main className="md:pl-[272px] lg:pl-[288px] pb-44 md:pb-32 pt-4 md:pt-[72px]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-10">
+      <main className="md:pl-[272px] lg:pl-[288px] pb-[calc(11.5rem+env(safe-area-inset-bottom))] md:pb-32 pt-3 sm:pt-4 md:pt-[72px]">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-10">
           {/* Minimal non-sticky floating glass mobile brand capsule (preserves <15% fixed chrome cap) */}
-          <div className="md:hidden flex items-center justify-between mb-5 px-4 py-2.5 rounded-full liquid-glass-floating">
+          <div className="md:hidden flex items-center justify-between gap-2 mb-5 px-3.5 py-2 rounded-full liquid-glass-floating">
             <button
               type="button"
               onClick={() => setNav('home')}
-              className="flex items-center gap-2 font-display text-sm font-bold tracking-[0.22em] text-[#F5F5F5]"
+              className="flex items-center gap-2 font-display text-sm font-bold tracking-[0.22em] text-[#F5F5F5] shrink-0"
             >
               <AurixLogo className="w-5 h-5 text-[#F5F5F5]" />
               <span>AURIX</span>
             </button>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setNav('discover-ai')}
-                className="px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#F5F5F5]"
+                className="px-2.5 py-1.5 rounded-full liquid-glass-pill text-xs text-[#F5F5F5] shrink-0"
               >
                 AI
+              </button>
+              <button
+                type="button"
+                onClick={() => setNav('settings')}
+                aria-label="Settings"
+                className="w-8 h-8 rounded-full liquid-glass-pill flex items-center justify-center text-[#E5E5E5] shrink-0"
+              >
+                <Settings className="w-3.5 h-3.5" />
               </button>
               {user ? (
                 <button
                   type="button"
                   onClick={() => setNav('profile')}
-                  className="px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#F5F5F5]"
+                  className="px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#F5F5F5] max-w-[100px] truncate"
                 >
                   @{user.username}
                 </button>
@@ -230,7 +238,7 @@ const AurixShell: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setAuthModalOpen(true)}
-                  className="px-3.5 py-1.5 rounded-full bg-[#F5F5F5] text-[#080808] text-xs font-semibold"
+                  className="px-3 py-1.5 rounded-full bg-[#F5F5F5] text-[#080808] text-xs font-semibold shrink-0"
                 >
                   Sign In
                 </button>

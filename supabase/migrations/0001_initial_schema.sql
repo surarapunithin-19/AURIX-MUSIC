@@ -320,5 +320,34 @@ CREATE POLICY "Public playlists or own playlists readable" ON playlists FOR SELE
 CREATE POLICY "Users manage own playlists" ON playlists FOR ALL USING (auth.uid() = owner_id);
 CREATE POLICY "Users manage own favourites" ON favourites FOR ALL USING (auth.uid() = user_id);
 CREATE POLICY "Users manage own listening history" ON listening_history FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users view own notifications" ON notifications FOR ALL USING (auth.uid() = user_id);
+CREATE POLICY "Users view own notifications" ON notifications FOR SELECT USING (auth.uid() = user_id);
 CREATE POLICY "Users manage own preferences" ON user_preferences FOR ALL USING (auth.uid() = user_id);
+
+-- 27. Server-side credentials, persistent sessions, and durable state snapshot
+-- RLS is enabled with no public/anon policies so only the backend service role can access these tables.
+CREATE TABLE IF NOT EXISTS user_credentials (
+  user_id UUID PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+  password_hash TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  user_key TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_key ON user_sessions(user_key);
+
+CREATE TABLE IF NOT EXISTS aurix_app_state (
+  state_key TEXT PRIMARY KEY,
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE user_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE aurix_app_state ENABLE ROW LEVEL SECURITY;
+

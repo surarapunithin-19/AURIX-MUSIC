@@ -1,4 +1,4 @@
-import type { Track } from '../types/aurix';
+import type { Track } from '../types/aurix.ts';
 
 export interface RawYouTubeVideoInput {
   id: string;

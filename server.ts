@@ -1,14 +1,29 @@
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
+import { fileURLToPath } from 'url';
 import { z } from 'zod';
-import { generateAurixRecommendations } from './server/gemini';
-import { attachJamWebSocketServer, broadcastRoomState } from './server/jamSocket';
-import { aurixDb, defaultPreferences, hashSecret, verifySecret, type StoredUser } from './server/store';
-import { isSupabaseConfigured, searchSupabaseTracks } from './server/supabaseSync';
+import { generateAurixRecommendations } from './server/gemini.ts';
+import { attachJamWebSocketServer, broadcastRoomState } from './server/jamSocket.ts';
+import {
+  evaluateAdminClaim,
+  hashSessionToken,
+  signSessionToken,
+  verifyInviteCode,
+  verifySessionTokenSignature,
+} from './server/security.ts';
+import { aurixDb, defaultPreferences, hashSecret, verifySecret, type StoredUser } from './server/store.ts';
+import {
+  deleteSessionFromSupabase,
+  deleteUserSessionsFromSupabase,
+  isSupabaseConfigured,
+  loadValidSessionsFromSupabase,
+  saveSessionToSupabase,
+  searchSupabaseTracks,
+} from './server/supabaseSync.ts';
 import {
   DISCOVER_GENRES,
   fetchYouTubeDiscover,
@@ -18,34 +33,53 @@ import {
   REGIONAL_INDIA_LANGUAGES,
   REGIONAL_INDIA_TAGS,
   searchYouTubeMusic,
-} from './server/youtube';
-import type { Track, UserProfile } from './src/types/aurix';
-import { isFullLengthAudioTrack, parseLrcLyrics, rankTrackSearchMatches } from './src/utils/audioSync';
-import { mergeAndDedupeGlobalSearch } from './src/utils/searchMerge';
+} from './server/youtube.ts';
+import type { Track, UserProfile } from './src/types/aurix.ts';
+import { isFullLengthAudioTrack, parseLrcLyrics, rankTrackSearchMatches } from './src/utils/audioSync.ts';
+import { mergeAndDedupeGlobalSearch } from './src/utils/searchMerge.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const IS_COMPILED_SERVER = import.meta.url.endsWith('.js');
+const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.K_SERVICE) ||
+  Boolean(process.env.RENDER) ||
+  IS_COMPILED_SERVER;
 
 interface SessionRecord {
-  token: string;
+  tokenHash: string;
   userId: string;
   expiresAt: number;
 }
 
+// Indexed by SHA-256(token) so raw bearer tokens are never stored in memory or DB
 const activeSessions = new Map<string, SessionRecord>();
 
 function issueSessionToken(userId: string): string {
-  const raw = crypto.randomBytes(32).toString('hex');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(`${userId}:${raw}`).digest('hex');
-  const token = `${raw}.${sig}`;
-  activeSessions.set(token, {
-    token,
+  const token = signSessionToken(userId, SESSION_SECRET);
+  const tokenHash = hashSessionToken(token);
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  activeSessions.set(tokenHash, {
+    tokenHash,
     userId,
-    expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 7,
+    expiresAt,
   });
+  void saveSessionToSupabase(tokenHash, userId, expiresAt).catch(() => {});
   return token;
+}
+
+function revokeUserSessions(userId: string): void {
+  for (const [tokenHash, rec] of activeSessions.entries()) {
+    if (rec.userId === userId) {
+      activeSessions.delete(tokenHash);
+    }
+  }
+  void deleteUserSessionsFromSupabase(userId).catch(() => {});
 }
 
 interface AuthedRequest extends Request {
@@ -56,9 +90,21 @@ function resolveUserFromRequest(req: Request): StoredUser | undefined {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return undefined;
   const token = header.slice('Bearer '.length).trim();
-  const rec = activeSessions.get(token);
+  if (!token) return undefined;
+  const tokenHash = hashSessionToken(token);
+  const rec = activeSessions.get(tokenHash);
   if (!rec || rec.expiresAt < Date.now()) {
-    activeSessions.delete(token);
+    if (rec) {
+      activeSessions.delete(tokenHash);
+      void deleteSessionFromSupabase(tokenHash).catch(() => {});
+    }
+    return undefined;
+  }
+  // Verify cryptographic signature when SESSION_SECRET is stable in current process
+  // (Sessions hydrated from Supabase across restarts with an ephemeral secret still match tokenHash + expiresAt)
+  const hasExplicitSecret = Boolean(process.env.SESSION_SECRET?.trim());
+  if (hasExplicitSecret && !verifySessionTokenSignature(token, rec.userId, SESSION_SECRET)) {
+    activeSessions.delete(tokenHash);
     return undefined;
   }
   const user = aurixDb.state.users.find((u) => u.id === rec.userId && !u.isSuspended);
@@ -91,12 +137,19 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   next();
 }
 
-// Lightweight sliding-window rate limiter
+// Lightweight sliding-window rate limiter with periodic cleanup
 const rateBuckets = new Map<string, number[]>();
 function rateLimit(maxRequests: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction) => {
     const key = `${req.ip}:${req.path}`;
     const now = Date.now();
+    if (rateBuckets.size > 2000) {
+      for (const [bucketKey, timestamps] of rateBuckets.entries()) {
+        if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] > 15 * 60_000) {
+          rateBuckets.delete(bucketKey);
+        }
+      }
+    }
     const list = (rateBuckets.get(key) ?? []).filter((ts) => now - ts < windowMs);
     if (list.length >= maxRequests) {
       return res.status(429).json({ error: 'Too many requests. Please pause briefly and try again.' });
@@ -105,6 +158,23 @@ function rateLimit(maxRequests: number, windowMs: number) {
     rateBuckets.set(key, list);
     next();
   };
+}
+
+function getAllowedCorsOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const rawList = [process.env.CORS_ORIGIN || '', process.env.APP_URL || '']
+    .join(',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const item of rawList) {
+    try {
+      origins.add(new URL(item).origin);
+    } catch {
+      // Ignore invalid URL entries
+    }
+  }
+  return origins;
 }
 
 function isSafeMediaUrl(url: string): boolean {
@@ -130,9 +200,57 @@ function isSafeMediaUrl(url: string): boolean {
 }
 
 async function startServer() {
+  if (!process.env.INVITE_CODE?.trim()) {
+    console.warn(
+      '[AURIX] WARNING: INVITE_CODE is not set. Account registration is currently open without an invite code.'
+    );
+  }
+  if (IS_PRODUCTION && !process.env.ADMIN_PASSCODE?.trim()) {
+    console.warn(
+      '[AURIX] WARNING: ADMIN_PASSCODE is not set in production. The /api/admin/claim endpoint is disabled.'
+    );
+  }
+
+  if (isSupabaseConfigured()) {
+    const hydrated = await aurixDb.hydrateFromSupabase();
+    const persistedSessions = await loadValidSessionsFromSupabase();
+    for (const s of persistedSessions) {
+      activeSessions.set(s.tokenHash, s);
+    }
+    console.log(
+      `[AURIX] Supabase persistence ${hydrated ? 'connected' : 'fallback to local store'} (${persistedSessions.length} active sessions loaded).`
+    );
+  } else {
+    console.log('[AURIX] Using local .aurix-data store (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for cloud persistence).');
+  }
+
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  // Explicit origin-matched CORS only for configured APP_URL / CORS_ORIGIN (never wildcard *)
+  const allowedOrigins = getAllowedCorsOrigins();
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    }
+    next();
+  });
+
+  // Rewrite legacy local .wav requests to compressed .mp3 equivalents before static serving
+  app.use('/audio', (req, _res, next) => {
+    if (/\.wav(\?.*)?$/i.test(req.url)) {
+      req.url = req.url.replace(/\.wav(\?.*)?$/i, '.mp3$1');
+    }
+    next();
+  });
 
   // Serve static audio and icons with Range support for instant HTML5 Audio seeking
   app.use(express.static(path.resolve('public'), { acceptRanges: true }));
@@ -200,6 +318,8 @@ async function startServer() {
         ? state.friendRequests.filter((r) => r.receiverId === userId || r.senderId === userId)
         : [],
       adminClaimed: Boolean(process.env.ADMIN_PASSCODE?.trim() || state.adminPasscodeHash),
+      adminClaimEnabled: Boolean(process.env.ADMIN_PASSCODE?.trim()) || !IS_PRODUCTION,
+      inviteCodeRequired: Boolean(process.env.INVITE_CODE?.trim()),
       supabaseConfigured: isSupabaseConfigured(),
       youtubeConfigured: isYouTubeConfigured(),
     });
@@ -218,12 +338,17 @@ async function startServer() {
     displayName: z.string().min(2).max(48),
     password: z.string().min(6).max(128),
     accountType: z.enum(['listener', 'artist']).optional(),
+    inviteCode: z.string().max(128).optional(),
   });
 
-  app.post('/api/auth/register', rateLimit(15, 60_000), (req, res) => {
+  app.post('/api/auth/register', rateLimit(10, 60_000), (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Please complete all fields with a valid email, username, and password (6+ chars).' });
+    }
+    const inviteCheck = verifyInviteCode(parsed.data.inviteCode, process.env.INVITE_CODE);
+    if (!inviteCheck.ok) {
+      return res.status(403).json({ error: inviteCheck.error || 'Invalid invite code.' });
     }
     const { email, username, displayName, password, accountType } = parsed.data;
     const normalizedEmail = email.toLowerCase();
@@ -289,7 +414,7 @@ async function startServer() {
     password: z.string().min(1),
   });
 
-  app.post('/api/auth/login', rateLimit(20, 60_000), (req, res) => {
+  app.post('/api/auth/login', rateLimit(15, 60_000), (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Enter a valid email and password.' });
@@ -310,7 +435,9 @@ async function startServer() {
   app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
     const header = req.headers.authorization;
     if (header?.startsWith('Bearer ')) {
-      activeSessions.delete(header.slice('Bearer '.length).trim());
+      const tokenHash = hashSessionToken(header.slice('Bearer '.length).trim());
+      activeSessions.delete(tokenHash);
+      void deleteSessionFromSupabase(tokenHash).catch(() => {});
     }
     if (req.user) {
       req.user.isOnline = false;
@@ -357,6 +484,7 @@ async function startServer() {
 
   app.delete('/api/account', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.user!.id;
+    revokeUserSessions(uid);
     aurixDb.state.users = aurixDb.state.users.filter((u) => u.id !== uid);
     aurixDb.state.playlists = aurixDb.state.playlists.filter((p) => p.ownerId !== uid);
     delete aurixDb.state.favourites[uid];
@@ -612,18 +740,18 @@ async function startServer() {
     // Attempt free LRCLIB lookup when artist & title are provided (never fabricates lyrics)
     const title = String(req.query.title || '').trim().slice(0, 100);
     const artist = String(req.query.artist || '').trim().slice(0, 100);
+    let lrclibFailed = false;
     if (title && artist) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
       try {
         const url = new URL('https://lrclib.net/api/get');
         url.searchParams.set('track_name', title);
         url.searchParams.set('artist_name', artist);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
         const resp = await fetch(url.toString(), {
           signal: controller.signal,
           headers: { 'User-Agent': 'AURIX/1.0 (https://aurix.audio)' },
         });
-        clearTimeout(timer);
 
         if (resp.ok) {
           const payload = (await resp.json()) as {
@@ -662,15 +790,21 @@ async function startServer() {
               },
             });
           }
+        } else if (resp.status >= 500 || resp.status === 429) {
+          lrclibFailed = true;
         }
       } catch {
-        // Fall through to clean unavailable state
+        lrclibFailed = true;
+      } finally {
+        clearTimeout(timer);
       }
     }
 
     return res.json({
       available: false,
-      message: 'Synchronized lyrics are unavailable for this track.',
+      message: lrclibFailed
+        ? 'Lyrics provider is temporarily unavailable. Playback continues normally.'
+        : 'Synchronized lyrics are unavailable for this track.',
     });
   });
 
@@ -1199,28 +1333,21 @@ async function startServer() {
     res.status(201).json({ report });
   });
 
-  // First-run Admin Claim / Passcode Verification (follows secure first-run bootstrap pattern)
-  app.post('/api/admin/claim', requireAuth, rateLimit(10, 60_000), (req: AuthedRequest, res) => {
-    const passcode = String(req.body?.passcode || '').trim();
-    if (passcode.length < 6) {
-      return res.status(400).json({ error: 'Passcode must be at least 6 characters.' });
+  // Admin Claim / Passcode Verification (disabled in production if ADMIN_PASSCODE is unset)
+  app.post('/api/admin/claim', requireAuth, rateLimit(8, 60_000), (req: AuthedRequest, res) => {
+    const passcode = String(req.body?.passcode || '');
+    const evaluation = evaluateAdminClaim({
+      isProduction: IS_PRODUCTION,
+      envPasscode: process.env.ADMIN_PASSCODE,
+      storedHash: aurixDb.state.adminPasscodeHash,
+      providedPasscode: passcode,
+      verifyHash: verifySecret,
+    });
+    if (!evaluation.allowed) {
+      return res.status(evaluation.status ?? 403).json({ error: evaluation.error || 'Admin access denied.' });
     }
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-
-    if (envPasscode) {
-      // Configured env passcode always overrides claimed fallback
-      const a = Buffer.from(passcode);
-      const b = Buffer.from(envPasscode);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return res.status(403).json({ error: 'Invalid administrator passcode.' });
-      }
-    } else if (!aurixDb.state.adminPasscodeHash) {
-      // First-run atomic bootstrap claim
-      aurixDb.state.adminPasscodeHash = hashSecret(passcode);
-    } else {
-      if (!verifySecret(passcode, aurixDb.state.adminPasscodeHash)) {
-        return res.status(403).json({ error: 'Invalid administrator passcode.' });
-      }
+    if (evaluation.mode === 'bootstrap') {
+      aurixDb.state.adminPasscodeHash = hashSecret(passcode.trim());
     }
 
     if (!req.user!.roles.includes('admin')) {
@@ -1290,6 +1417,9 @@ async function startServer() {
       return res.status(400).json({ error: 'Cannot suspend your own admin account.' });
     }
     target.isSuspended = Boolean(req.body?.suspend);
+    if (target.isSuspended) {
+      revokeUserSessions(target.id);
+    }
     aurixDb.addAuditLog(
       aurixDb.sanitizeUser(req.user!),
       target.isSuspended ? 'USER_SUSPENDED' : 'USER_RESTORED',
@@ -1336,7 +1466,14 @@ async function startServer() {
   const server = http.createServer(app);
   attachJamWebSocketServer(server);
 
-  if (process.env.NODE_ENV !== 'production') {
+  const compiledDistDir = path.resolve(SERVER_DIR, '..', 'dist');
+  const cwdDistDir = path.resolve('dist');
+  const distDir = fs.existsSync(path.join(cwdDistDir, 'index.html'))
+    ? cwdDistDir
+    : compiledDistDir;
+
+  if (!IS_PRODUCTION) {
+    const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -1350,15 +1487,31 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve('dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        etag: true,
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'registerSW.js') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'API route not found.' });
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`AURIX server listening on http://localhost:${PORT}`);
+    console.log(
+      `AURIX server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`
+    );
   });
 }
 

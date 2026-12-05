@@ -77,7 +77,7 @@ export const ArtistsPage: React.FC = () => {
   const [myTracks, setMyTracks] = useState<Track[]>([]);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadGenre, setUploadGenre] = useState('Indian Indie');
-  const [uploadAudioUrl, setUploadAudioUrl] = useState('/audio/monsoon-raga.wav');
+  const [uploadAudioUrl, setUploadAudioUrl] = useState('/audio/monsoon-raga.mp3');
   const [uploadLicense, setUploadLicense] = useState('CC-BY 4.0 Original Master');
   const [uploadRightsHolder, setUploadRightsHolder] = useState('');
   const [uploadLyrics, setUploadLyrics] = useState('');

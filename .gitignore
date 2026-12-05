@@ -1,9 +1,12 @@
 node_modules/
 build/
 dist/
+dist-server/
+dev-dist/
 coverage/
 .DS_Store
 *.log
+.env
 .env*
 !.env.example
 .aurix-data/

@@ -27,10 +27,15 @@ export const MobileNavBar: React.FC = () => {
   const { activeNav, setNav } = useAurixStore();
 
   return (
-    <nav
-      aria-label="Mobile navigation"
-      className="md:hidden fixed bottom-3 left-3.5 right-3.5 z-30 liquid-glass-floating rounded-full px-1.5 py-1.5"
-    >
+    <>
+      <div
+        aria-hidden="true"
+        className="md:hidden pointer-events-none fixed inset-x-0 bottom-0 h-44 z-20 aurix-bottom-scrim"
+      />
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] left-3 right-3 z-30 liquid-glass-floating !bg-[#111114]/90 rounded-full px-1.5 py-1.5"
+      >
       <div className="grid grid-cols-5 items-center gap-0.5">
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;
@@ -64,5 +69,6 @@ export const MobileNavBar: React.FC = () => {
         })}
       </div>
     </nav>
+    </>
   );
 };

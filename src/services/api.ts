@@ -14,6 +14,7 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../types/aurix';
+import { resolveApiUrl } from '../utils/endpoints';
 
 // Auth bearer token stays strictly in JS memory (never persisted to localStorage)
 let authToken: string | null = null;
@@ -37,7 +38,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const url = resolveApiUrl(path, import.meta.env.VITE_API_BASE_URL);
+  const res = await fetch(url, { ...options, headers });
   const text = await res.text();
   let data: unknown = {};
   try {
@@ -85,6 +87,8 @@ export interface CatalogPayload {
   notifications: NotificationItem[];
   friendRequests: FriendRequest[];
   adminClaimed: boolean;
+  adminClaimEnabled?: boolean;
+  inviteCodeRequired?: boolean;
   supabaseConfigured?: boolean;
   youtubeConfigured?: boolean;
 }
@@ -116,6 +120,7 @@ export const aurixApi = {
     displayName: string;
     password: string;
     accountType?: 'listener' | 'artist';
+    inviteCode?: string;
   }) {
     return request<{ token: string; user: UserProfile }>('/api/auth/register', {
       method: 'POST',

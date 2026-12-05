@@ -72,6 +72,18 @@
   background-attachment: fixed;
 }
 
+@media (max-width: 767px) {
+  .aurix-ambient-canvas {
+    background-attachment: scroll;
+  }
+  button,
+  a,
+  input {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+}
+
 /* ============================================================================
    FLOATING LIQUID GLASS OPTICAL SYSTEM (iOS / visionOS-inspired monochrome)
    - Declared in @layer components so Tailwind fixed/sticky utilities always win

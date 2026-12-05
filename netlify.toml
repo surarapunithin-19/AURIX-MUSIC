@@ -1,0 +1,33 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# Proxy API requests to your Render backend when hosting the static frontend on Netlify.
+# Replace https://your-aurix-service.onrender.com with your actual Render service URL.
+[[redirects]]
+  from = "/api/*"
+  to = "https://your-aurix-service.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+# SPA fallback so client-side routes always load index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Ensure fresh builds and service worker updates are picked up immediately
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+[[headers]]
+  for = "/registerSW.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"

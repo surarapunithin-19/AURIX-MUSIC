@@ -1,5 +1,5 @@
-import type { Album, Artist, Track } from '../src/types/aurix';
-import { mapYouTubeVideoToTrack } from '../src/utils/youtubeParsing';
+import type { Album, Artist, Track } from '../src/types/aurix.ts';
+import { mapYouTubeVideoToTrack } from '../src/utils/youtubeParsing.ts';
 
 export interface YouTubeApiError {
   status?: number;

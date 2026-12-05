@@ -1,4 +1,4 @@
-import type { JamPlaybackState, LyricLine, RepeatMode, Track } from '../types/aurix';
+import type { JamPlaybackState, LyricLine, RepeatMode, Track } from '../types/aurix.ts';
 
 /**
  * Formats seconds as M:SS with tabular-ready zero padding.

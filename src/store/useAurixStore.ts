@@ -43,6 +43,8 @@ interface AurixStore {
   notifications: NotificationItem[];
   friendRequests: FriendRequest[];
   adminClaimed: boolean;
+  adminClaimEnabled: boolean;
+  inviteCodeRequired: boolean;
   supabaseConfigured: boolean;
   youtubeConfigured: boolean;
   recentSearches: string[];
@@ -64,6 +66,7 @@ interface AurixStore {
     displayName: string;
     password: string;
     accountType?: 'listener' | 'artist';
+    inviteCode?: string;
   }) => Promise<void>;
   logout: () => Promise<void>;
   setUser: (user: UserProfile | null) => void;
@@ -145,6 +148,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   notifications: initialCache?.notifications ?? [],
   friendRequests: initialCache?.friendRequests ?? [],
   adminClaimed: Boolean(initialCache?.adminClaimed),
+  adminClaimEnabled: initialCache?.adminClaimEnabled !== false,
+  inviteCodeRequired: Boolean(initialCache?.inviteCodeRequired),
   supabaseConfigured: Boolean(initialCache?.supabaseConfigured),
   youtubeConfigured: Boolean(initialCache?.youtubeConfigured),
   recentSearches: loadRecentSearches(),
@@ -213,6 +218,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
         notifications: data.notifications,
         friendRequests: data.friendRequests,
         adminClaimed: data.adminClaimed,
+        adminClaimEnabled: data.adminClaimEnabled !== false,
+        inviteCodeRequired: Boolean(data.inviteCodeRequired),
         supabaseConfigured: Boolean(data.supabaseConfigured),
         youtubeConfigured: Boolean(data.youtubeConfigured),
         loading: false,

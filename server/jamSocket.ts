@@ -1,9 +1,9 @@
 import crypto from 'crypto';
 import type { Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { JamRoom } from '../src/types/aurix';
-import { computeExpectedJamPosition, reorderList } from '../src/utils/audioSync';
-import { aurixDb } from './store';
+import type { JamRoom } from '../src/types/aurix.ts';
+import { computeExpectedJamPosition, reorderList } from '../src/utils/audioSync.ts';
+import { aurixDb } from './store.ts';
 
 interface ClientMeta {
   ws: WebSocket;
@@ -14,6 +14,8 @@ interface ClientMeta {
   avatarUrl: string;
   lastMessageAt: number;
   lastMessageText: string;
+  chatTimestamps: number[];
+  actionTimestamps: number[];
 }
 
 const clients = new Set<ClientMeta>();
@@ -50,7 +52,9 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
 
   server.on('upgrade', (req, socket, head) => {
     try {
-      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      const rawUrl = req.url || '/';
+      const queryIdx = rawUrl.indexOf('?');
+      const pathname = queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
       if (pathname !== '/ws/jam') return;
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
@@ -70,6 +74,8 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
       avatarUrl: '/src/assets/images/album_nocturne_glass_1796450253769.jpg',
       lastMessageAt: 0,
       lastMessageText: '',
+      chatTimestamps: [],
+      actionTimestamps: [],
     };
     clients.add(meta);
 
@@ -79,6 +85,20 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
       try {
         const msg = JSON.parse(String(rawData)) as Record<string, unknown>;
         const type = String(msg.type || '');
+        const packetNowMs = Date.now();
+        if (type !== 'jam:ping') {
+          meta.actionTimestamps = meta.actionTimestamps.filter((ts) => packetNowMs - ts < 10_000);
+          if (meta.actionTimestamps.length >= 30) {
+            ws.send(
+              JSON.stringify({
+                type: 'jam:error',
+                error: 'Too many Jam actions in a short time. Please pause briefly.',
+              })
+            );
+            return;
+          }
+          meta.actionTimestamps.push(packetNowMs);
+        }
 
         if (type === 'jam:ping') {
           ws.send(
@@ -327,9 +347,19 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
 
           if (!content && !reaction && !sharedTrackId) return;
 
-          // Basic spam guard
+          // Basic spam & burst guard
           if (nowMs - meta.lastMessageAt < 600) {
             ws.send(JSON.stringify({ type: 'jam:error', error: 'Slow down a moment before sending another message.' }));
+            return;
+          }
+          meta.chatTimestamps = meta.chatTimestamps.filter((ts) => nowMs - ts < 15_000);
+          if (meta.chatTimestamps.length >= 8) {
+            ws.send(
+              JSON.stringify({
+                type: 'jam:error',
+                error: 'You are sending messages too quickly. Wait a few seconds and try again.',
+              })
+            );
             return;
           }
           if (content && content === meta.lastMessageText && nowMs - meta.lastMessageAt < 4000) {
@@ -338,6 +368,7 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
           }
           meta.lastMessageAt = nowMs;
           meta.lastMessageText = content;
+          meta.chatTimestamps.push(nowMs);
 
           room.messages.push({
             id: `jm-${crypto.randomUUID().slice(0, 8)}`,

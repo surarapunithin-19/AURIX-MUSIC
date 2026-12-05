@@ -33,9 +33,9 @@ export const MobileFloatingPlayer: React.FC = () => {
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-        className="md:hidden fixed bottom-[80px] left-3.5 right-3.5 z-30"
+        className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-30"
       >
-        <div className="liquid-glass-floating rounded-full pl-2.5 pr-1.5 py-1.5 flex items-center gap-3">
+        <div className="liquid-glass-floating !bg-[#121216]/90 rounded-full pl-2.5 pr-1.5 py-1.5 flex items-center gap-3">
           <Artwork
             src={featured.coverUrl}
             alt={featured.title}
@@ -71,9 +71,9 @@ export const MobileFloatingPlayer: React.FC = () => {
       initial={{ opacity: 0.88, scale: 0.985 }}
       animate={{ opacity: 1, scale: 1 }}
       transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-      className="md:hidden fixed bottom-[80px] left-3.5 right-3.5 z-30"
+      className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-30"
     >
-      <div className="relative liquid-glass-floating rounded-full pl-2.5 pr-1.5 py-1.5 overflow-hidden">
+      <div className="relative liquid-glass-floating !bg-[#121216]/90 rounded-full pl-2.5 pr-1.5 py-1.5 overflow-hidden">
         <div className="flex items-center gap-2.5">
           <button
             type="button"

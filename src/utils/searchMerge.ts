@@ -1,5 +1,5 @@
-import type { Album, Artist, Track } from '../types/aurix';
-import { isFullLengthAudioTrack, rankTrackSearchMatches } from './audioSync';
+import type { Album, Artist, Track } from '../types/aurix.ts';
+import { isFullLengthAudioTrack, rankTrackSearchMatches } from './audioSync.ts';
 
 export interface GlobalSearchInput {
   query: string;
