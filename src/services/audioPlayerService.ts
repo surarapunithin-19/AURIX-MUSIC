@@ -42,6 +42,7 @@ class AudioPlayerService {
   private rafId: number | null = null;
   private volumeRampRafId: number | null = null;
   private lastPersistedAt = 0;
+  private sleepFadeFactor = 1;
 
   private state: AudioEngineSnapshot = {
     currentTrack: null,
@@ -58,7 +59,7 @@ class AudioPlayerService {
     this.audio = new Audio();
     this.audio.preload = 'auto';
     this.audio.crossOrigin = 'anonymous';
-    this.audio.volume = this.state.volume;
+    this.audio.volume = this.state.volume * this.sleepFadeFactor;
 
     this.audio.addEventListener('loadstart', () => {
       if (this.ytActive) return;
@@ -67,21 +68,25 @@ class AudioPlayerService {
 
     this.audio.addEventListener('canplay', () => {
       if (this.ytActive) return;
+      const duration = Number.isFinite(this.audio.duration)
+        ? this.audio.duration
+        : this.state.currentTrack?.durationSeconds ?? 0;
       this.patch({
         isLoading: false,
-        duration: Number.isFinite(this.audio.duration)
-          ? this.audio.duration
-          : this.state.currentTrack?.durationSeconds ?? 0,
+        duration,
       });
+      this.updateMediaSessionPosition(this.audio.currentTime || 0, duration);
     });
 
     this.audio.addEventListener('loadedmetadata', () => {
       if (this.ytActive) return;
+      const duration = Number.isFinite(this.audio.duration)
+        ? this.audio.duration
+        : this.state.currentTrack?.durationSeconds ?? 0;
       this.patch({
-        duration: Number.isFinite(this.audio.duration)
-          ? this.audio.duration
-          : this.state.currentTrack?.durationSeconds ?? 0,
+        duration,
       });
+      this.updateMediaSessionPosition(this.audio.currentTime || 0, duration);
     });
 
     this.audio.addEventListener('timeupdate', () => {
@@ -97,14 +102,17 @@ class AudioPlayerService {
       if (this.ytActive) return;
       this.patch({ isPlaying: true, isLoading: false, error: null });
       this.updateMediaSessionPlaybackState('playing');
+      this.updateMediaSessionPosition(this.audio.currentTime || 0);
       this.startHighRefreshLoop();
     });
 
     this.audio.addEventListener('pause', () => {
       if (this.ytActive) return;
       this.stopHighRefreshLoop();
-      this.patch({ isPlaying: false, currentTime: this.audio.currentTime || this.state.currentTime });
+      const cur = this.audio.currentTime || this.state.currentTime;
+      this.patch({ isPlaying: false, currentTime: cur });
       this.updateMediaSessionPlaybackState('paused');
+      this.updateMediaSessionPosition(cur);
     });
 
     this.audio.addEventListener('ended', () => {
@@ -283,24 +291,28 @@ class AudioPlayerService {
             const YTState = window.YT?.PlayerState;
             if (!YTState) return;
             if (event.data === YTState.PLAYING) {
-              const dur = event.target.getDuration();
+              const rawDur = event.target.getDuration();
+              const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.state.duration;
+              const cur = Number(event.target.getCurrentTime?.() || this.state.currentTime || 0);
               this.patch({
                 isPlaying: true,
                 isLoading: false,
                 error: null,
-                duration: Number.isFinite(dur) && dur > 0 ? dur : this.state.duration,
+                duration: dur,
               });
               this.updateMediaSessionPlaybackState('playing');
+              this.updateMediaSessionPosition(cur, dur);
               this.startHighRefreshLoop();
             } else if (event.data === YTState.PAUSED) {
               this.stopHighRefreshLoop();
-              const cur = event.target.getCurrentTime();
+              const cur = Number(event.target.getCurrentTime?.() || this.state.currentTime || 0);
               this.patch({
                 isPlaying: false,
                 isLoading: false,
                 currentTime: Number.isFinite(cur) ? cur : this.state.currentTime,
               });
               this.updateMediaSessionPlaybackState('paused');
+              this.updateMediaSessionPosition(cur);
             } else if (event.data === YTState.BUFFERING) {
               this.patch({ isLoading: true });
             } else if (event.data === YTState.ENDED) {
@@ -333,7 +345,8 @@ class AudioPlayerService {
   private applyYouTubeVolume(volume01: number, muted: boolean): void {
     if (!this.ytPlayer || !this.ytReady) return;
     try {
-      const pct = Math.round(Math.max(0, Math.min(1, volume01)) * 100);
+      const effective01 = volume01 * this.sleepFadeFactor;
+      const pct = Math.round(Math.max(0, Math.min(1, effective01)) * 100);
       this.ytPlayer.setVolume(pct);
       if (muted || pct === 0) {
         this.ytPlayer.mute();
@@ -466,7 +479,7 @@ class AudioPlayerService {
         error: null,
         isLoading: true,
       });
-      this.updateMediaSessionMetadata(track);
+      this.updateMediaSessionMetadata(track, startPos, track.durationSeconds);
       await this.ensureYouTubePlayer(track.youtubeVideoId, true, startPos);
       return;
     }
@@ -487,10 +500,15 @@ class AudioPlayerService {
 
     const resolvedHref = new URL(track.audioUrl, window.location.origin).href;
     const isSameSource = this.state.currentTrack?.id === track.id && this.audio.src === resolvedHref;
+    const startPos =
+      typeof startPositionSeconds === 'number' && Number.isFinite(startPositionSeconds)
+        ? Math.max(0, startPositionSeconds)
+        : 0;
 
     this.patch({
       currentTrack: track,
       duration: track.durationSeconds,
+      currentTime: startPos,
       error: null,
       isLoading: !isSameSource,
     });
@@ -505,7 +523,7 @@ class AudioPlayerService {
       this.audio.currentTime = 0;
     }
 
-    this.updateMediaSessionMetadata(track);
+    this.updateMediaSessionMetadata(track, startPos, track.durationSeconds);
 
     try {
       await this.audio.play();
@@ -533,7 +551,7 @@ class AudioPlayerService {
         isPlaying: false,
         error: null,
       });
-      this.updateMediaSessionMetadata(track);
+      this.updateMediaSessionMetadata(track, positionSeconds, track.durationSeconds);
       await this.ensureYouTubePlayer(track.youtubeVideoId, false, positionSeconds);
       return;
     }
@@ -553,7 +571,7 @@ class AudioPlayerService {
     }
     this.audio.pause();
     this.seek(positionSeconds);
-    this.updateMediaSessionMetadata(track);
+    this.updateMediaSessionMetadata(track, positionSeconds, track.durationSeconds);
   }
 
   public async play(): Promise<void> {
@@ -641,20 +659,39 @@ class AudioPlayerService {
     this.updateMediaSessionPosition();
   }
 
+  public setSleepFadeFactor(factor: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(factor) ? factor : 1));
+    if (Math.abs(clamped - this.sleepFadeFactor) < 0.005) return;
+    this.sleepFadeFactor = clamped;
+
+    if (this.volumeRampRafId !== null) {
+      cancelAnimationFrame(this.volumeRampRafId);
+      this.volumeRampRafId = null;
+    }
+
+    const effective = this.state.isMuted ? 0 : Math.max(0, Math.min(1, this.state.volume * clamped));
+    this.audio.volume = effective;
+    this.audio.muted = this.state.isMuted || effective === 0;
+    if (this.ytActive) {
+      this.applyYouTubeVolume(this.state.volume, this.state.isMuted);
+    }
+  }
+
   private rampAudioVolume(targetVolume: number, durationMs: number, muteOnFinish = false): void {
     if (this.volumeRampRafId !== null) {
       cancelAnimationFrame(this.volumeRampRafId);
       this.volumeRampRafId = null;
     }
 
-    const clampedTarget = Math.max(0, Math.min(1, targetVolume));
+    const clampedBase = Math.max(0, Math.min(1, targetVolume));
+    const clampedTarget = Math.max(0, Math.min(1, clampedBase * this.sleepFadeFactor));
     const startVolume = this.audio.muted ? 0 : this.audio.volume;
 
     if (durationMs <= 0 || Math.abs(clampedTarget - startVolume) < 0.004 || typeof performance === 'undefined') {
       this.audio.volume = clampedTarget;
       this.audio.muted = muteOnFinish || clampedTarget === 0;
       if (this.ytActive) {
-        this.applyYouTubeVolume(clampedTarget, muteOnFinish || clampedTarget === 0);
+        this.applyYouTubeVolume(clampedBase, muteOnFinish || clampedTarget === 0);
       }
       return;
     }
@@ -670,7 +707,7 @@ class AudioPlayerService {
       const bounded = Math.max(0, Math.min(1, nextVol));
       this.audio.volume = bounded;
       if (this.ytActive) {
-        this.applyYouTubeVolume(bounded, false);
+        this.applyYouTubeVolume(clampedBase, false);
       }
 
       if (progress < 1) {
@@ -680,7 +717,7 @@ class AudioPlayerService {
         const shouldMute = muteOnFinish || clampedTarget === 0;
         this.audio.muted = shouldMute;
         if (this.ytActive) {
-          this.applyYouTubeVolume(clampedTarget, shouldMute);
+          this.applyYouTubeVolume(clampedBase, shouldMute);
         }
         this.volumeRampRafId = null;
       }
@@ -725,8 +762,13 @@ class AudioPlayerService {
     }
   }
 
-  private updateMediaSessionMetadata(track: Track): void {
+  private updateMediaSessionMetadata(
+    track: Track,
+    initialPositionSeconds = 0,
+    durationSeconds?: number
+  ): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (typeof MediaMetadata === 'undefined') return;
     try {
       const artworkSrc = track.coverUrl.startsWith('http')
         ? track.coverUrl
@@ -735,9 +777,16 @@ class AudioPlayerService {
         title: track.title,
         artist: track.artistName,
         album: track.albumTitle,
-        artwork: [{ src: artworkSrc, sizes: '512x512', type: 'image/jpeg' }],
+        artwork: [
+          { src: artworkSrc, sizes: '256x256', type: 'image/jpeg' },
+          { src: artworkSrc, sizes: '512x512', type: 'image/jpeg' },
+        ],
       });
       this.registerMediaSessionHandlers();
+      this.updateMediaSessionPosition(
+        initialPositionSeconds,
+        durationSeconds ?? track.durationSeconds
+      );
     } catch {
       // MediaSession not supported in this browser context
     }
@@ -752,16 +801,18 @@ class AudioPlayerService {
     }
   }
 
-  private updateMediaSessionPosition(): void {
+  private updateMediaSessionPosition(overridePosition?: number, overrideDuration?: number): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     if (typeof navigator.mediaSession.setPositionState !== 'function') return;
-    const duration = this.state.duration;
+    const duration =
+      overrideDuration ?? (this.state.duration || this.state.currentTrack?.durationSeconds || 0);
     if (!Number.isFinite(duration) || duration <= 0) return;
+    const pos = Math.max(0, Math.min(overridePosition ?? this.state.currentTime, duration));
     try {
       navigator.mediaSession.setPositionState({
         duration,
         playbackRate: 1,
-        position: Math.min(this.state.currentTime, duration),
+        position: pos,
       });
     } catch {
       // Ignore invalid position states
@@ -770,26 +821,43 @@ class AudioPlayerService {
 
   private registerMediaSessionHandlers(): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.setActionHandler('play', () => {
-        void this.play();
-      });
-      navigator.mediaSession.setActionHandler('pause', () => {
-        this.pause();
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', () => {
-        this.onNextAction?.();
-      });
-      navigator.mediaSession.setActionHandler('previoustrack', () => {
-        this.onPrevAction?.();
-      });
-      navigator.mediaSession.setActionHandler('seekto', (details) => {
-        if (typeof details.seekTime === 'number') {
-          this.seek(details.seekTime);
-        }
-      });
-    } catch {
-      // Ignore unsupported handlers
+    const handlers: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      ['play', () => void this.play()],
+      ['pause', () => this.pause()],
+      ['nexttrack', () => this.onNextAction?.()],
+      ['previoustrack', () => this.onPrevAction?.()],
+      [
+        'seekto',
+        (details) => {
+          if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+            this.seek(details.seekTime);
+          }
+        },
+      ],
+      [
+        'seekbackward',
+        (details) => {
+          const offset = typeof details.seekOffset === 'number' ? details.seekOffset : 10;
+          this.seek(Math.max(0, this.state.currentTime - offset));
+        },
+      ],
+      [
+        'seekforward',
+        (details) => {
+          const offset = typeof details.seekOffset === 'number' ? details.seekOffset : 10;
+          const dur = this.state.duration || this.state.currentTrack?.durationSeconds || 0;
+          const target = this.state.currentTime + offset;
+          this.seek(dur > 0 ? Math.min(dur, target) : target);
+        },
+      ],
+    ];
+
+    for (const [action, handler] of handlers) {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Silently ignore unsupported actions
+      }
     }
   }
 }

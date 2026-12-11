@@ -1,25 +1,32 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowRight, BadgeCheck, Globe, Play, Radio, Shuffle, Sparkles } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  AlertCircle,
+  Check,
+  Compass,
+  Heart,
+  History,
+  ListPlus,
+  Play,
+  Radio,
+  Search,
+  Sparkles,
+  TrendingUp,
+  UserCheck,
+} from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { useAurixStore } from '../store/useAurixStore';
+import type { FilmIndustry, Track } from '../types/aurix';
+import { formatDuration, isPlayableYouTubeTrack } from '../utils/audioSync';
+import { INDUSTRY_OPTIONS } from '../utils/industryTrending';
+import {
+  buildTasteProfile,
+  dedupeRecentHistory,
+  TASTE_ARTIST_OPTIONS,
+} from '../utils/tasteEngine';
 import { Artwork } from '../components/common/Artwork';
+import { NotInterestedSheet } from '../components/music/NotInterestedSheet';
 import { TrackRow } from '../components/music/TrackRow';
-
-const INDIAN_LANGUAGES = [
-  'All Languages',
-  'Hindi',
-  'Telugu',
-  'Tamil',
-  'Malayalam',
-  'Punjabi',
-  'Marathi',
-  'Bengali',
-  'Kannada',
-  'Gujarati',
-  'Odia',
-  'Assamese',
-  'Kashmiri & Urdu',
-] as const;
 
 function getTimeGreeting(): string {
   const hour = new Date().getHours();
@@ -28,495 +35,765 @@ function getTimeGreeting(): string {
   return 'Good evening';
 }
 
+function formatIndustryLabel(industry?: FilmIndustry): string | undefined {
+  switch (industry) {
+    case 'tollywood':
+      return 'Tollywood';
+    case 'bollywood':
+      return 'Bollywood';
+    case 'kollywood':
+      return 'Kollywood';
+    case 'sandalwood':
+      return 'Sandalwood';
+    default:
+      return undefined;
+  }
+}
+
 export const HomePage: React.FC = () => {
   const {
     user,
     tracks,
-    albums,
-    artists,
-    playlists,
     jamRooms,
-    friends,
+    favourites,
     listeningHistory,
-    setNav,
+    guestHistory,
+    homeFeed,
+    homeFeedLoading,
+    trendingIndustry,
+    setTrendingIndustry,
+    tastePrefs,
+    saveTastePreferences,
+    markNotInterested,
+    fetchHomeFeed,
+    toggleFavourite,
+    mergeCatalogTracks,
     openArtist,
-    openPlaylist,
+    setNav,
+    pushToast,
   } = useAurixStore();
-  const { currentTrack, isPlaying, playTrack, toggleShuffle } = usePlayer();
+  const { currentTrack, queue, currentIndex, lastPlayedTrack, playTrack, addToQueue } = usePlayer();
 
-  const recentTracks = listeningHistory
-    .map((h) => tracks.find((t) => t.id === h.trackId))
-    .filter((t): t is NonNullable<typeof t> => Boolean(t))
-    .filter((t, idx, arr) => arr.findIndex((x) => x.id === t.id) === idx)
-    .slice(0, 4);
+  const [pickedArtists, setPickedArtists] = useState<string[]>(tastePrefs.preferredArtists || []);
+  const [savingTaste, setSavingTaste] = useState(false);
+  const [notInterestedTarget, setNotInterestedTarget] = useState<Track | null>(null);
+  const cardHoldTimerRef = useRef<number | null>(null);
+  const cardStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressCardClickRef = useRef(false);
 
-  const [selectedLanguage, setSelectedLanguage] = useState<string>('All Languages');
+  const trackMap = useMemo(() => {
+    const map = new Map<string, Track>();
+    for (const t of tracks) {
+      if (isPlayableYouTubeTrack(t)) map.set(t.id, t);
+    }
+    if (homeFeed) {
+      for (const item of homeFeed.madeForYou) {
+        if (isPlayableYouTubeTrack(item.track)) map.set(item.track.id, item.track);
+      }
+      for (const t of homeFeed.trendingIndia) {
+        if (isPlayableYouTubeTrack(t)) map.set(t.id, t);
+      }
+    }
+    return map;
+  }, [tracks, homeFeed]);
 
-  const trendingTracks = [...tracks].sort((a, b) => b.playCount - a.playCount).slice(0, 6);
-  const indianArtists = useMemo(
-    () => artists.filter((a) => a.region.toLowerCase().includes('india') && a.languages && a.languages.length > 0),
-    [artists]
+  const activeHistory = user ? listeningHistory : guestHistory;
+
+  const recentPlayed = useMemo(
+    () => dedupeRecentHistory(activeHistory, trackMap, { limit: 8 }),
+    [activeHistory, trackMap]
   );
 
-  const languageArtists = useMemo(() => {
-    if (selectedLanguage === 'All Languages') return indianArtists;
-    const target = selectedLanguage.toLowerCase();
-    return indianArtists.filter((a) =>
-      (a.languages || []).some((l) => target.includes(l.toLowerCase()) || l.toLowerCase().includes(target))
-    );
-  }, [indianArtists, selectedLanguage]);
+  const localTaste = useMemo(
+    () =>
+      buildTasteProfile({
+        history: activeHistory,
+        likedTrackIds: favourites,
+        catalogTracks: Array.from(trackMap.values()),
+        preferredArtists: user?.preferredArtists ?? tastePrefs.preferredArtists,
+      }),
+    [activeHistory, favourites, trackMap, user, tastePrefs]
+  );
 
-  const languageTracks = useMemo(() => {
-    const indianOnly = tracks.filter((t) => Boolean(t.language));
-    if (selectedLanguage === 'All Languages') {
-      // Show one signature track per Indian language first so all 12 languages are immediately playable
-      const seen = new Set<string>();
-      const diverse: typeof indianOnly = [];
-      for (const tr of indianOnly) {
-        const lang = tr.language || '';
-        if (!seen.has(lang)) {
-          seen.add(lang);
-          diverse.push(tr);
-        }
-      }
-      return diverse;
+  const hasAnyHistory = Boolean(
+    homeFeed?.hasHistory ||
+      localTaste.hasHistory ||
+      recentPlayed.length > 0 ||
+      favourites.length > 0
+  );
+
+  const onboardingCompleted = Boolean(
+    user?.tasteOnboardingCompleted || tastePrefs.onboardingCompleted
+  );
+
+  const showTasteOnboarding = !hasAnyHistory && !onboardingCompleted;
+
+  // Continue listening / Play next: remaining queue tracks when playing, or lastPlayedTrack resume
+  const upcomingQueue = useMemo(() => {
+    if (!currentTrack || queue.length === 0) return [] as Track[];
+    const idx = currentIndex >= 0 ? currentIndex : 0;
+    return queue.slice(idx + 1).filter(isPlayableYouTubeTrack).slice(0, 5);
+  }, [currentTrack, queue, currentIndex]);
+
+  const resumeTrack = useMemo(() => {
+    if (currentTrack) return null;
+    if (lastPlayedTrack && isPlayableYouTubeTrack(lastPlayedTrack)) return lastPlayedTrack;
+    return null;
+  }, [currentTrack, lastPlayedTrack]);
+
+  const madeForYou = homeFeed?.madeForYou ?? [];
+  const trendingIndia = useMemo(() => {
+    const raw = homeFeed?.trendingIndia ?? [];
+    const seen = new Set<string>();
+    return raw.filter((t) => {
+      if (!t?.id || seen.has(t.id)) return false;
+      seen.add(t.id);
+      return true;
+    });
+  }, [homeFeed?.trendingIndia]);
+  const activeIndustryOption =
+    INDUSTRY_OPTIONS.find((opt) => opt.id === trendingIndustry) ?? INDUSTRY_OPTIONS[0];
+  const topArtists = useMemo(() => {
+    const raw =
+      (homeFeed?.topArtists && homeFeed.topArtists.length > 0
+        ? homeFeed.topArtists
+        : localTaste.topArtistsByPlays) ?? [];
+    const seen = new Set<string>();
+    return raw.filter((artist) => {
+      const key = artist.artistId || artist.artistName;
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [homeFeed?.topArtists, localTaste.topArtistsByPlays]);
+
+  const clearCardHold = () => {
+    if (cardHoldTimerRef.current !== null) {
+      window.clearTimeout(cardHoldTimerRef.current);
+      cardHoldTimerRef.current = null;
     }
-    return indianOnly.filter((t) => t.language?.toLowerCase() === selectedLanguage.toLowerCase());
-  }, [tracks, selectedLanguage]);
-
-  const handlePlayAll = () => {
-    if (tracks.length > 0) playTrack(tracks[0], tracks);
   };
 
-  const handleShufflePlay = () => {
-    if (tracks.length === 0) return;
-    toggleShuffle();
-    const pick = tracks[Math.floor(Math.random() * tracks.length)];
-    playTrack(pick, tracks);
+  const toggleArtistChoice = (artist: string) => {
+    setPickedArtists((prev) =>
+      prev.includes(artist) ? prev.filter((item) => item !== artist) : [...prev, artist]
+    );
+  };
+
+  const handleSaveTaste = async (skip = false) => {
+    setSavingTaste(true);
+    try {
+      await saveTastePreferences({
+        preferredArtists: pickedArtists,
+        skip,
+      });
+    } finally {
+      setSavingTaste(false);
+    }
   };
 
   return (
-    <div className="space-y-12 pb-8">
-      {/* A. Welcome Hero */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <div className="lg:col-span-8 relative overflow-hidden liquid-glass-floating rounded-[32px] p-6 sm:p-9 flex flex-col justify-between min-h-[260px]">
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-cover bg-center opacity-35 grayscale scale-105 pointer-events-none"
-            style={{
-              backgroundImage: `url(${
-                currentTrack?.coverUrl || '/src/assets/images/artist_portrait_kaito_1796450257151.jpg'
-              })`,
-            }}
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-r from-[#090909]/92 via-[#090909]/68 to-[#090909]/35 pointer-events-none"
-          />
+    <div className="space-y-10 pb-8">
+      {/* Compact Liquid Glass Header */}
+      <section className="relative overflow-hidden liquid-glass-floating rounded-[28px] sm:rounded-[32px] p-5 sm:p-8 flex flex-col sm:flex-row sm:items-end justify-between gap-6">
+        {currentTrack?.coverUrl && (
+          <>
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-cover bg-center opacity-25 scale-110 blur-2xl pointer-events-none"
+              style={{ backgroundImage: `url(${currentTrack.coverUrl})` }}
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-r from-[#09090B]/92 via-[#09090B]/75 to-[#09090B]/45 pointer-events-none"
+            />
+          </>
+        )}
 
-          <div className="relative z-10">
-            <p className="text-xs sm:text-sm text-[#D4D4D4] tracking-wide">
-              {getTimeGreeting()}
-              {user ? `, ${user.displayName}` : ''} · AURIX
-            </p>
-            <h1 className="mt-2 text-3xl sm:text-5xl font-semibold text-[#F5F5F5] leading-[1.08] text-balance">
-              Music
-              <br />
-              Without Limits.
-            </h1>
-            <p className="mt-3 text-xs sm:text-sm text-[#C8C8C8] max-w-md leading-relaxed">
-              {currentTrack
-                ? `${isPlaying ? 'Currently listening to' : 'Paused on'} "${currentTrack.title}" by ${currentTrack.artistName}.`
-                : 'Lossless monochrome calm, synchronized Jam Rooms, and curated soundscapes built for uninterrupted listening.'}
-            </p>
-          </div>
-
-          <div className="relative z-10 mt-6 flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={handlePlayAll}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#F5F5F5] text-[#080808] text-sm font-semibold hover:bg-white transition-all shadow-lg whitespace-nowrap"
-            >
-              <Play className="w-4 h-4 fill-[#080808]" />
-              <span>Play your vibe</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleShufflePlay}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-full liquid-glass-pill text-[#F5F5F5] text-sm font-medium hover:bg-white/[0.2] transition-colors whitespace-nowrap"
-            >
-              <Shuffle className="w-4 h-4" />
-              <span>Shuffle Mix</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setNav('jam')}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-full liquid-glass-pill text-[#F5F5F5] text-sm font-medium hover:bg-white/[0.2] transition-colors whitespace-nowrap"
-            >
-              <Radio className="w-4 h-4" />
-              <span>Open Jam Room</span>
-            </button>
-          </div>
+        <div className="relative z-10 max-w-xl">
+          <p className="text-xs sm:text-sm text-[#C8C8CE] tracking-wide">
+            {getTimeGreeting()}
+            {user ? `, ${user.displayName}` : ''} · AURIX
+          </p>
+          <h1 className="mt-1.5 text-2xl sm:text-4xl font-semibold text-[#F5F5F7] leading-tight text-balance">
+            Your Private Listening Space
+          </h1>
+          <p className="mt-2 text-xs sm:text-sm text-[#B8B8C0] leading-relaxed">
+            {currentTrack
+              ? `Now playing "${currentTrack.title}" by ${currentTrack.artistName}.`
+              : 'Personalized streams shaped by what you listen to, skip, and save.'}
+          </p>
         </div>
 
-        {/* G. AI Discovery Spotlight */}
-        <div className="lg:col-span-4 liquid-glass-floating rounded-[32px] p-6 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center gap-2 text-xs text-[#C8C8C8]">
-              <Sparkles className="w-4 h-4 text-[#F5F5F5]" />
-              <span>AURIX Intelligence</span>
-            </div>
-            <h2 className="mt-3 text-lg font-semibold text-[#F5F5F5]">
-              Natural-Language Discovery
-            </h2>
-            <p className="mt-1.5 text-xs text-[#B8B8B8] leading-relaxed">
-              Ask for peaceful instrumental focus, nocturnal minimalism, or smart daily mixes curated strictly from verified streams.
-            </p>
-          </div>
+        <div className="relative z-10 flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setNav('search')}
+            className="glass-tap min-h-[44px] flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs sm:text-sm font-semibold hover:bg-white transition-colors shadow-lg whitespace-nowrap"
+          >
+            <Search className="w-4 h-4" />
+            <span>Search Music</span>
+          </button>
           <button
             type="button"
             onClick={() => setNav('discover-ai')}
-            className="mt-6 w-full flex items-center justify-between px-4 py-2.5 rounded-full liquid-glass-pill text-xs font-medium text-[#F5F5F5] hover:bg-white/[0.2] transition-colors"
+            className="glass-tap min-h-[44px] flex items-center gap-2 px-4 py-2.5 rounded-full liquid-glass-pill text-xs sm:text-sm font-medium text-[#F5F5F7] hover:bg-white/[0.16] transition-colors whitespace-nowrap"
           >
-            <span>Explore AI Curation</span>
-            <ArrowRight className="w-4 h-4" />
+            <Sparkles className="w-4 h-4" />
+            <span>Discover AI</span>
           </button>
-        </div>
-      </section>
-
-      {/* B. All Indian Languages & Regional Artists */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Globe className="w-4 h-4 text-[#A0A0A0]" />
-            <h2 className="text-lg font-semibold text-[#F5F5F5]">
-              Indian Languages & Artists
-            </h2>
-          </div>
           <button
             type="button"
-            onClick={() => setNav('artists')}
-            className="text-xs text-[#A0A0A0] hover:text-[#F5F5F5] whitespace-nowrap"
+            onClick={() => setNav('jam')}
+            className="glass-tap min-h-[44px] flex items-center gap-2 px-4 py-2.5 rounded-full liquid-glass-pill text-xs sm:text-sm font-medium text-[#F5F5F7] hover:bg-white/[0.16] transition-colors whitespace-nowrap"
           >
-            Explore All World Artists →
+            <Radio className="w-4 h-4" />
+            <span>Jam Rooms</span>
           </button>
-        </div>
-
-        {/* Language Selector Pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          {INDIAN_LANGUAGES.map((lang) => {
-            const active = selectedLanguage === lang;
-            return (
-              <button
-                key={lang}
-                type="button"
-                onClick={() => setSelectedLanguage(lang)}
-                className={`glass-tap px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all ${
-                  active
-                    ? 'bg-[#F5F5F5] text-[#080808] shadow-sm'
-                    : 'liquid-glass-pill text-[#B8B8B8] hover:text-white'
-                }`}
-              >
-                {lang}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Matched Regional Artists */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-          {languageArtists.slice(0, 12).map((artist) => {
-            const artistTracks = tracks.filter((t) => t.artistId === artist.id);
-            return (
-              <div
-                key={artist.id}
-                className="group liquid-glass rounded-[24px] p-3 hover:-translate-y-1 hover:border-white/25 transition-all duration-200 flex flex-col items-center text-center"
-              >
-                <div className="relative w-16 h-16 sm:w-20 sm:h-20 mb-2">
-                  <button
-                    type="button"
-                    onClick={() => openArtist(artist.id)}
-                    aria-label={`Open ${artist.name}`}
-                    className="w-full h-full rounded-full overflow-hidden ring-1 ring-white/15 block"
-                  >
-                    <Artwork
-                      src={artist.avatarUrl}
-                      alt={artist.name}
-                      className="w-full h-full"
-                      rounded="full"
-                    />
-                  </button>
-                  {artistTracks[0] && (
-                    <button
-                      type="button"
-                      onClick={() => playTrack(artistTracks[0], artistTracks)}
-                      aria-label={`Play ${artist.name}`}
-                      className="glass-tap absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#F5F5F5] text-[#080808] flex items-center justify-center opacity-95 md:opacity-0 md:group-hover:opacity-100 transition-opacity shadow-lg"
-                    >
-                      <Play className="w-3 h-3 fill-[#080808] ml-0.5" />
-                    </button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => openArtist(artist.id)}
-                  className="text-xs font-medium text-[#F5F5F5] truncate max-w-full hover:underline inline-flex items-center gap-1"
-                >
-                  <span className="truncate">{artist.name}</span>
-                  {artist.verified && <BadgeCheck className="w-3 h-3 text-[#D4D4D4] shrink-0" />}
-                </button>
-                <p className="text-[11px] text-[#9A9A9A] truncate max-w-full mt-0.5">
-                  {artist.languages?.join(' · ') || artist.genres[0]}
-                </p>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Full-Length Songs for Selected Indian Language */}
-        {languageTracks.length > 0 && (
-          <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
-            {languageTracks.slice(0, 6).map((tr, idx) => (
-              <TrackRow
-                key={tr.id}
-                track={tr}
-                index={idx}
-                queueContext={languageTracks}
-                subtitleExtra={tr.language ? `${tr.language} · ${tr.genre}` : tr.genre}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* C. Featured Albums & Releases */}
-      <section>
-        <div className="flex items-baseline justify-between mb-4">
-          <h2 className="text-lg font-semibold text-[#F5F5F5]">Featured Releases</h2>
-          <button
-            type="button"
-            onClick={() => setNav('explore')}
-            className="text-xs text-[#A0A0A0] hover:text-[#F5F5F5] whitespace-nowrap"
-          >
-            View Explore
-          </button>
-        </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
-          {albums.slice(0, 8).map((album) => {
-            const albumTracks = tracks.filter((t) => t.albumId === album.id);
-            return (
-              <div
-                key={album.id}
-                className="group liquid-glass rounded-[24px] p-3.5 hover:-translate-y-1 hover:border-white/20 transition-all duration-300"
-              >
-                <div className="relative aspect-square rounded-xl overflow-hidden mb-3">
-                  <Artwork
-                    src={album.coverUrl}
-                    alt={`${album.title} by ${album.artistName}`}
-                    className="w-full h-full"
-                    rounded="xl"
-                  />
-                  {albumTracks[0] && (
-                    <button
-                      type="button"
-                      onClick={() => playTrack(albumTracks[0], albumTracks)}
-                      aria-label={`Play album ${album.title}`}
-                      className="absolute bottom-3 right-3 w-11 h-11 rounded-full bg-[#F5F5F5] text-[#080808] flex items-center justify-center opacity-95 md:opacity-0 md:group-hover:opacity-100 transition-opacity shadow-lg"
-                    >
-                      <Play className="w-4 h-4 fill-[#080808] ml-0.5" />
-                    </button>
-                  )}
-                </div>
-                <p className="text-sm font-medium text-[#F5F5F5] truncate">{album.title}</p>
-                <p className="text-xs text-[#A0A0A0] truncate mt-0.5">
-                  {album.artistName} · {album.releaseYear}
-                </p>
-              </div>
-            );
-          })}
         </div>
       </section>
 
-      {/* C. Recently Played + D. Made for You */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        <div className="lg:col-span-6">
-          <h2 className="text-lg font-semibold text-[#F5F5F5] mb-3">Recently Played</h2>
-          {recentTracks.length === 0 ? (
-            <div className="liquid-glass rounded-[24px] p-6">
-              <p className="text-sm font-medium text-[#F5F5F5]">No listening history yet</p>
-              <p className="text-xs text-[#A0A0A0] mt-1 leading-relaxed">
-                {user
-                  ? 'Tracks you stream will appear here so you can resume listening across devices.'
-                  : 'Sign in and play tracks to track your listening history and personalize recommendations.'}
+      {/* Taste Onboarding Picker (Artists only, shown when user has no history & hasn't completed/skipped) */}
+      {showTasteOnboarding && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          aria-labelledby="pick-taste-heading"
+          data-testid="taste-onboarding-card"
+          className="liquid-glass-elevated rounded-[28px] p-5 sm:p-7 space-y-5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 id="pick-taste-heading" className="text-lg font-semibold text-[#F5F5F7]">
+                Pick your taste
+              </h2>
+              <p className="text-xs sm:text-sm text-[#A8A8B2] mt-1">
+                Select artists you enjoy to tune your initial Made for you mix.
               </p>
-              <button
-                type="button"
-                onClick={handlePlayAll}
-                className="mt-4 px-4 py-2 rounded-full liquid-glass-pill text-xs font-medium text-[#F5F5F5] hover:bg-white/[0.16]"
-              >
-                Start First Session
-              </button>
             </div>
-          ) : (
-            <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
-              {recentTracks.map((t, i) => (
-                <TrackRow key={t.id} track={t} index={i} queueContext={recentTracks} />
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="lg:col-span-6">
-          <div className="flex items-baseline justify-between mb-3">
-            <h2 className="text-lg font-semibold text-[#F5F5F5]">Made For You</h2>
             <button
               type="button"
-              onClick={() => setNav('playlists')}
-              className="text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+              disabled={savingTaste}
+              onClick={() => void handleSaveTaste(true)}
+              className="glass-tap shrink-0 min-h-[40px] px-3.5 py-1.5 rounded-full text-xs text-[#A8A8B2] hover:text-[#F5F5F7] hover:bg-white/10 transition-colors"
             >
-              All Playlists
+              Skip
             </button>
           </div>
-          <div className="space-y-3">
-            {playlists.slice(0, 3).map((pl) => (
-              <button
-                key={pl.id}
-                type="button"
-                onClick={() => openPlaylist(pl.id)}
-                className="w-full flex items-center gap-4 p-3 rounded-[24px] liquid-glass hover:-translate-y-0.5 hover:border-white/20 transition-all duration-200 text-left"
-              >
-                <Artwork src={pl.coverUrl} alt={pl.title} className="w-14 h-14" rounded="xl" />
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-[#F5F5F5] truncate">{pl.title}</p>
-                  <p className="text-xs text-[#A0A0A0] truncate mt-0.5">{pl.description}</p>
-                  <p className="text-[11px] text-[#666666] mt-1 font-mono-tabular">
-                    {pl.ownerName} · {pl.trackIds.length} tracks
-                  </p>
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
 
-      {/* E. Trending Tracks */}
-      <section>
-        <div className="flex items-baseline justify-between mb-3">
-          <h2 className="text-lg font-semibold text-[#F5F5F5]">Trending on AURIX</h2>
-          <span className="text-xs text-[#666666]">Verified catalog streams</span>
-        </div>
-        <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
-          {trendingTracks.map((track, idx) => (
-            <TrackRow
-              key={track.id}
-              track={track}
-              index={idx}
-              queueContext={trendingTracks}
-              subtitleExtra={`${track.playCount.toLocaleString()} plays`}
-            />
-          ))}
-        </div>
-      </section>
-
-      {/* F. Social Activity & Active Jam Rooms */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        <div className="lg:col-span-7">
-          <div className="flex items-baseline justify-between mb-3">
-            <h2 className="text-lg font-semibold text-[#F5F5F5]">Active Jam Rooms</h2>
-            <button
-              type="button"
-              onClick={() => setNav('jam')}
-              className="text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
-            >
-              Manage Rooms
-            </button>
-          </div>
-          {jamRooms.length === 0 ? (
-            <div className="liquid-glass rounded-[24px] p-6">
-              <p className="text-sm text-[#F5F5F5]">No public Jam Rooms live right now</p>
-              <button
-                type="button"
-                onClick={() => setNav('jam')}
-                className="mt-3 px-4 py-2 rounded-full bg-[#F5F5F5] text-[#080808] text-xs font-semibold"
-              >
-                Host a Jam Room
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {jamRooms.slice(0, 4).map((room) => {
-                const activeTrack = tracks.find((t) => t.id === room.playback.currentTrackId);
+          <div className="space-y-2.5">
+            <p className="text-xs font-medium text-[#D4D4DC]">Artists</p>
+            <div className="flex flex-wrap gap-2">
+              {TASTE_ARTIST_OPTIONS.map((artist) => {
+                const selected = pickedArtists.includes(artist);
                 return (
                   <button
-                    key={room.id}
+                    key={artist}
                     type="button"
-                    onClick={() => setNav('jam')}
-                    className="p-4 rounded-[24px] liquid-glass hover:-translate-y-0.5 hover:border-white/20 transition-all duration-200 text-left"
+                    aria-pressed={selected}
+                    onClick={() => toggleArtistChoice(artist)}
+                    className={`glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium transition-all ${
+                      selected
+                        ? 'bg-[#F5F5F7] text-[#08080A] shadow-sm'
+                        : 'liquid-glass-pill text-[#D0D0D8] hover:text-white'
+                    }`}
                   >
-                    <div className="flex items-center justify-between text-xs text-[#666666] font-mono-tabular">
-                      <span>{room.roomCode}</span>
-                      <span>{room.participants.length} listening</span>
-                    </div>
-                    <p className="mt-2 text-sm font-semibold text-[#F5F5F5] truncate">{room.name}</p>
-                    <p className="text-xs text-[#A0A0A0] truncate mt-0.5">
-                      Host: {room.hostName}
-                      {activeTrack ? ` · ${activeTrack.title}` : ''}
-                    </p>
+                    {selected && <Check className="w-3.5 h-3.5" />}
+                    <span>{artist}</span>
                   </button>
                 );
               })}
             </div>
-          )}
-        </div>
+          </div>
 
-        <div className="lg:col-span-5">
-          <div className="flex items-baseline justify-between mb-3">
-            <h2 className="text-lg font-semibold text-[#F5F5F5]">Community & Artists</h2>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              disabled={savingTaste || pickedArtists.length === 0}
+              onClick={() => void handleSaveTaste(false)}
+              className="glass-tap min-h-[44px] px-5 py-2.5 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white disabled:opacity-40 transition-colors"
+            >
+              {savingTaste ? 'Saving…' : 'Save preferences'}
+            </button>
+          </div>
+        </motion.section>
+      )}
+
+      {/* Continue Listening / Play Next (only rendered when queue next or resume exists) */}
+      {(upcomingQueue.length > 0 || resumeTrack) && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.22 }}
+          aria-labelledby="continue-listening-heading"
+          className="space-y-3"
+        >
+          <div className="flex items-baseline justify-between">
+            <h2
+              id="continue-listening-heading"
+              className="text-lg font-semibold text-[#F5F5F7]"
+            >
+              Continue listening / Play next
+            </h2>
+            {upcomingQueue.length > 0 && (
+              <span className="text-xs font-mono-tabular text-[#787882]">
+                {upcomingQueue.length} in queue
+              </span>
+            )}
+          </div>
+
+          {upcomingQueue.length > 0 ? (
+            <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
+              {upcomingQueue.map((track, idx) => (
+                <TrackRow
+                  key={`${track.id}-${idx}`}
+                  track={track}
+                  index={idx}
+                  queueContext={upcomingQueue}
+                  subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
+                />
+              ))}
+            </div>
+          ) : resumeTrack ? (
+            <div className="liquid-glass rounded-[24px] p-3.5 sm:p-4 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <Artwork
+                  src={resumeTrack.coverUrl}
+                  alt={resumeTrack.title}
+                  className="w-14 h-14 shrink-0"
+                  rounded="xl"
+                />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-[#A8A8B2]">Resume last track</p>
+                  <p className="text-sm sm:text-base font-semibold text-[#F5F5F7] truncate">
+                    {resumeTrack.title}
+                  </p>
+                  <p className="text-xs text-[#A0A0AA] truncate">
+                    {resumeTrack.artistName} · {formatDuration(resumeTrack.durationSeconds)}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  mergeCatalogTracks([resumeTrack]);
+                  playTrack(resumeTrack, [resumeTrack]);
+                }}
+                className="glass-tap min-h-[44px] flex items-center gap-2 px-4 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Resume</span>
+              </button>
+            </div>
+          ) : null}
+        </motion.section>
+      )}
+
+      {/* Recently Played (only shown when non-empty) */}
+      {recentPlayed.length > 0 && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24 }}
+          aria-labelledby="recently-played-heading"
+          className="space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4 text-[#A8A8B2]" />
+              <h2 id="recently-played-heading" className="text-lg font-semibold text-[#F5F5F7]">
+                Recently played
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNav('library')}
+              className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7]"
+            >
+              View Library
+            </button>
+          </div>
+
+          <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
+            {recentPlayed.map(({ track }, idx) => (
+              <TrackRow
+                key={`${track.id}-${idx}`}
+                track={track}
+                index={idx}
+                queueContext={recentPlayed.map((r) => r.track)}
+                subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
+                actionBadgeLabel="Play again"
+              />
+            ))}
+          </div>
+        </motion.section>
+      )}
+
+      {/* Shimmer placeholders on initial feed load */}
+      {homeFeedLoading && !homeFeed && (
+        <section aria-label="Loading personalized music" className="space-y-4">
+          <div className="h-6 w-44 rounded-lg aurix-skeleton" />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div
+                key={i}
+                className="liquid-glass rounded-[24px] p-3.5 flex items-center gap-3.5"
+              >
+                <div className="w-16 h-16 rounded-xl aurix-skeleton shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-4 w-3/5 rounded aurix-skeleton" />
+                  <div className="h-3 w-2/5 rounded aurix-skeleton" />
+                  <div className="h-3 w-4/5 rounded aurix-skeleton" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Made For You (only shown when non-empty) */}
+      {madeForYou.length > 0 && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          aria-labelledby="made-for-you-heading"
+          className="space-y-3"
+        >
+          <div className="flex items-baseline justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-[#F5F5F7]" />
+              <h2 id="made-for-you-heading" className="text-lg font-semibold text-[#F5F5F7]">
+                Made for you
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchHomeFeed(true)}
+              className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7]"
+            >
+              Refresh mix
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {madeForYou.map((item, idx) => {
+              const t = item.track;
+              const liked = favourites.includes(t.id);
+              const madeQueue = madeForYou.map((m) => m.track);
+              return (
+                <motion.div
+                  key={t.id}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.24) }}
+                  onPointerDown={(e) => {
+                    if (e.pointerType === 'mouse' && e.button !== 0) return;
+                    clearCardHold();
+                    cardStartPosRef.current = { x: e.clientX, y: e.clientY };
+                    cardHoldTimerRef.current = window.setTimeout(() => {
+                      suppressCardClickRef.current = true;
+                      setNotInterestedTarget(t);
+                      window.setTimeout(() => {
+                        suppressCardClickRef.current = false;
+                      }, 400);
+                    }, 550);
+                  }}
+                  onPointerMove={(e) => {
+                    if (!cardStartPosRef.current || cardHoldTimerRef.current === null) return;
+                    const dist = Math.hypot(
+                      e.clientX - cardStartPosRef.current.x,
+                      e.clientY - cardStartPosRef.current.y
+                    );
+                    if (dist > 8) {
+                      clearCardHold();
+                    }
+                  }}
+                  onPointerUp={clearCardHold}
+                  onPointerCancel={clearCardHold}
+                  onClickCapture={(e) => {
+                    if (suppressCardClickRef.current) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    clearCardHold();
+                    setNotInterestedTarget(t);
+                  }}
+                  className="group liquid-glass rounded-[24px] p-3 flex items-center gap-3.5 hover:border-white/25 transition-colors select-none sm:select-auto"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      mergeCatalogTracks(madeQueue);
+                      playTrack(t, madeQueue);
+                    }}
+                    aria-label={`Play ${t.title}`}
+                    className="glass-tap relative w-16 h-16 shrink-0 rounded-xl overflow-hidden"
+                  >
+                    <Artwork src={t.coverUrl} alt={t.title} className="w-16 h-16" rounded="xl" />
+                    <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                      <Play className="w-5 h-5 text-white fill-white ml-0.5" />
+                    </span>
+                  </button>
+
+                  <div className="min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mergeCatalogTracks(madeQueue);
+                        playTrack(t, madeQueue);
+                      }}
+                      className="block text-left text-sm font-semibold text-[#F5F5F7] truncate max-w-full hover:underline"
+                    >
+                      {t.title}
+                    </button>
+                    <p className="text-xs text-[#B8B8C2] truncate">
+                      {t.artistName} · {formatDuration(t.durationSeconds)}
+                    </p>
+                    <p className="text-[11px] text-[#8E8E98] truncate mt-0.5">{item.reason}</p>
+                  </div>
+
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mergeCatalogTracks([t]);
+                        void toggleFavourite(t.id, t);
+                      }}
+                      aria-label={liked ? `Unlike ${t.title}` : `Like ${t.title}`}
+                      className="glass-tap w-11 h-11 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl text-[#A8A8B2] hover:text-white"
+                    >
+                      <Heart className={`w-4 h-4 ${liked ? 'fill-[#F5F5F7] text-[#F5F5F7]' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mergeCatalogTracks([t]);
+                        addToQueue(t);
+                        pushToast(`Queued "${t.title}"`);
+                      }}
+                      aria-label={`Queue ${t.title}`}
+                      className="glass-tap w-11 h-11 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl text-[#A8A8B2] hover:text-white"
+                    >
+                      <ListPlus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </motion.div>
+              );
+            })}
+          </div>
+        </motion.section>
+      )}
+
+      {/* Your Top Artists (only shown when real play counts exist) */}
+      {topArtists.length > 0 && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          aria-labelledby="top-artists-heading"
+          className="space-y-3"
+        >
+          <div className="flex items-baseline justify-between">
+            <div className="flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-[#A8A8B2]" />
+              <h2 id="top-artists-heading" className="text-lg font-semibold text-[#F5F5F7]">
+                Your top artists
+              </h2>
+            </div>
             <button
               type="button"
               onClick={() => setNav('artists')}
-              className="text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+              className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7]"
             >
-              All Artists
+              Browse Artists
             </button>
           </div>
-          <div className="liquid-glass rounded-[24px] p-4 space-y-3">
-            {friends.slice(0, 3).map((friend) => {
-              const listening = tracks.find((t) => t.id === friend.currentTrackId);
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+            {topArtists.map((artist) => (
+              <button
+                key={artist.artistId || artist.artistName}
+                type="button"
+                onClick={() =>
+                  openArtist(artist.artistId || `yt-art-${artist.artistName.toLowerCase()}`, {
+                    id: artist.artistId || `yt-art-${artist.artistName.toLowerCase()}`,
+                    name: artist.artistName,
+                    slug: artist.artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                    bio: `${artist.artistName} on AURIX`,
+                    region: 'India',
+                    genres: [formatIndustryLabel(artist.topIndustry) || 'Indian Music'],
+                    industries: artist.topIndustry ? [artist.topIndustry] : undefined,
+                    avatarUrl: artist.avatarUrl,
+                    verified: true,
+                    monthlyListeners: 0,
+                    followerCount: 0,
+                  })
+                }
+                className="glass-tap liquid-glass rounded-[24px] p-3.5 text-center flex flex-col items-center hover:-translate-y-0.5 hover:border-white/25 transition-all"
+              >
+                <Artwork
+                  src={artist.avatarUrl}
+                  alt={artist.artistName}
+                  className="w-16 h-16 sm:w-20 sm:h-20 mb-2.5 ring-1 ring-white/15"
+                  rounded="full"
+                />
+                <p className="text-xs sm:text-sm font-medium text-[#F5F5F7] truncate max-w-full">
+                  {artist.artistName}
+                </p>
+                <p className="text-[11px] font-mono-tabular text-[#8E8E98] mt-0.5">
+                  {artist.qualifiedPlayCount}{' '}
+                  {artist.qualifiedPlayCount === 1 ? 'play' : 'plays'}
+                </p>
+              </button>
+            ))}
+          </div>
+        </motion.section>
+      )}
+
+      {/* Four-Industry Trending Section (Tollywood, Bollywood, Kollywood, Sandalwood) */}
+      {(trendingIndia.length > 0 || homeFeedLoading || homeFeed?.youtubeError) && (
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.26 }}
+          aria-labelledby="trending-india-heading"
+          data-testid="trending-industry-section"
+          className="space-y-3"
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#F5F5F7]" />
+              <h2 id="trending-india-heading" className="text-lg font-semibold text-[#F5F5F7]">
+                {activeIndustryOption.sectionTitle}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNav('explore')}
+              className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7] flex items-center gap-1"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>Explore All</span>
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Filter trending by film industry"
+            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+          >
+            {INDUSTRY_OPTIONS.map((opt) => {
+              const active = trendingIndustry === opt.id;
               return (
-                <div key={friend.id} className="flex items-center gap-3">
-                  <Artwork
-                    src={friend.avatarUrl}
-                    alt={friend.displayName}
-                    className="w-10 h-10"
-                    rounded="full"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-medium text-[#F5F5F5] truncate">
-                      {friend.displayName}
-                    </p>
-                    <p className="text-[11px] text-[#A0A0A0] truncate">
-                      {listening ? `Listening to ${listening.title}` : friend.isOnline ? 'Online' : 'Offline'}
-                    </p>
-                  </div>
-                </div>
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTrendingIndustry(opt.id)}
+                  className={`glass-tap min-h-[38px] px-3.5 py-1.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all ${
+                    active
+                      ? 'bg-[#F5F5F7] text-[#08080A] shadow-sm'
+                      : 'liquid-glass-pill text-[#C8C8D2] hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
               );
             })}
-            <div className="pt-3 border-t border-white/10 flex items-center gap-2 overflow-x-auto">
-              {artists.map((art) => (
-                <button
-                  key={art.id}
-                  type="button"
-                  onClick={() => openArtist(art.id)}
-                  className="shrink-0 text-xs text-[#A0A0A0] hover:text-[#F5F5F5] px-2.5 py-1.5 rounded-lg bg-[#171717] border border-white/10"
-                >
-                  {art.name}
-                </button>
+          </div>
+
+          {homeFeedLoading && trendingIndia.length === 0 ? (
+            <div className="liquid-glass rounded-[24px] p-3 space-y-2.5">
+              {[1, 2, 3, 4].map((n) => (
+                <div key={n} className="h-14 rounded-xl aurix-skeleton" />
               ))}
             </div>
+          ) : trendingIndia.length > 0 ? (
+            <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
+              {trendingIndia.map((track, idx) => (
+                <TrackRow
+                  key={track.id}
+                  track={track}
+                  index={idx}
+                  queueContext={trendingIndia}
+                  subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
+                />
+              ))}
+            </div>
+          ) : homeFeed?.youtubeError ? (
+            <div
+              role="alert"
+              className="liquid-glass rounded-[24px] p-5 flex items-start gap-3 text-left"
+            >
+              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-[#F5F5F7]">
+                  Unable to reach {activeIndustryOption.sectionTitle} feed (
+                  {homeFeed.youtubeError.message})
+                </p>
+                <p className="text-xs text-[#A8A8B2]">
+                  Use Search or Discover AI to browse playable streams once YOUTUBE_API_KEY quota is available.
+                </p>
+              </div>
+            </div>
+          ) : null}
+        </motion.section>
+      )}
+
+      {/* Active Jam Rooms (ONLY shown if there are real live rooms) */}
+      {jamRooms.length > 0 && (
+        <section aria-labelledby="active-jam-heading" className="space-y-3">
+          <div className="flex items-baseline justify-between">
+            <h2 id="active-jam-heading" className="text-lg font-semibold text-[#F5F5F7]">
+              Active Jam Rooms
+            </h2>
+            <button
+              type="button"
+              onClick={() => setNav('jam')}
+              className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7]"
+            >
+              Open Jam
+            </button>
           </div>
-        </div>
-      </section>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {jamRooms.slice(0, 4).map((room) => {
+              const activeTrack =
+                room.activeTrack || trackMap.get(room.playback.currentTrackId || '');
+              return (
+                <button
+                  key={room.id}
+                  type="button"
+                  onClick={() => setNav('jam')}
+                  className="glass-tap p-4 rounded-[24px] liquid-glass hover:-translate-y-0.5 hover:border-white/25 transition-all text-left"
+                >
+                  <div className="flex items-center justify-between text-xs text-[#8E8E98] font-mono-tabular">
+                    <span>{room.roomCode}</span>
+                    <span>{room.participants.length} listening</span>
+                  </div>
+                  <p className="mt-2 text-sm font-semibold text-[#F5F5F7] truncate">{room.name}</p>
+                  <p className="text-xs text-[#A8A8B2] truncate mt-0.5">
+                    Host: {room.hostName}
+                    {activeTrack ? ` · ${activeTrack.title}` : ''}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <NotInterestedSheet
+        track={notInterestedTarget}
+        onClose={() => setNotInterestedTarget(null)}
+        onDismissSong={(t) => void markNotInterested({ kind: 'track', track: t })}
+        onDismissArtist={(t) => void markNotInterested({ kind: 'artist', track: t })}
+      />
     </div>
   );
 };

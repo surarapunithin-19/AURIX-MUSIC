@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { RecommendationResult, Track } from '../src/types/aurix.ts';
-import { computeFallbackRecommendations } from '../src/utils/audioSync.ts';
+import type { MadeForYouSuggestion, RecommendationResult, Track } from '../src/types/aurix.ts';
+import { computeFallbackRecommendations, isFullLengthAudioTrack } from '../src/utils/audioSync.ts';
 
 const getGeminiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -25,7 +25,7 @@ export async function generateAurixRecommendations(params: {
   favouriteGenres?: string[];
 }): Promise<RecommendationResult> {
   const approvedCatalog = params.catalog.filter(
-    (t) => t.approvalStatus === 'approved' && Boolean(t.audioUrl)
+    (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
   );
 
   if (approvedCatalog.length === 0) {
@@ -171,3 +171,76 @@ export async function generateAurixRecommendations(params: {
     })),
   };
 }
+
+/**
+ * Generates crisp 1-line reasons ("Because you listen to ...") for already-verified
+ * Made for you suggestions using Gemini, falling back to deterministic reasons cleanly.
+ */
+export async function explainTasteSuggestionsGemini(params: {
+  topArtists: string[];
+  topIndustries: string[];
+  suggestions: MadeForYouSuggestion[];
+}): Promise<MadeForYouSuggestion[]> {
+  if (params.suggestions.length === 0) return [];
+  const ai = getGeminiClient();
+  if (!ai) return params.suggestions;
+
+  try {
+    const itemsPayload = params.suggestions.slice(0, 12).map((s) => ({
+      trackId: s.track.id,
+      title: s.track.title,
+      artist: s.track.artistName,
+      industry: s.track.industry || s.track.genre,
+      defaultReason: s.reason,
+    }));
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: [
+        'Write a crisp, natural, 4-to-9-word 1-line explanation for each suggested track.',
+        'Format examples: "Because you listen to Anirudh", "Matches your Tollywood mix", "Fresh Bollywood discovery".',
+        'Do not mention AI or algorithms. Return one reason per provided trackId.',
+        `Listener top artists: ${params.topArtists.slice(0, 4).join(', ') || 'Trending India'}`,
+        `Listener top film industries: ${params.topIndustries.slice(0, 4).join(', ') || 'Tollywood, Bollywood, Kollywood, Sandalwood'}`,
+        `Tracks JSON: ${JSON.stringify(itemsPayload)}`,
+      ].join('\n\n'),
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            reasons: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  trackId: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text ?? '').trim()) as {
+      reasons?: Array<{ trackId?: string; reason?: string }>;
+    };
+    const reasonMap = new Map<string, string>();
+    for (const r of parsed.reasons ?? []) {
+      if (r.trackId && r.reason && r.reason.trim()) {
+        reasonMap.set(r.trackId, r.reason.trim().slice(0, 80));
+      }
+    }
+
+    return params.suggestions.map((s) => ({
+      track: s.track,
+      reason: reasonMap.get(s.track.id) || s.reason,
+    }));
+  } catch {
+    return params.suggestions;
+  }
+}
+

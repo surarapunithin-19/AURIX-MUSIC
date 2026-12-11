@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Maximize2, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import { usePlayer } from '../../context/PlayerContext';
+import { useAdaptiveArtworkColor } from '../../hooks/useAdaptiveArtworkColor';
 import { useAurixStore } from '../../store/useAurixStore';
 import { formatDuration } from '../../utils/audioSync';
 import { Artwork } from '../common/Artwork';
@@ -24,6 +25,7 @@ export const DynamicIslandPlayer: React.FC = () => {
   const activeNav = useAurixStore((s) => s.activeNav);
   const [expanded, setExpanded] = useState(false);
   const islandRef = useRef<HTMLDivElement | null>(null);
+  const backdrop = useAdaptiveArtworkColor(currentTrack);
 
   // Auto-collapse when navigating between pages
   useEffect(() => {
@@ -64,8 +66,16 @@ export const DynamicIslandPlayer: React.FC = () => {
         ref={islandRef}
         layout
         transition={{ type: 'spring', stiffness: 460, damping: 36, mass: 0.85 }}
-        className="pointer-events-auto liquid-glass-floating rounded-[28px] overflow-hidden text-[#F5F5F5]"
-        style={{ width: expanded ? 'min(360px, calc(100vw - 24px))' : 'auto' }}
+        className="pointer-events-auto liquid-glass-floating rounded-[28px] overflow-hidden text-[#F5F5F5] transition-[border-color,background-color] duration-[600ms] ease-out motion-reduce:transition-none"
+        style={{
+          width: expanded ? 'min(360px, calc(100vw - 24px))' : 'auto',
+          ...(backdrop
+            ? {
+                borderColor: backdrop.color.tintBorder,
+                backgroundColor: `rgba(${backdrop.color.rgb[0]}, ${backdrop.color.rgb[1]}, ${backdrop.color.rgb[2]}, 0.24)`,
+              }
+            : {}),
+        }}
       >
         {!expanded ? (
           <button

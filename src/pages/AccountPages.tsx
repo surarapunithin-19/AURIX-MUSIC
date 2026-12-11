@@ -1,19 +1,42 @@
-import React, { useState } from 'react';
-import { Bell, Check, LogOut, Search, Trash2, UserCheck, UserPlus, X } from 'lucide-react';
-import { aurixApi } from '../services/api';
+import React, { useEffect, useState } from 'react';
+import {
+  Bell,
+  Camera,
+  Check,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  LogOut,
+  Search,
+  Trash2,
+  UserCheck,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { ApiError, aurixApi, configureSessionAfterAuth, setAuthToken } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
 import type { UserPreferences } from '../types/aurix';
-import { Artwork } from '../components/common/Artwork';
+import { validateDisplayName, validatePassword } from '../utils/authValidation';
+import { AvatarPickerModal } from '../components/common/AvatarPickerModal';
+import { PasswordStrengthMeter } from '../components/common/PasswordStrengthMeter';
 import { PWAInstallButton } from '../components/common/PWAInstallButton';
+import { UserAvatar } from '../components/common/UserAvatar';
 
 export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notifications' }> = ({
   mode,
 }) => {
   const {
+    authStatus,
     user,
     friends,
     friendRequests,
     notifications,
+    listeningHistory,
+    guestHistory,
+    reduceEffects,
+    setReduceEffects,
+    clearListeningHistory,
     setUser,
     setAuthModalOpen,
     logout,
@@ -23,29 +46,132 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
 
   const [displayName, setDisplayName] = useState(user?.displayName || '');
   const [bio, setBio] = useState(user?.bio || '');
+  const [profileNameError, setProfileNameError] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [foundUsers, setFoundUsers] = useState<
     Array<{ id: string; username: string; displayName: string; avatarUrl: string; isOnline: boolean }>
   >([]);
   const [saving, setSaving] = useState(false);
 
+  // Sign out confirmation state
+  const [confirmingSignOut, setConfirmingSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  // Change password state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmNewPw, setShowConfirmNewPw] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [pwErrors, setPwErrors] = useState<{
+    currentPassword?: string;
+    newPassword?: string;
+    confirmPassword?: string;
+    general?: string;
+  }>({});
+
+  // Delete account state (password confirmation required)
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [showDeletePw, setShowDeletePw] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [clearingHistory, setClearingHistory] = useState(false);
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
+
+  useEffect(() => {
+    if (user) {
+      setDisplayName(user.displayName);
+      setBio(user.bio || '');
+    }
+  }, [user?.id, user?.displayName, user?.bio]);
+
+  const handleConfirmedSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+    } finally {
+      setSigningOut(false);
+      setConfirmingSignOut(false);
+    }
+  };
+
+  const handleDeleteAccountSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deletingAccount) return;
+    if (!deletePassword) {
+      setDeleteError('Enter your password to delete your account');
+      return;
+    }
+    setDeletingAccount(true);
+    setDeleteError(null);
+    try {
+      await aurixApi.deleteAccount(deletePassword);
+      setAuthToken(null);
+      setUser(null);
+      setDeletePassword('');
+      setShowDeleteConfirm(false);
+      await bootstrap();
+      pushToast('Your account has been deleted');
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete account');
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
+  if (!user && authStatus === 'checking') {
+    return (
+      <div className="max-w-2xl py-12 flex items-center gap-3 text-sm text-[#A0A0A0]">
+        <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
+        <span>Restoring your session…</span>
+      </div>
+    );
+  }
+
   if (!user) {
     return (
-      <div className="max-w-lg py-12 space-y-4">
-        <h1 className="text-2xl font-semibold text-[#F5F5F5] capitalize">{mode}</h1>
-        <p className="text-sm text-[#A0A0A0]">
-          Sign in or create an AURIX account to manage your profile, friends, privacy controls, and notifications.
-        </p>
-        <div className="flex items-center gap-3 pt-2">
-          <button
-            type="button"
-            onClick={() => setAuthModalOpen(true)}
-            className="px-5 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
-          >
-            Sign In / Create Account
-          </button>
-          <PWAInstallButton compact />
+      <div className="max-w-2xl py-8 space-y-6">
+        <div className="space-y-3">
+          <h1 className="text-2xl font-semibold text-[#F5F5F5] capitalize">{mode}</h1>
+          <p className="text-sm text-[#A0A0A0]">
+            Sign in or create an AURIX account to sync your profile, friends, privacy controls, and notifications.
+          </p>
+          <div className="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="glass-tap min-h-[44px] px-5 py-2.5 rounded-full bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+            >
+              Sign In / Create Account
+            </button>
+            <PWAInstallButton compact />
+          </div>
         </div>
+
+        {mode === 'settings' && (
+          <section className="liquid-glass rounded-2xl p-6 space-y-4">
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">Visual Effects &amp; Motion</h2>
+            <label className="flex items-center justify-between gap-4 cursor-pointer min-h-[44px]">
+              <div>
+                <span className="block text-sm text-[#F5F5F5]">Reduce effects</span>
+                <span className="block text-xs text-[#8E8E98] mt-0.5">
+                  Replaces translucent Liquid Glass blur with solid surfaces and softens animations.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                data-testid="reduce-effects-toggle"
+                checked={reduceEffects}
+                onChange={(e) => setReduceEffects(e.target.checked)}
+                className="w-5 h-5 accent-white shrink-0"
+              />
+            </label>
+          </section>
+        )}
       </div>
     );
   }
@@ -241,43 +367,147 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
           </div>
         </section>
 
+        <section className="liquid-glass rounded-2xl p-6 space-y-4">
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Visual Effects &amp; Motion</h2>
+          <label className="flex items-center justify-between gap-4 cursor-pointer min-h-[44px]">
+            <div>
+              <span className="block text-sm text-[#F5F5F5]">Reduce effects</span>
+              <span className="block text-xs text-[#8E8E98] mt-0.5">
+                Disables frosted glass blur and non-essential motion for extra performance or comfort.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              data-testid="reduce-effects-toggle"
+              checked={reduceEffects}
+              onChange={(e) => setReduceEffects(e.target.checked)}
+              className="w-5 h-5 accent-white shrink-0"
+            />
+          </label>
+        </section>
+
         <section className="bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-4">
-          <h2 className="text-sm font-semibold text-[#F5F5F5]">App Installation & Offline Audio</h2>
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">App Installation &amp; Offline Audio</h2>
           <p className="text-xs text-[#A0A0A0]">
-            Install AURIX as a Progressive Web App on laptop or phone. Streamed AURIX Originals and catalog metadata cache automatically via the Service Worker for resilient offline playback.
+            Install AURIX as a Progressive Web App on laptop or phone. Streamed AURIX catalog metadata caches automatically via the Service Worker.
           </p>
           <div className="max-w-xs">
             <PWAInstallButton />
           </div>
         </section>
 
-        <section className="bg-[#111111] border border-white/10 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-sm font-semibold text-[#F5F5F5]">Account Session</h2>
-            <p className="text-xs text-[#666666] mt-0.5">Signed in as {user.email}</p>
+        <section className="bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">Account Session</h2>
+              <p className="text-xs text-[#666666] mt-0.5">Signed in as {user.email}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {!confirmingSignOut ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingSignOut(true)}
+                  className="flex items-center gap-1.5 min-h-[44px] px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 bg-[#171717] border border-white/15 rounded-xl px-3 py-1.5">
+                  <span className="text-xs text-[#D4D4D4]">Sign out?</span>
+                  <button
+                    type="button"
+                    disabled={signingOut}
+                    onClick={() => void handleConfirmedSignOut()}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+                  >
+                    {signingOut ? 'Signing out…' : 'Yes, Sign Out'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingSignOut(false)}
+                    className="min-h-[36px] px-2.5 rounded-lg text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeleteConfirm((v) => !v);
+                  setDeleteError(null);
+                  setDeletePassword('');
+                }}
+                className="flex items-center gap-1.5 min-h-[44px] px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-red-300"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete My Account</span>
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
+
+          {showDeleteConfirm && (
+            <form
+              onSubmit={handleDeleteAccountSubmit}
+              noValidate
+              className="pt-4 border-t border-white/10 space-y-3"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                await aurixApi.deleteAccount();
-                await logout();
-                pushToast('Account deleted');
-              }}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete Account</span>
-            </button>
-          </div>
+              <p className="text-xs text-red-200">
+                This permanently deletes your profile, playlists, and library. Enter your password to confirm.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <label htmlFor="settings-delete-pw" className="sr-only">
+                    Confirm password to delete account
+                  </label>
+                  <input
+                    id="settings-delete-pw"
+                    type={showDeletePw ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={deletePassword}
+                    onChange={(e) => {
+                      setDeletePassword(e.target.value);
+                      setDeleteError(null);
+                    }}
+                    placeholder="Enter your password"
+                    className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/15 px-3.5 py-2 pr-11 text-base sm:text-sm text-[#F5F5F5]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDeletePw((p) => !p)}
+                    aria-label={showDeletePw ? 'Hide password' : 'Show password'}
+                    className="absolute right-0 top-0 bottom-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#A0A0A0] hover:text-[#F5F5F5]"
+                  >
+                    {showDeletePw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={deletingAccount}
+                  className="min-h-[44px] px-4 rounded-xl bg-red-500/80 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {deletingAccount ? 'Deleting…' : 'Confirm Delete'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeleteConfirm(false);
+                    setDeletePassword('');
+                    setDeleteError(null);
+                  }}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                >
+                  Cancel
+                </button>
+              </div>
+              {deleteError && (
+                <p role="alert" className="text-xs text-red-300">
+                  {deleteError}
+                </p>
+              )}
+            </form>
+          )}
         </section>
       </div>
     );
@@ -290,10 +520,16 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    const dn = validateDisplayName(displayName);
+    if (!dn.ok) {
+      setProfileNameError(dn.error);
+      return;
+    }
+    setProfileNameError(null);
     setSaving(true);
     try {
       const res = await aurixApi.updateProfile({
-        displayName: displayName.trim() || user.displayName,
+        displayName: dn.value,
         bio: bio.trim(),
       });
       setUser(res.user);
@@ -302,6 +538,55 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
       pushToast(err instanceof Error ? err.message : 'Unable to save profile', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChangePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (changingPassword) return;
+
+    const errs: typeof pwErrors = {};
+    if (!currentPassword) errs.currentPassword = 'Enter your current password';
+    const newCheck = validatePassword(newPassword);
+    if (!newCheck.ok) errs.newPassword = newCheck.error;
+    if (!confirmNewPassword) {
+      errs.confirmPassword = 'Confirm your new password';
+    } else if (newPassword !== confirmNewPassword) {
+      errs.confirmPassword = "Passwords don't match";
+    }
+
+    if (Object.keys(errs).length > 0) {
+      setPwErrors(errs);
+      return;
+    }
+
+    setChangingPassword(true);
+    setPwErrors({});
+    try {
+      const res = await aurixApi.changePassword({
+        currentPassword,
+        newPassword,
+        confirmPassword: confirmNewPassword,
+      });
+      await configureSessionAfterAuth(res.token, res.expiresAt);
+      setUser(res.user);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setShowCurrentPw(false);
+      setShowNewPw(false);
+      setShowConfirmNewPw(false);
+      pushToast('Password updated');
+    } catch (err) {
+      if (err instanceof ApiError && err.fieldErrors) {
+        setPwErrors(err.fieldErrors);
+      } else {
+        setPwErrors({
+          general: err instanceof Error ? err.message : 'Unable to change password',
+        });
+      }
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -315,28 +600,81 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
     <div className="space-y-8 pb-8">
       <div className="liquid-glass rounded-2xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <Artwork src={user.avatarUrl} alt={user.displayName} className="w-16 h-16" rounded="full" />
-          <div>
-            <h1 className="text-2xl font-semibold text-[#F5F5F5]">{user.displayName}</h1>
-            <p className="text-xs text-[#A0A0A0]">
-              @{user.username} · {user.roles.join(' / ')}
-            </p>
+          <button
+            type="button"
+            onClick={() => setAvatarPickerOpen(true)}
+            aria-label="Change avatar"
+            data-testid="profile-avatar-button"
+            className="group relative rounded-full focus-visible:outline focus-visible:outline-white shrink-0"
+          >
+            <UserAvatar
+              avatarUrl={user.avatarUrl}
+              avatarId={user.avatarId}
+              avatarUpdatedAt={user.avatarUpdatedAt}
+              displayName={user.displayName}
+              username={user.username}
+              seed={user.id}
+              className="w-16 h-16 ring-2 ring-white/15 group-hover:ring-white/50 transition-all"
+              textClassName="text-xl"
+            />
+            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#F5F5F5] text-[#080808] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
+              <Camera className="w-3.5 h-3.5" />
+            </span>
+          </button>
+          <div className="space-y-1.5 min-w-0">
+            <div>
+              <h1 className="text-2xl font-semibold text-[#F5F5F5] truncate">{user.displayName}</h1>
+              <p className="text-xs text-[#A0A0A0] truncate">
+                @{user.username} · {user.email} · {user.roles.join(' / ')}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAvatarPickerOpen(true)}
+              data-testid="change-avatar-button"
+              className="glass-tap min-h-[36px] px-3 py-1 rounded-xl bg-white/[0.08] border border-white/15 text-xs font-medium text-[#F5F5F5] hover:bg-white/[0.14] inline-flex items-center gap-1.5"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>Change avatar</span>
+            </button>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void logout()}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5]"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>Sign Out</span>
-        </button>
+        {!confirmingSignOut ? (
+          <button
+            type="button"
+            onClick={() => setConfirmingSignOut(true)}
+            className="flex items-center gap-1.5 min-h-[44px] px-4 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 bg-[#171717] border border-white/15 rounded-xl px-3.5 py-2">
+            <span className="text-xs text-[#D4D4D4]">Sign out of AURIX?</span>
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={() => void handleConfirmedSignOut()}
+              className="min-h-[36px] px-3 rounded-lg bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+            >
+              {signingOut ? 'Signing out…' : 'Yes, Sign Out'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmingSignOut(false)}
+              className="min-h-[36px] px-3 rounded-lg text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Edit Profile */}
         <form
           onSubmit={handleSaveProfile}
+          noValidate
           className="lg:col-span-6 bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-4"
         >
           <h2 className="text-sm font-semibold text-[#F5F5F5]">Edit Profile</h2>
@@ -347,10 +685,19 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
             <input
               id="prof-name"
               type="text"
+              maxLength={40}
               value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 text-sm text-[#F5F5F5]"
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                setProfileNameError(null);
+              }}
+              className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 text-base sm:text-sm text-[#F5F5F5]"
             />
+            {profileNameError && (
+              <p role="alert" className="mt-1.5 text-xs text-red-300">
+                {profileNameError}
+              </p>
+            )}
           </div>
           <div>
             <label htmlFor="prof-bio" className="block text-xs text-[#A0A0A0] mb-1.5">
@@ -359,16 +706,17 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
             <textarea
               id="prof-bio"
               rows={3}
+              maxLength={240}
               value={bio}
               onChange={(e) => setBio(e.target.value)}
               placeholder="Share your musical taste…"
-              className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 text-sm text-[#F5F5F5]"
+              className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2.5 text-base sm:text-sm text-[#F5F5F5]"
             />
           </div>
           <button
             type="submit"
             disabled={saving}
-            className="px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-50"
           >
             {saving ? 'Saving…' : 'Save Profile'}
           </button>
@@ -404,7 +752,14 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
               {foundUsers.map((u) => (
                 <div key={u.id} className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <Artwork src={u.avatarUrl} alt={u.displayName} className="w-8 h-8" rounded="full" />
+                    <UserAvatar
+                      avatarUrl={u.avatarUrl}
+                      displayName={u.displayName}
+                      username={u.username}
+                      seed={u.id}
+                      className="w-8 h-8"
+                      textClassName="text-[11px]"
+                    />
                     <div>
                       <p className="text-xs font-medium text-[#F5F5F5]">{u.displayName}</p>
                       <p className="text-[11px] text-[#666666]">@{u.username}</p>
@@ -476,7 +831,14 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
               friends.map((f) => (
                 <div key={f.id} className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <Artwork src={f.avatarUrl} alt={f.displayName} className="w-8 h-8" rounded="full" />
+                    <UserAvatar
+                      avatarUrl={f.avatarUrl}
+                      displayName={f.displayName}
+                      username={f.username}
+                      seed={f.id}
+                      className="w-8 h-8"
+                      textClassName="text-[11px]"
+                    />
                     <div>
                       <p className="text-xs font-medium text-[#F5F5F5]">{f.displayName}</p>
                       <p className="text-[11px] text-[#666666]">
@@ -490,7 +852,260 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
             )}
           </div>
         </div>
+
+        {/* Change Password */}
+        <form
+          onSubmit={handleChangePasswordSubmit}
+          noValidate
+          className="lg:col-span-6 bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#A0A0A0]" />
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">Change Password</h2>
+          </div>
+
+          <div>
+            <label htmlFor="prof-current-pw" className="block text-xs text-[#A0A0A0] mb-1.5">
+              Current password
+            </label>
+            <div className="relative">
+              <input
+                id="prof-current-pw"
+                type={showCurrentPw ? 'text' : 'password'}
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value);
+                  setPwErrors((p) => ({ ...p, currentPassword: undefined, general: undefined }));
+                }}
+                placeholder="Enter current password"
+                className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 pr-11 text-base sm:text-sm text-[#F5F5F5]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCurrentPw((v) => !v)}
+                aria-label={showCurrentPw ? 'Hide current password' : 'Show current password'}
+                className="absolute right-0 top-0 bottom-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#A0A0A0] hover:text-[#F5F5F5]"
+              >
+                {showCurrentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            {pwErrors.currentPassword && (
+              <p role="alert" className="mt-1.5 text-xs text-red-300">
+                {pwErrors.currentPassword}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label htmlFor="prof-new-pw" className="block text-xs text-[#A0A0A0] mb-1.5">
+              New password
+            </label>
+            <div className="relative">
+              <input
+                id="prof-new-pw"
+                type={showNewPw ? 'text' : 'password'}
+                autoComplete="new-password"
+                maxLength={72}
+                value={newPassword}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  setPwErrors((p) => ({ ...p, newPassword: undefined, general: undefined }));
+                }}
+                placeholder="At least 8 characters"
+                className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 pr-11 text-base sm:text-sm text-[#F5F5F5]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPw((v) => !v)}
+                aria-label={showNewPw ? 'Hide new password' : 'Show new password'}
+                className="absolute right-0 top-0 bottom-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#A0A0A0] hover:text-[#F5F5F5]"
+              >
+                {showNewPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            {pwErrors.newPassword && (
+              <p role="alert" className="mt-1.5 text-xs text-red-300">
+                {pwErrors.newPassword}
+              </p>
+            )}
+            <PasswordStrengthMeter password={newPassword} />
+          </div>
+
+          <div>
+            <label htmlFor="prof-confirm-new-pw" className="block text-xs text-[#A0A0A0] mb-1.5">
+              Confirm new password
+            </label>
+            <div className="relative">
+              <input
+                id="prof-confirm-new-pw"
+                type={showConfirmNewPw ? 'text' : 'password'}
+                autoComplete="new-password"
+                maxLength={72}
+                value={confirmNewPassword}
+                onChange={(e) => {
+                  setConfirmNewPassword(e.target.value);
+                  setPwErrors((p) => ({ ...p, confirmPassword: undefined, general: undefined }));
+                }}
+                placeholder="Re-enter new password"
+                className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 pr-11 text-base sm:text-sm text-[#F5F5F5]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowConfirmNewPw((v) => !v)}
+                aria-label={
+                  showConfirmNewPw ? 'Hide confirm password' : 'Show confirm password'
+                }
+                className="absolute right-0 top-0 bottom-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#A0A0A0] hover:text-[#F5F5F5]"
+              >
+                {showConfirmNewPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            {(pwErrors.confirmPassword ||
+              (confirmNewPassword && confirmNewPassword !== newPassword)) && (
+              <p role="alert" className="mt-1.5 text-xs text-red-300">
+                {pwErrors.confirmPassword || "Passwords don't match"}
+              </p>
+            )}
+          </div>
+
+          {pwErrors.general && (
+            <p role="alert" className="text-xs text-red-300">
+              {pwErrors.general}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={changingPassword}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-50 flex items-center gap-2"
+          >
+            {changingPassword && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{changingPassword ? 'Updating…' : 'Update Password'}</span>
+          </button>
+        </form>
+
+        {/* Listening History */}
+        <div className="lg:col-span-6 liquid-glass rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">Listening History</h2>
+            <span className="text-xs font-mono-tabular text-[#8E8E98]">
+              {listeningHistory.length || guestHistory.length} events
+            </span>
+          </div>
+          <p className="text-xs text-[#A0A0A0] leading-relaxed">
+            Clear your listening history and reset personalized Home taste recommendations across your account.
+          </p>
+          <button
+            type="button"
+            data-testid="clear-history-button"
+            disabled={clearingHistory}
+            onClick={async () => {
+              setClearingHistory(true);
+              try {
+                await clearListeningHistory();
+              } catch (err) {
+                pushToast(
+                  err instanceof Error ? err.message : 'Unable to clear history',
+                  'error'
+                );
+              } finally {
+                setClearingHistory(false);
+              }
+            }}
+            className="glass-tap min-h-[44px] px-4 py-2 rounded-xl bg-[#171717] border border-white/15 text-xs font-medium text-[#F5F5F5] hover:bg-white/10 disabled:opacity-50"
+          >
+            {clearingHistory ? 'Clearing…' : 'Clear history'}
+          </button>
+        </div>
+
+        {/* Delete My Account */}
+        <div className="lg:col-span-6 bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Trash2 className="w-4 h-4 text-[#A0A0A0]" />
+            <h2 className="text-sm font-semibold text-[#F5F5F5]">Delete My Account</h2>
+          </div>
+          <p className="text-xs text-[#A0A0A0] leading-relaxed">
+            Permanently remove your AURIX account, saved likes, playlists, and active sessions. This action cannot be undone.
+          </p>
+
+          {!showDeleteConfirm ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowDeleteConfirm(true);
+                setDeleteError(null);
+                setDeletePassword('');
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#171717] border border-white/15 text-xs font-medium text-red-300 hover:bg-red-500/10 hover:border-red-400/40 transition-colors"
+            >
+              Delete My Account
+            </button>
+          ) : (
+            <form onSubmit={handleDeleteAccountSubmit} noValidate className="space-y-3">
+              <div>
+                <label htmlFor="prof-delete-pw" className="block text-xs text-[#D4D4D4] mb-1.5">
+                  Confirm your password
+                </label>
+                <div className="relative">
+                  <input
+                    id="prof-delete-pw"
+                    type={showDeletePw ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={deletePassword}
+                    onChange={(e) => {
+                      setDeletePassword(e.target.value);
+                      setDeleteError(null);
+                    }}
+                    placeholder="Enter your password"
+                    className="w-full min-h-[44px] rounded-xl bg-[#171717] border border-white/15 px-3.5 py-2 pr-11 text-base sm:text-sm text-[#F5F5F5]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDeletePw((v) => !v)}
+                    aria-label={showDeletePw ? 'Hide password' : 'Show password'}
+                    className="absolute right-0 top-0 bottom-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-[#A0A0A0] hover:text-[#F5F5F5]"
+                  >
+                    {showDeletePw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {deleteError && (
+                  <p role="alert" className="mt-1.5 text-xs text-red-300">
+                    {deleteError}
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={deletingAccount}
+                  className="min-h-[44px] px-4 rounded-xl bg-red-500/85 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50 flex items-center gap-2"
+                >
+                  {deletingAccount && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{deletingAccount ? 'Deleting…' : 'Confirm Delete My Account'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeleteConfirm(false);
+                    setDeletePassword('');
+                    setDeleteError(null);
+                  }}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
+
+      <AvatarPickerModal
+        open={avatarPickerOpen}
+        user={user}
+        onClose={() => setAvatarPickerOpen(false)}
+      />
     </div>
   );
 };

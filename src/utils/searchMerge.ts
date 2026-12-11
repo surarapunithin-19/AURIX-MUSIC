@@ -35,7 +35,7 @@ function matchesTrackPartial(track: Track, qLower: string): boolean {
     track.artistName.toLowerCase().includes(qLower) ||
     track.albumTitle.toLowerCase().includes(qLower) ||
     track.genre.toLowerCase().includes(qLower) ||
-    (track.language?.toLowerCase().includes(qLower) ?? false) ||
+    (track.industry?.toLowerCase().includes(qLower) ?? false) ||
     track.moods.some((m) => m.toLowerCase().includes(qLower));
   if (directMatch) return true;
   if (!qNorm) return false;
@@ -53,7 +53,7 @@ function matchesArtistPartial(artist: Artist, qLower: string): boolean {
     artist.name.toLowerCase().includes(qLower) ||
     (Boolean(qNorm) && normalizeKey(artist.name).includes(qNorm)) ||
     artist.region.toLowerCase().includes(qLower) ||
-    (artist.languages?.some((l) => l.toLowerCase().includes(qLower)) ?? false) ||
+    (artist.industries?.some((ind) => ind.toLowerCase().includes(qLower)) ?? false) ||
     artist.genres.some((g) => g.toLowerCase().includes(qLower))
   );
 }

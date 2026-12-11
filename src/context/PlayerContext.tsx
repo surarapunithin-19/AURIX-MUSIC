@@ -2,14 +2,35 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { aurixApi } from '../services/api';
 import { audioPlayerService, type AudioEngineSnapshot } from '../services/audioPlayerService';
 import { jamSyncService } from '../services/jamSyncService';
-import type { RepeatMode, Track, TrackLyrics } from '../types/aurix';
-import { getNextQueueIndex, reorderList } from '../utils/audioSync';
+import { useAurixStore } from '../store/useAurixStore';
+import type { ListeningHistoryEntry, RepeatMode, SleepTimerMode, Track, TrackLyrics } from '../types/aurix';
+import { getNextQueueIndex, isPlayableYouTubeTrack, reorderList } from '../utils/audioSync';
+import {
+  computeSleepTimerFadeFactor,
+  SLEEP_TIMER_FADE_SECONDS,
+} from '../utils/playerHelpers';
+import { isQualifiedPlay, LAST_PLAYED_STORAGE_KEY } from '../utils/tasteEngine';
 
 const QUEUE_STORAGE_KEY = 'aurix_queue_v1';
+
+interface CachedLyricsEntry {
+  lyrics: TrackLyrics | null;
+  unavailableMessage: string | null;
+}
+
+interface ActivePlaySession {
+  track: Track;
+  qualifiedSent: boolean;
+  skipSent: boolean;
+  listenedSeconds: number;
+  lastTickMs: number;
+  isRepeat: boolean;
+}
 
 interface PlayerContextValue extends AudioEngineSnapshot {
   queue: Track[];
   currentIndex: number;
+  lastPlayedTrack: Track | null;
   shuffle: boolean;
   repeatMode: RepeatMode;
   lyrics: TrackLyrics | null;
@@ -17,6 +38,12 @@ interface PlayerContextValue extends AudioEngineSnapshot {
   lyricsUnavailableMessage: string | null;
   isNowPlayingOpen: boolean;
   isQueueOpen: boolean;
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerRemainingSeconds: number | null;
+  isSleepTimerOpen: boolean;
+  openSleepTimer: () => void;
+  closeSleepTimer: () => void;
+  setSleepTimer: (mode: SleepTimerMode) => void;
   openNowPlaying: () => void;
   closeNowPlaying: () => void;
   toggleQueueDrawer: () => void;
@@ -33,21 +60,43 @@ interface PlayerContextValue extends AudioEngineSnapshot {
   removeFromQueue: (index: number) => void;
   reorderQueue: (fromIndex: number, toIndex: number) => void;
   clearQueue: () => void;
+  clearLastPlayed: () => void;
 }
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
 
+function loadInitialQueue(): Track[] {
+  try {
+    const saved = localStorage.getItem(QUEUE_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as Track[];
+      if (Array.isArray(parsed)) {
+        return parsed.filter((t) => isPlayableYouTubeTrack(t));
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+function loadLastPlayedTrack(): Track | null {
+  try {
+    const saved = localStorage.getItem(LAST_PLAYED_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as Track;
+      if (isPlayableYouTubeTrack(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [engine, setEngine] = useState<AudioEngineSnapshot>(() => audioPlayerService.getSnapshot());
-  const [queue, setQueue] = useState<Track[]>(() => {
-    try {
-      const saved = localStorage.getItem(QUEUE_STORAGE_KEY);
-      if (saved) return JSON.parse(saved) as Track[];
-    } catch {
-      // Ignore
-    }
-    return [];
-  });
+  const [queue, setQueue] = useState<Track[]>(loadInitialQueue);
+  const [lastPlayedTrack, setLastPlayedTrack] = useState<Track | null>(loadLastPlayedTrack);
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
@@ -58,15 +107,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [lyricsLoading, setLyricsLoading] = useState<boolean>(false);
   const [lyricsUnavailableMessage, setLyricsUnavailableMessage] = useState<string | null>(null);
 
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
+  const [sleepTimerRemainingSeconds, setSleepTimerRemainingSeconds] = useState<number | null>(null);
+  const [isSleepTimerOpen, setIsSleepTimerOpen] = useState<boolean>(false);
+
   const queueRef = useRef(queue);
   const indexRef = useRef(currentIndex);
   const shuffleRef = useRef(shuffle);
   const repeatRef = useRef(repeatMode);
+  const sleepModeRef = useRef<SleepTimerMode>(sleepTimerMode);
+  const sleepEndsAtRef = useRef<number | null>(null);
+  const lyricsCacheRef = useRef<Map<string, CachedLyricsEntry>>(new Map());
+  const activeSessionRef = useRef<ActivePlaySession | null>(null);
 
   queueRef.current = queue;
   indexRef.current = currentIndex;
   shuffleRef.current = shuffle;
   repeatRef.current = repeatMode;
+  sleepModeRef.current = sleepTimerMode;
 
   useEffect(() => {
     return audioPlayerService.subscribe(setEngine);
@@ -80,12 +138,96 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [queue]);
 
-  // Fetch synced lyrics whenever current track changes
+  const emitHistorySignal = useCallback(
+    (
+      track: Track,
+      progressSeconds: number,
+      skipped: boolean,
+      qualified: boolean,
+      eventType: ListeningHistoryEntry['eventType']
+    ) => {
+      const store = useAurixStore.getState();
+      const userId = store.user?.id || store.guestId;
+      const entry: ListeningHistoryEntry = {
+        id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        trackId: track.id,
+        progressSeconds: Math.round(progressSeconds),
+        durationSeconds: track.durationSeconds,
+        eventType,
+        qualified,
+        skipped,
+        playedAt: new Date().toISOString(),
+        trackSnapshot: track,
+      };
+      store.recordListeningEvent(entry);
+
+      void aurixApi
+        .recordPlay(track.id, Math.round(progressSeconds), skipped, {
+          durationSeconds: track.durationSeconds,
+          eventType,
+          trackSnapshot: track,
+        })
+        .then(() => {
+          if (qualified || skipped) {
+            void useAurixStore.getState().fetchHomeFeed(true);
+          }
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
+  // Track active listening progress so a play only qualifies toward taste after 30s or 50% duration
+  useEffect(() => {
+    const session = activeSessionRef.current;
+    if (!engine.isPlaying || !engine.currentTrack || !session) return;
+    if (session.track.id !== engine.currentTrack.id) return;
+
+    session.lastTickMs = Date.now();
+    const timer = window.setInterval(() => {
+      const cur = activeSessionRef.current;
+      const snap = audioPlayerService.getSnapshot();
+      if (!cur || !snap.isPlaying || !snap.currentTrack || cur.track.id !== snap.currentTrack.id) {
+        return;
+      }
+      const now = Date.now();
+      const delta = Math.min(2, Math.max(0, (now - cur.lastTickMs) / 1000));
+      cur.lastTickMs = now;
+      cur.listenedSeconds += delta;
+
+      const dur = snap.duration || cur.track.durationSeconds || 0;
+      const effectiveSeconds = Math.max(cur.listenedSeconds, snap.currentTime);
+      if (!cur.qualifiedSent && isQualifiedPlay(effectiveSeconds, dur)) {
+        cur.qualifiedSent = true;
+        emitHistorySignal(
+          cur.track,
+          effectiveSeconds,
+          false,
+          true,
+          cur.isRepeat ? 'repeat' : 'play'
+        );
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [engine.isPlaying, engine.currentTrack?.id, emitHistorySignal]);
+
+  // Fetch + cache synced/plain lyrics per track
   useEffect(() => {
     const track = engine.currentTrack;
     if (!track) {
       setLyrics(null);
       setLyricsUnavailableMessage(null);
+      setLyricsLoading(false);
+      return;
+    }
+
+    const cached = lyricsCacheRef.current.get(track.id);
+    if (cached) {
+      setLyrics(cached.lyrics);
+      setLyricsUnavailableMessage(cached.unavailableMessage);
+      setLyricsLoading(false);
       return;
     }
 
@@ -98,19 +240,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       .then((res) => {
         if (cancelled) return;
         if (res.available && res.lyrics) {
+          lyricsCacheRef.current.set(track.id, { lyrics: res.lyrics, unavailableMessage: null });
           setLyrics(res.lyrics);
           setLyricsUnavailableMessage(null);
         } else {
+          const message = res.message || 'No lyrics found for this track.';
+          lyricsCacheRef.current.set(track.id, { lyrics: null, unavailableMessage: message });
           setLyrics(null);
-          setLyricsUnavailableMessage(
-            res.message || 'Synchronized lyrics are unavailable for this track.'
-          );
+          setLyricsUnavailableMessage(message);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setLyrics(null);
-          setLyricsUnavailableMessage('Synchronized lyrics are unavailable right now.');
+          setLyricsUnavailableMessage('No lyrics found for this track.');
         }
       })
       .finally(() => {
@@ -122,33 +265,175 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, [engine.currentTrack?.id]);
 
-  const playTrack = useCallback((track: Track, newQueue?: Track[]) => {
-    if (!track.audioUrl && !track.youtubeVideoId) return;
-    const jamSnap = jamSyncService.getSnapshot();
-    if (jamSnap.room) {
-      jamSyncService.send({ type: 'jam:play', trackId: track.id, positionSeconds: 0 });
+  const setSleepTimer = useCallback((mode: SleepTimerMode) => {
+    setSleepTimerMode(mode);
+    sleepModeRef.current = mode;
+
+    if (mode === 'off') {
+      sleepEndsAtRef.current = null;
+      setSleepTimerRemainingSeconds(null);
+      audioPlayerService.setSleepFadeFactor(1);
+      useAurixStore.getState().pushToast('Sleep timer turned off');
+      return;
     }
 
-    if (newQueue && newQueue.length > 0) {
-      const idx = newQueue.findIndex((t) => t.id === track.id);
-      setQueue(newQueue);
-      setCurrentIndex(idx >= 0 ? idx : 0);
-    } else {
-      setQueue((prev) => {
-        const existingIdx = prev.findIndex((t) => t.id === track.id);
-        if (existingIdx >= 0) {
-          setCurrentIndex(existingIdx);
-          return prev;
-        }
-        const next = [track, ...prev];
-        setCurrentIndex(0);
-        return next;
-      });
+    audioPlayerService.setSleepFadeFactor(1);
+    if (mode === 'end-of-song') {
+      sleepEndsAtRef.current = null;
+      const snap = audioPlayerService.getSnapshot();
+      const rem =
+        snap.duration > 0 ? Math.max(0, Math.ceil(snap.duration - snap.currentTime)) : null;
+      setSleepTimerRemainingSeconds(rem);
+      useAurixStore.getState().pushToast('Sleep timer set to end of this song');
+      return;
     }
 
-    void audioPlayerService.loadAndPlay(track, 0);
-    void aurixApi.recordPlay(track.id, 0, false).catch(() => {});
+    const minutes = Number(mode);
+    const totalSeconds = minutes * 60;
+    sleepEndsAtRef.current = Date.now() + totalSeconds * 1000;
+    setSleepTimerRemainingSeconds(totalSeconds);
+    useAurixStore.getState().pushToast(`Sleep timer set for ${minutes} min`);
   }, []);
+
+  // Sleep timer ticker + final 10-second smooth audio fade
+  useEffect(() => {
+    if (sleepTimerMode === 'off') {
+      audioPlayerService.setSleepFadeFactor(1);
+      return;
+    }
+
+    const tick = () => {
+      const mode = sleepModeRef.current;
+      if (mode === 'off') return;
+
+      if (mode === 'end-of-song') {
+        const snap = audioPlayerService.getSnapshot();
+        if (!snap.currentTrack || snap.duration <= 0) {
+          setSleepTimerRemainingSeconds(null);
+          audioPlayerService.setSleepFadeFactor(1);
+          return;
+        }
+        const remSec = Math.max(0, snap.duration - snap.currentTime);
+        setSleepTimerRemainingSeconds(Math.ceil(remSec));
+        if (snap.isPlaying && remSec <= SLEEP_TIMER_FADE_SECONDS) {
+          audioPlayerService.setSleepFadeFactor(computeSleepTimerFadeFactor(remSec));
+        } else {
+          audioPlayerService.setSleepFadeFactor(1);
+        }
+        return;
+      }
+
+      const endsAt = sleepEndsAtRef.current;
+      if (!endsAt) return;
+      const remSec = Math.max(0, (endsAt - Date.now()) / 1000);
+      setSleepTimerRemainingSeconds(Math.ceil(remSec));
+
+      const snap = audioPlayerService.getSnapshot();
+      if (snap.isPlaying && remSec <= SLEEP_TIMER_FADE_SECONDS) {
+        audioPlayerService.setSleepFadeFactor(computeSleepTimerFadeFactor(remSec));
+      } else if (remSec > SLEEP_TIMER_FADE_SECONDS) {
+        audioPlayerService.setSleepFadeFactor(1);
+      }
+
+      if (remSec <= 0) {
+        sleepEndsAtRef.current = null;
+        sleepModeRef.current = 'off';
+        setSleepTimerMode('off');
+        setSleepTimerRemainingSeconds(null);
+        audioPlayerService.pause();
+        window.setTimeout(() => {
+          audioPlayerService.setSleepFadeFactor(1);
+        }, 80);
+        useAurixStore.getState().pushToast('Sleep timer paused playback');
+      }
+    };
+
+    tick();
+    const timer = window.setInterval(tick, 250);
+    return () => window.clearInterval(timer);
+  }, [sleepTimerMode]);
+
+  const startSessionForTrack = useCallback(
+    (track: Track) => {
+      const prev = activeSessionRef.current;
+      if (
+        prev &&
+        prev.track.id !== track.id &&
+        !prev.qualifiedSent &&
+        !prev.skipSent &&
+        prev.listenedSeconds > 0 &&
+        prev.listenedSeconds < 10
+      ) {
+        prev.skipSent = true;
+        emitHistorySignal(prev.track, prev.listenedSeconds, true, false, 'skip');
+      }
+
+      const store = useAurixStore.getState();
+      const recentList = store.user ? store.listeningHistory : store.guestHistory;
+      const isRepeat = recentList
+        .slice(0, 10)
+        .some((h) => h.trackId === track.id && h.eventType !== 'skip');
+
+      activeSessionRef.current = {
+        track,
+        qualifiedSent: false,
+        skipSent: false,
+        listenedSeconds: 0,
+        lastTickMs: Date.now(),
+        isRepeat,
+      };
+
+      setLastPlayedTrack(track);
+      try {
+        localStorage.setItem(LAST_PLAYED_STORAGE_KEY, JSON.stringify(track));
+      } catch {
+        // Ignore storage error
+      }
+
+      // Record initial play for "Recently played" (qualified=false until >= 30s or 50% duration)
+      emitHistorySignal(track, 0, false, false, isRepeat ? 'repeat' : 'play');
+    },
+    [emitHistorySignal]
+  );
+
+  const playTrack = useCallback(
+    (track: Track, newQueue?: Track[]) => {
+      if (!isPlayableYouTubeTrack(track)) {
+        useAurixStore.getState().pushToast('This track does not have a playable YouTube stream.', 'error');
+        return;
+      }
+
+      useAurixStore.getState().mergeCatalogTracks([track]);
+
+      const jamSnap = jamSyncService.getSnapshot();
+      if (jamSnap.room) {
+        jamSyncService.send({ type: 'jam:play', trackId: track.id, positionSeconds: 0, track });
+      }
+
+      if (newQueue && newQueue.length > 0) {
+        const cleanQueue = newQueue.filter((t) => isPlayableYouTubeTrack(t));
+        const idx = cleanQueue.findIndex((t) => t.id === track.id);
+        setQueue(cleanQueue.length > 0 ? cleanQueue : [track]);
+        setCurrentIndex(idx >= 0 ? idx : 0);
+      } else {
+        setQueue((prev) => {
+          const cleanPrev = prev.filter((t) => isPlayableYouTubeTrack(t));
+          const existingIdx = cleanPrev.findIndex((t) => t.id === track.id);
+          if (existingIdx >= 0) {
+            setCurrentIndex(existingIdx);
+            return cleanPrev;
+          }
+          const next = [track, ...cleanPrev];
+          setCurrentIndex(0);
+          return next;
+        });
+      }
+
+      startSessionForTrack(track);
+      void audioPlayerService.loadAndPlay(track, 0);
+    },
+    [startSessionForTrack]
+  );
 
   const nextTrack = useCallback(() => {
     const jamSnap = jamSyncService.getSnapshot();
@@ -157,23 +442,57 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
-    const q = queueRef.current;
+    const q = queueRef.current.filter((t) => isPlayableYouTubeTrack(t));
     const nextIdx = getNextQueueIndex(
       indexRef.current,
       q.length,
       repeatRef.current,
       shuffleRef.current
     );
-    if (nextIdx >= 0 && q[nextIdx]) {
-      const current = audioPlayerService.getSnapshot();
-      if (current.currentTrack && current.currentTime < 10) {
-        void aurixApi.recordPlay(current.currentTrack.id, current.currentTime, true).catch(() => {});
-      }
-      setCurrentIndex(nextIdx);
-      void audioPlayerService.loadAndPlay(q[nextIdx], 0);
-      void aurixApi.recordPlay(q[nextIdx].id, 0, false).catch(() => {});
+
+    const prevSession = activeSessionRef.current;
+    const snap = audioPlayerService.getSnapshot();
+    const playedSec = Math.max(prevSession?.listenedSeconds || 0, snap.currentTime || 0);
+    if (prevSession && !prevSession.qualifiedSent && !prevSession.skipSent && playedSec < 10) {
+      prevSession.skipSent = true;
+      emitHistorySignal(prevSession.track, playedSec, true, false, 'skip');
     }
-  }, []);
+
+    if (nextIdx >= 0 && q[nextIdx]) {
+      setCurrentIndex(nextIdx);
+      startSessionForTrack(q[nextIdx]);
+      void audioPlayerService.loadAndPlay(q[nextIdx], 0);
+    }
+  }, [emitHistorySignal, startSessionForTrack]);
+
+  const handleTrackEnded = useCallback(() => {
+    const prevSession = activeSessionRef.current;
+    if (prevSession && !prevSession.qualifiedSent) {
+      prevSession.qualifiedSent = true;
+      const dur = prevSession.track.durationSeconds;
+      emitHistorySignal(
+        prevSession.track,
+        dur,
+        false,
+        true,
+        prevSession.isRepeat ? 'repeat' : 'play'
+      );
+    }
+
+    if (sleepModeRef.current === 'end-of-song') {
+      sleepModeRef.current = 'off';
+      sleepEndsAtRef.current = null;
+      setSleepTimerMode('off');
+      setSleepTimerRemainingSeconds(null);
+      audioPlayerService.pause();
+      window.setTimeout(() => {
+        audioPlayerService.setSleepFadeFactor(1);
+      }, 80);
+      useAurixStore.getState().pushToast('Sleep timer paused after current song');
+      return;
+    }
+    nextTrack();
+  }, [emitHistorySignal, nextTrack]);
 
   const prevTrack = useCallback(() => {
     const snap = audioPlayerService.getSnapshot();
@@ -181,20 +500,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioPlayerService.seek(0);
       return;
     }
-    const q = queueRef.current;
+    const q = queueRef.current.filter((t) => isPlayableYouTubeTrack(t));
     if (q.length === 0) return;
     const prevIdx = indexRef.current > 0 ? indexRef.current - 1 : q.length - 1;
     setCurrentIndex(prevIdx);
+    startSessionForTrack(q[prevIdx]);
     void audioPlayerService.loadAndPlay(q[prevIdx], 0);
-  }, []);
+  }, [startSessionForTrack]);
 
   useEffect(() => {
     audioPlayerService.setTransportHandlers({
-      onEnded: nextTrack,
+      onEnded: handleTrackEnded,
       onNext: nextTrack,
       onPrev: prevTrack,
     });
-  }, [nextTrack, prevTrack]);
+  }, [handleTrackEnded, nextTrack, prevTrack]);
 
   const togglePlay = useCallback(() => {
     const jamSnap = jamSyncService.getSnapshot();
@@ -233,8 +553,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const addToQueue = useCallback((track: Track) => {
-    if (!track.audioUrl && !track.youtubeVideoId) return;
-    setQueue((prev) => [...prev, track]);
+    if (!isPlayableYouTubeTrack(track)) {
+      useAurixStore.getState().pushToast('Only playable YouTube tracks can be queued.', 'error');
+      return;
+    }
+    useAurixStore.getState().mergeCatalogTracks([track]);
+    setQueue((prev) => [...prev.filter((t) => isPlayableYouTubeTrack(t)), track]);
   }, []);
 
   const removeFromQueue = useCallback((idx: number) => {
@@ -253,8 +577,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const clearQueue = useCallback(() => {
-    setQueue((prev) => (indexRef.current >= 0 && prev[indexRef.current] ? [prev[indexRef.current]] : []));
+    setQueue((prev) =>
+      indexRef.current >= 0 && prev[indexRef.current] ? [prev[indexRef.current]] : []
+    );
     setCurrentIndex((prev) => (prev >= 0 ? 0 : -1));
+  }, []);
+
+  const clearLastPlayed = useCallback(() => {
+    setLastPlayedTrack(null);
+    setQueue([]);
+    setCurrentIndex(-1);
+    try {
+      localStorage.removeItem(LAST_PLAYED_STORAGE_KEY);
+      localStorage.removeItem(QUEUE_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
   }, []);
 
   const value = useMemo<PlayerContextValue>(
@@ -262,6 +600,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ...engine,
       queue,
       currentIndex,
+      lastPlayedTrack,
       shuffle,
       repeatMode,
       lyrics,
@@ -269,6 +608,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       lyricsUnavailableMessage,
       isNowPlayingOpen,
       isQueueOpen,
+      sleepTimerMode,
+      sleepTimerRemainingSeconds,
+      isSleepTimerOpen,
+      openSleepTimer: () => setIsSleepTimerOpen(true),
+      closeSleepTimer: () => setIsSleepTimerOpen(false),
+      setSleepTimer,
       openNowPlaying: () => setIsNowPlayingOpen(true),
       closeNowPlaying: () => setIsNowPlayingOpen(false),
       toggleQueueDrawer: () => setIsQueueOpen((o) => !o),
@@ -285,11 +630,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       removeFromQueue,
       reorderQueue,
       clearQueue,
+      clearLastPlayed,
     }),
     [
       engine,
       queue,
       currentIndex,
+      lastPlayedTrack,
       shuffle,
       repeatMode,
       lyrics,
@@ -297,6 +644,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       lyricsUnavailableMessage,
       isNowPlayingOpen,
       isQueueOpen,
+      sleepTimerMode,
+      sleepTimerRemainingSeconds,
+      isSleepTimerOpen,
+      setSleepTimer,
       playTrack,
       togglePlay,
       nextTrack,
@@ -310,6 +661,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       removeFromQueue,
       reorderQueue,
       clearQueue,
+      clearLastPlayed,
     ]
   );
 

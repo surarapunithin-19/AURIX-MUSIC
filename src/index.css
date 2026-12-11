@@ -10,12 +10,13 @@
     --aurix-text-secondary: #a0a0a0;
     --aurix-text-muted: #666666;
     --aurix-border: rgba(255, 255, 255, 0.1);
-    --aurix-glass-highlight: rgba(255, 255, 255, 0.08);
+    --aurix-glass-highlight: rgba(255, 255, 255, 0.16);
+    --aurix-scroll-refract: 0;
     --aurix-ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   html {
-    background-color: #080808;
+    background-color: #060608;
     color: #f5f5f5;
     font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     color-scheme: dark;
@@ -43,7 +44,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Custom refined monochrome scrollbar */
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -56,192 +56,243 @@
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.26);
+    background: rgba(255, 255, 255, 0.28);
   }
 }
 
 @layer components {
-/* Luminous monochrome architectural studio lightfield so floating glass visibly refracts */
-.aurix-ambient-canvas {
-  background-color: #060607;
-  background-image:
-    radial-gradient(66% 42% at 50% -8%, rgba(255, 255, 255, 0.125) 0%, rgba(255, 255, 255, 0.035) 44%, transparent 74%),
-    radial-gradient(40% 36% at 12% 16%, rgba(255, 255, 255, 0.068) 0%, transparent 66%),
-    radial-gradient(38% 34% at 88% 82%, rgba(255, 255, 255, 0.06) 0%, transparent 66%),
-    radial-gradient(32% 24% at 54% 46%, rgba(255, 255, 255, 0.038) 0%, transparent 70%);
-  background-attachment: fixed;
-}
-
-@media (max-width: 767px) {
+  /* Luminous monochrome studio backdrop so Liquid Glass panels refract softly */
   .aurix-ambient-canvas {
-    background-attachment: scroll;
+    background-color: #060608;
+    background-image:
+      radial-gradient(66% 42% at 50% -8%, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.032) 44%, transparent 74%),
+      radial-gradient(40% 36% at 12% 16%, rgba(255, 255, 255, 0.065) 0%, transparent 66%),
+      radial-gradient(38% 34% at 88% 82%, rgba(255, 255, 255, 0.055) 0%, transparent 66%),
+      radial-gradient(32% 24% at 54% 46%, rgba(255, 255, 255, 0.035) 0%, transparent 70%);
+    background-attachment: fixed;
   }
-  button,
-  a,
-  input {
-    -webkit-tap-highlight-color: transparent;
-    touch-action: manipulation;
+
+  @media (max-width: 767px) {
+    .aurix-ambient-canvas {
+      background-attachment: scroll;
+    }
+    button,
+    a,
+    input {
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
   }
-}
 
-/* ============================================================================
-   FLOATING LIQUID GLASS OPTICAL SYSTEM (iOS / visionOS-inspired monochrome)
-   - Declared in @layer components so Tailwind fixed/sticky utilities always win
-   - Multi-layer specular crescent rim + curved inner bevel + optical refraction
-   - GPU-composited (translateZ(0)) with smooth 60fps fluid transitions
-   ============================================================================ */
+  /* ============================================================================
+     APPLE iOS 26 LIQUID GLASS OPTICAL SYSTEM
+     - Translucent fills (rgba 0.06–0.12 tint over dark scrim)
+     - Calibrated backdrop-filter blur(24px) saturate(1.6)
+     - 1px specular top-edge inner highlight + soft depth shadow
+     - @supports not fallback for non-blur browsers
+     - Animates ONLY transform/opacity (zero blur() transitions)
+     ============================================================================ */
 
-.liquid-glass {
-  position: relative;
-  background-color: rgba(22, 22, 25, 0.92);
-  background-image: linear-gradient(
-    148deg,
-    rgba(255, 255, 255, 0.13) 0%,
-    rgba(255, 255, 255, 0.042) 34%,
-    rgba(255, 255, 255, 0.012) 72%,
-    rgba(255, 255, 255, 0.055) 100%
-  );
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.28),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.06),
-    inset 0 -1px 0.5px rgba(255, 255, 255, 0.05),
-    0 18px 40px -16px rgba(0, 0, 0, 0.72);
-  transform: translateZ(0);
-  transition:
-    background-color 220ms var(--aurix-ease-fluid),
-    border-color 220ms var(--aurix-ease-fluid),
-    box-shadow 260ms var(--aurix-ease-fluid),
-    transform 220ms var(--aurix-ease-fluid);
-}
-
-@supports (backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px)) {
   .liquid-glass {
-    background-color: rgba(24, 24, 28, 0.42);
-    backdrop-filter: blur(32px) saturate(165%) brightness(1.04);
-    -webkit-backdrop-filter: blur(32px) saturate(165%) brightness(1.04);
+    position: relative;
+    background-color: rgba(20, 20, 24, 0.92);
+    background-image: linear-gradient(
+      152deg,
+      rgba(255, 255, 255, 0.11) 0%,
+      rgba(255, 255, 255, 0.04) 36%,
+      rgba(255, 255, 255, 0.014) 72%,
+      rgba(255, 255, 255, 0.05) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.06),
+      0 16px 36px -18px rgba(0, 0, 0, 0.72);
+    transform: translateZ(0);
+    transition:
+      background-color 200ms var(--aurix-ease-fluid),
+      border-color 200ms var(--aurix-ease-fluid),
+      transform 200ms var(--aurix-ease-fluid);
   }
-}
 
-.liquid-glass-floating {
-  position: relative;
-  background-color: rgba(26, 26, 30, 0.95);
-  background-image:
-    radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.03) 48%, transparent 78%),
-    linear-gradient(
+  @supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
+    .liquid-glass {
+      background-color: rgba(255, 255, 255, 0.065);
+      backdrop-filter: blur(24px) saturate(1.6);
+      -webkit-backdrop-filter: blur(24px) saturate(1.6);
+    }
+  }
+
+  .liquid-glass-floating {
+    position: relative;
+    background-color: rgba(20, 20, 25, 0.95);
+    background-image:
+      radial-gradient(
+        115% 80% at 50% 0%,
+        rgba(255, 255, 255, calc(0.14 + var(--aurix-scroll-refract, 0) * 0.07)) 0%,
+        rgba(255, 255, 255, 0.03) 48%,
+        transparent 78%
+      ),
+      linear-gradient(
+        152deg,
+        rgba(255, 255, 255, 0.14) 0%,
+        rgba(255, 255, 255, 0.045) 36%,
+        rgba(255, 255, 255, 0.015) 70%,
+        rgba(255, 255, 255, 0.07) 100%
+      );
+    border: 1px solid rgba(255, 255, 255, 0.19);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      inset 1px 0 0 rgba(255, 255, 255, 0.1),
+      inset -1px 0 0 rgba(255, 255, 255, 0.06),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.08),
+      0 22px 54px -14px rgba(0, 0, 0, 0.85),
+      0 8px 20px -6px rgba(0, 0, 0, 0.56);
+    transform: translateZ(0);
+    transition:
+      background-color 220ms var(--aurix-ease-fluid),
+      border-color 220ms var(--aurix-ease-fluid),
+      transform 220ms var(--aurix-ease-fluid);
+  }
+
+  .liquid-glass-floating::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, calc(0.36 + var(--aurix-scroll-refract, 0) * 0.14)) 0%,
+      rgba(255, 255, 255, 0.11) 24%,
+      rgba(255, 255, 255, 0.02) 60%,
+      rgba(255, 255, 255, 0.14) 100%
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    opacity: 0.78;
+  }
+
+  @supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
+    .liquid-glass-floating {
+      background-color: rgba(20, 20, 26, 0.54);
+      backdrop-filter: blur(28px) saturate(1.65);
+      -webkit-backdrop-filter: blur(28px) saturate(1.65);
+    }
+  }
+
+  .liquid-glass-elevated,
+  .liquid-glass-sheet {
+    position: relative;
+    background-color: rgba(22, 22, 27, 0.96);
+    background-image: linear-gradient(
       152deg,
       rgba(255, 255, 255, 0.15) 0%,
-      rgba(255, 255, 255, 0.045) 36%,
-      rgba(255, 255, 255, 0.015) 70%,
-      rgba(255, 255, 255, 0.075) 100%
+      rgba(255, 255, 255, 0.045) 42%,
+      rgba(255, 255, 255, 0.015) 100%
     );
-  border: 1px solid rgba(255, 255, 255, 0.21);
-  box-shadow:
-    inset 0 1.25px 0.75px rgba(255, 255, 255, 0.42),
-    inset 1px 0 0.5px rgba(255, 255, 255, 0.14),
-    inset -1px 0 0.5px rgba(255, 255, 255, 0.08),
-    inset 0 -1px 0.75px rgba(255, 255, 255, 0.1),
-    0 24px 60px -14px rgba(0, 0, 0, 0.86),
-    0 8px 22px -6px rgba(0, 0, 0, 0.56);
-  transform: translateZ(0);
-  will-change: transform;
-  transition:
-    background-color 240ms var(--aurix-ease-fluid),
-    border-color 240ms var(--aurix-ease-fluid),
-    box-shadow 280ms var(--aurix-ease-fluid),
-    transform 240ms var(--aurix-ease-fluid);
-}
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.07),
+      0 26px 60px -14px rgba(0, 0, 0, 0.84);
+    transform: translateZ(0);
+  }
 
-/* Specular top lens highlight line on floating capsules */
-.liquid-glass-floating::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1px;
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.46) 0%,
-    rgba(255, 255, 255, 0.12) 26%,
-    rgba(255, 255, 255, 0.02) 60%,
-    rgba(255, 255, 255, 0.16) 100%
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  pointer-events: none;
-  opacity: 0.72;
-}
+  @supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
+    .liquid-glass-elevated,
+    .liquid-glass-sheet {
+      background-color: rgba(22, 22, 27, 0.62);
+      backdrop-filter: blur(30px) saturate(1.65);
+      -webkit-backdrop-filter: blur(30px) saturate(1.65);
+    }
+  }
 
-@supports (backdrop-filter: blur(28px)) or (-webkit-backdrop-filter: blur(28px)) {
-  .liquid-glass-floating {
-    background-color: rgba(24, 24, 28, 0.44);
-    backdrop-filter: blur(42px) saturate(185%) brightness(1.06);
-    -webkit-backdrop-filter: blur(42px) saturate(185%) brightness(1.06);
+  .liquid-glass-pill {
+    background-color: rgba(255, 255, 255, 0.11);
+    background-image: linear-gradient(
+      162deg,
+      rgba(255, 255, 255, 0.21) 0%,
+      rgba(255, 255, 255, 0.06) 54%,
+      rgba(255, 255, 255, 0.1) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.34),
+      inset 0 -0.5px 0 rgba(255, 255, 255, 0.1),
+      0 8px 18px -8px rgba(0, 0, 0, 0.56);
+  }
+
+  .liquid-glass-input {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    transition: border-color 180ms var(--aurix-ease-fluid), background-color 180ms var(--aurix-ease-fluid);
+  }
+  .liquid-glass-input:focus {
+    background-color: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.36);
+  }
+
+  /* Shimmer skeleton placeholder */
+  @keyframes aurix-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  .aurix-skeleton {
+    background-color: rgba(255, 255, 255, 0.05);
+    background-image: linear-gradient(
+      100deg,
+      rgba(255, 255, 255, 0.03) 22%,
+      rgba(255, 255, 255, 0.1) 50%,
+      rgba(255, 255, 255, 0.03) 78%
+    );
+    background-size: 220% 100%;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    animation: aurix-shimmer 1.65s linear infinite;
+  }
+
+  @keyframes aurix-playing-float {
+    0%,
+    100% {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    50% {
+      transform: translate3d(0, -2px, 0) scale(1.018);
+    }
+  }
+
+  .aurix-artwork-playing {
+    animation: aurix-playing-float 3.8s ease-in-out infinite;
+    will-change: transform;
   }
 }
 
-.liquid-glass-elevated {
-  position: relative;
-  background-color: rgba(26, 26, 30, 0.96);
-  background-image: linear-gradient(
-    148deg,
-    rgba(255, 255, 255, 0.16) 0%,
-    rgba(255, 255, 255, 0.048) 40%,
-    rgba(255, 255, 255, 0.018) 100%
-  );
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  box-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.34),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-    0 28px 64px -14px rgba(0, 0, 0, 0.84);
-  transform: translateZ(0);
-}
-
-@supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
-  .liquid-glass-elevated {
-    background-color: rgba(24, 24, 28, 0.56);
-    backdrop-filter: blur(40px) saturate(175%) brightness(1.05);
-    -webkit-backdrop-filter: blur(40px) saturate(175%) brightness(1.05);
-  }
-}
-
-.liquid-glass-pill {
-  background-color: rgba(255, 255, 255, 0.13);
-  background-image: linear-gradient(
-    162deg,
-    rgba(255, 255, 255, 0.22) 0%,
-    rgba(255, 255, 255, 0.06) 52%,
-    rgba(255, 255, 255, 0.1) 100%
-  );
-  border: 1px solid rgba(255, 255, 255, 0.26);
-  box-shadow:
-    inset 0 1px 0.75px rgba(255, 255, 255, 0.44),
-    inset 0 -0.5px 0.5px rgba(255, 255, 255, 0.12),
-    0 8px 20px -8px rgba(0, 0, 0, 0.56);
-}
-}
-
-/* Smooth 60fps Universal Liquid Glass elevation across all pages:
-   Top-level cards get calibrated backdrop blur; nested chips/inputs use crisp
-   optical translucent fills without stacking redundant GPU blur passes. */
+/* Calibrated Liquid Glass translation layer for surface utilities across all views */
 .aurix-glass-everywhere :is(section, div, form, button, input, textarea, select).bg-\[\#111111\] {
-  background-color: rgba(24, 24, 28, 0.42) !important;
+  background-color: rgba(24, 24, 29, 0.56) !important;
   background-image: linear-gradient(
-    148deg,
-    rgba(255, 255, 255, 0.105) 0%,
-    rgba(255, 255, 255, 0.032) 40%,
-    rgba(255, 255, 255, 0.012) 100%
+    152deg,
+    rgba(255, 255, 255, 0.095) 0%,
+    rgba(255, 255, 255, 0.03) 40%,
+    rgba(255, 255, 255, 0.01) 100%
   );
-  border-color: rgba(255, 255, 255, 0.145);
+  border-color: rgba(255, 255, 255, 0.14);
   box-shadow:
-    inset 0 1px 0.5px rgba(255, 255, 255, 0.22),
-    inset 0 -0.5px 0 rgba(255, 255, 255, 0.05),
-    0 14px 34px -16px rgba(0, 0, 0, 0.68);
-  backdrop-filter: blur(26px) saturate(155%);
-  -webkit-backdrop-filter: blur(26px) saturate(155%);
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -0.5px 0 rgba(255, 255, 255, 0.04),
+    0 14px 32px -16px rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(24px) saturate(1.55);
+  -webkit-backdrop-filter: blur(24px) saturate(1.55);
   transition:
     background-color 200ms var(--aurix-ease-fluid),
     border-color 200ms var(--aurix-ease-fluid),
@@ -249,14 +300,14 @@
 }
 
 .aurix-glass-everywhere :is(div, button, input, textarea, select, p).bg-\[\#171717\] {
-  background-color: rgba(255, 255, 255, 0.075) !important;
+  background-color: rgba(255, 255, 255, 0.07) !important;
   background-image: linear-gradient(
     162deg,
-    rgba(255, 255, 255, 0.11) 0%,
+    rgba(255, 255, 255, 0.1) 0%,
     rgba(255, 255, 255, 0.025) 100%
   );
-  border-color: rgba(255, 255, 255, 0.15);
-  box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
   transition:
     background-color 180ms var(--aurix-ease-fluid),
     border-color 180ms var(--aurix-ease-fluid),
@@ -264,25 +315,29 @@
 }
 
 .aurix-glass-everywhere :is(div, button).bg-\[\#171717\]:hover {
-  background-color: rgba(255, 255, 255, 0.13) !important;
-  border-color: rgba(255, 255, 255, 0.26);
+  background-color: rgba(255, 255, 255, 0.12) !important;
+  border-color: rgba(255, 255, 255, 0.25);
 }
 
-/* Tactile glass press micro-interaction */
+/* Tactile glass press micro-interaction (transform + opacity only) */
 .glass-tap {
-  transition: transform 160ms var(--aurix-ease-fluid), background-color 180ms var(--aurix-ease-fluid), border-color 180ms var(--aurix-ease-fluid);
+  transition:
+    transform 160ms var(--aurix-ease-fluid),
+    background-color 180ms var(--aurix-ease-fluid),
+    border-color 180ms var(--aurix-ease-fluid),
+    opacity 160ms var(--aurix-ease-fluid);
 }
 .glass-tap:active {
   transform: scale(0.96);
 }
 
-/* Subtle bottom gradient veil so floating bottom capsule reads clearly over scrolling content */
+/* Bottom legibility scrim beneath floating mobile dock */
 .aurix-bottom-scrim {
   background: linear-gradient(
     to top,
-    rgba(6, 6, 7, 0.88) 0%,
-    rgba(6, 6, 7, 0.42) 52%,
-    rgba(6, 6, 7, 0) 100%
+    rgba(6, 6, 8, 0.9) 0%,
+    rgba(6, 6, 8, 0.45) 54%,
+    rgba(6, 6, 8, 0) 100%
   );
 }
 
@@ -301,13 +356,39 @@
   animation: eq-bar 0.9s ease-in-out infinite;
 }
 
+/* Accessibility: OS reduced motion OR explicit Settings "Reduce effects" toggle */
+[data-reduce-effects='true'] .liquid-glass,
+[data-reduce-effects='true'] .liquid-glass-floating,
+[data-reduce-effects='true'] .liquid-glass-elevated,
+[data-reduce-effects='true'] .liquid-glass-sheet,
+[data-reduce-effects='true'] .aurix-glass-everywhere :is(section, div, form, button, input, textarea, select).bg-\[\#111111\] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: #141418 !important;
+}
+
+[data-reduce-effects='true'] .aurix-eq-bar,
+[data-reduce-effects='true'] .aurix-skeleton,
+[data-reduce-effects='true'] .aurix-artwork-playing {
+  animation: none !important;
+  transform: none !important;
+}
+
+[data-reduce-effects='true'] *,
+[data-reduce-effects='true'] *::before,
+[data-reduce-effects='true'] *::after {
+  transition-duration: 0.01ms !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
-  .aurix-eq-bar {
+  .aurix-eq-bar,
+  .aurix-skeleton,
+  .aurix-artwork-playing {
     animation: none;
-    transform: scaleY(0.65);
+    transform: none;
   }
   .liquid-glass,
   .liquid-glass-floating,
@@ -316,13 +397,13 @@
   }
 }
 
-/* Precision range slider styling with accurate luminous progress fill (--range-pct) */
+/* Precision range slider styling with hover/drag thumb expand */
 input[type='range'].aurix-range {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
-  height: 18px;
+  height: 20px;
 }
 input[type='range'].aurix-range::-webkit-slider-runnable-track {
   height: 3.5px;
@@ -331,8 +412,8 @@ input[type='range'].aurix-range::-webkit-slider-runnable-track {
     to right,
     rgba(255, 255, 255, 0.92) 0%,
     rgba(255, 255, 255, 0.92) var(--range-pct, 0%),
-    rgba(255, 255, 255, 0.16) var(--range-pct, 0%),
-    rgba(255, 255, 255, 0.16) 100%
+    rgba(255, 255, 255, 0.18) var(--range-pct, 0%),
+    rgba(255, 255, 255, 0.18) 100%
   );
 }
 input[type='range'].aurix-range::-webkit-slider-thumb {
@@ -347,13 +428,14 @@ input[type='range'].aurix-range::-webkit-slider-thumb {
   transition: transform 150ms var(--aurix-ease-fluid);
 }
 input[type='range'].aurix-range:hover::-webkit-slider-thumb,
+input[type='range'].aurix-range:active::-webkit-slider-thumb,
 input[type='range'].aurix-range:focus-visible::-webkit-slider-thumb {
-  transform: scale(1.28);
+  transform: scale(1.36);
 }
 input[type='range'].aurix-range::-moz-range-track {
   height: 3.5px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.18);
 }
 input[type='range'].aurix-range::-moz-range-progress {
   height: 3.5px;
@@ -367,4 +449,9 @@ input[type='range'].aurix-range::-moz-range-thumb {
   border: none;
   background: #ffffff;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+  transition: transform 150ms var(--aurix-ease-fluid);
+}
+input[type='range'].aurix-range:hover::-moz-range-thumb,
+input[type='range'].aurix-range:active::-moz-range-thumb {
+  transform: scale(1.36);
 }

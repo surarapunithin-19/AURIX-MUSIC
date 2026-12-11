@@ -7,7 +7,15 @@
 export function normalizeApiBaseUrl(raw?: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
-  return trimmed.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
 }
 
 export function resolveApiUrl(apiPath: string, apiBaseUrl?: string): string {

@@ -5,9 +5,115 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const PWA_MANIFEST = {
+  id: '/',
+  name: 'AURIX — Music Without Limits',
+  short_name: 'AURIX',
+  description:
+    'Minimalist monochrome music streaming, synchronized Jam Rooms, timestamped lyrics, and AI discovery.',
+  theme_color: '#080808',
+  background_color: '#080808',
+  display: 'standalone' as const,
+  start_url: '/',
+  scope: '/',
+  icons: [
+    {
+      src: '/pwa-192x192.png',
+      sizes: '192x192',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/pwa-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/pwa-maskable-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'maskable',
+    },
+  ],
+};
+
+const NOOP_DEV_SW_VIRTUAL_ID = '\0aurix-noop-dev-sw';
+
 export default defineConfig(() => {
   return {
     plugins: [
+      {
+        name: 'aurix-pwa-dev-safe',
+        apply: 'serve',
+        enforce: 'pre',
+        resolveId(id: string) {
+          if (id === '/@vite-plugin-pwa/pwa-entry-point-loaded' || id.endsWith('pwa-entry-point-loaded')) {
+            return NOOP_DEV_SW_VIRTUAL_ID;
+          }
+          return undefined;
+        },
+        load(id: string) {
+          if (id === NOOP_DEV_SW_VIRTUAL_ID) {
+            return 'export default function registerDevSW() {}\n';
+          }
+          return undefined;
+        },
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (urlPath === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end('export default function registerDevSW() {}\n');
+              return;
+            }
+            if (urlPath === '/dev-sw.js') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(
+                `self.addEventListener('install', () => self.skipWaiting());\n` +
+                  `self.addEventListener('activate', (event) => {\n` +
+                  `  event.waitUntil((async () => {\n` +
+                  `    const keys = await caches.keys();\n` +
+                  `    await Promise.all(keys.map((k) => caches.delete(k)));\n` +
+                  `    await self.registration.unregister();\n` +
+                  `    const clients = await self.clients.matchAll({ type: 'window' });\n` +
+                  `    clients.forEach((c) => c.navigate(c.url));\n` +
+                  `  })());\n` +
+                  `});\n`
+              );
+              return;
+            }
+            if (urlPath === '/manifest.webmanifest') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.end(JSON.stringify(PWA_MANIFEST, null, 2));
+              return;
+            }
+            next();
+          });
+        },
+        transformIndexHtml: {
+          order: 'post',
+          handler(html: string) {
+            let out = html.replace(
+              /<script[^>]*id="vite-plugin-pwa:register-dev-sw"[^>]*>[\s\S]*?<\/script>\s*/gi,
+              ''
+            );
+            if (!/rel=["']manifest["']/i.test(out)) {
+              out = out.replace(
+                '</head>',
+                '    <link rel="manifest" href="/manifest.webmanifest" />\n  </head>'
+              );
+            }
+            return out;
+          },
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -19,51 +125,22 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'AURIX — Music Without Limits',
-          short_name: 'AURIX',
-          description:
-            'Minimalist monochrome music streaming, synchronized Jam Rooms, timestamped lyrics, and AI discovery.',
-          theme_color: '#080808',
-          background_color: '#080808',
-          display: 'standalone',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
+        manifest: PWA_MANIFEST,
         workbox: {
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws(\/|$)/, /^\/audio\//],
+          navigateFallbackDenylist: [/^\/api(\/|$)/, /^\/ws(\/|$)/, /^\/audio\//],
           runtimeCaching: [
             {
-              urlPattern: /\/api\/.*/i,
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/api/') || url.pathname === '/api',
               handler: 'NetworkOnly',
             },
             {
-              urlPattern: /\/ws(\/.*)?$/i,
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/ws/') || url.pathname === '/ws',
               handler: 'NetworkOnly',
             },
             {

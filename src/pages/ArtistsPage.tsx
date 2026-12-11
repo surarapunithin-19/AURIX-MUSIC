@@ -16,25 +16,17 @@ import {
 import { usePlayer } from '../context/PlayerContext';
 import { aurixApi, type YouTubeApiError } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
-import type { Artist, Track } from '../types/aurix';
+import type { Artist, FilmIndustry, Track } from '../types/aurix';
 import { Artwork } from '../components/common/Artwork';
 import { TrackRow } from '../components/music/TrackRow';
 
 const WORLD_REGIONS = [
   { id: 'all', label: 'All World' },
   { id: 'india', label: 'All India' },
-  { id: 'hindi', label: 'Hindi' },
-  { id: 'telugu', label: 'Telugu' },
-  { id: 'tamil', label: 'Tamil' },
-  { id: 'malayalam', label: 'Malayalam' },
-  { id: 'punjabi', label: 'Punjabi' },
-  { id: 'marathi', label: 'Marathi' },
-  { id: 'bengali', label: 'Bengali' },
-  { id: 'kannada', label: 'Kannada' },
-  { id: 'gujarati', label: 'Gujarati' },
-  { id: 'odia', label: 'Odia' },
-  { id: 'assamese', label: 'Assamese' },
-  { id: 'kashmiri', label: 'Kashmiri & Urdu' },
+  { id: 'tollywood', label: 'Tollywood' },
+  { id: 'bollywood', label: 'Bollywood' },
+  { id: 'kollywood', label: 'Kollywood' },
+  { id: 'sandalwood', label: 'Sandalwood' },
   { id: 'trending', label: 'Global Trending' },
   { id: 'pop', label: 'Pop' },
   { id: 'rock', label: 'Rock' },
@@ -45,6 +37,21 @@ const WORLD_REGIONS = [
   { id: 'classical', label: 'Classical' },
   { id: 'jazz', label: 'Jazz' },
 ] as const;
+
+function formatIndustryLabel(industry?: FilmIndustry): string | undefined {
+  switch (industry) {
+    case 'tollywood':
+      return 'Tollywood';
+    case 'bollywood':
+      return 'Bollywood';
+    case 'kollywood':
+      return 'Kollywood';
+    case 'sandalwood':
+      return 'Sandalwood';
+    default:
+      return undefined;
+  }
+}
 
 export const ArtistsPage: React.FC = () => {
   const {
@@ -57,6 +64,7 @@ export const ArtistsPage: React.FC = () => {
     youtubeConfigured,
     openArtist,
     toggleFollowArtist,
+    mergeCatalogTracks,
     setAuthModalOpen,
     pushToast,
   } = useAurixStore();
@@ -77,7 +85,7 @@ export const ArtistsPage: React.FC = () => {
   const [myTracks, setMyTracks] = useState<Track[]>([]);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadGenre, setUploadGenre] = useState('Indian Indie');
-  const [uploadAudioUrl, setUploadAudioUrl] = useState('/audio/monsoon-raga.mp3');
+  const [uploadAudioUrl, setUploadAudioUrl] = useState('');
   const [uploadLicense, setUploadLicense] = useState('CC-BY 4.0 Original Master');
   const [uploadRightsHolder, setUploadRightsHolder] = useState('');
   const [uploadLyrics, setUploadLyrics] = useState('');
@@ -144,9 +152,14 @@ export const ArtistsPage: React.FC = () => {
   }, [tab, worldRegion, searchQuery, artists]);
 
   const displayedArtists = useMemo(() => {
-    if (worldArtists.length > 0) return worldArtists;
-    if (searchQuery.trim()) return [];
-    return artists;
+    const source =
+      worldArtists.length > 0 ? worldArtists : searchQuery.trim() ? [] : artists;
+    const seen = new Set<string>();
+    return source.filter((a) => {
+      if (!a?.id || seen.has(a.id)) return false;
+      seen.add(a.id);
+      return true;
+    });
   }, [worldArtists, searchQuery, artists]);
 
   const activeArtist = useMemo(() => {
@@ -187,6 +200,7 @@ export const ArtistsPage: React.FC = () => {
       .fetchArtistTracks(activeArtist.id, controller.signal, activeArtist.name)
       .then((res) => {
         setRemoteTracks(res.tracks);
+        if (res.tracks.length > 0) mergeCatalogTracks(res.tracks);
         setArtistTracksError(res.youtubeError ?? null);
       })
       .catch((err) => {
@@ -326,8 +340,8 @@ export const ArtistsPage: React.FC = () => {
                   required
                   value={uploadTitle}
                   onChange={(e) => setUploadTitle(e.target.value)}
-                  placeholder="Monsoon Echoes"
-                  className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 text-sm text-[#F5F5F5]"
+                  placeholder="Evening Acoustic Session"
+                  className="w-full rounded-xl liquid-glass-input px-3.5 py-2 text-sm text-[#F5F5F5]"
                 />
               </div>
               <div>
@@ -353,15 +367,16 @@ export const ArtistsPage: React.FC = () => {
 
             <div>
               <label htmlFor="art-audio-url" className="block text-xs text-[#A0A0A0] mb-1.5">
-                Authorized Audio Stream URL (HTTPS or verified studio master)
+                Official YouTube Watch URL
               </label>
               <input
                 id="art-audio-url"
-                type="text"
+                type="url"
                 required
                 value={uploadAudioUrl}
                 onChange={(e) => setUploadAudioUrl(e.target.value)}
-                className="w-full rounded-xl bg-[#171717] border border-white/10 px-3.5 py-2 text-sm text-[#F5F5F5] font-mono-tabular"
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="w-full rounded-xl liquid-glass-input px-3.5 py-2 text-sm text-[#F5F5F5] font-mono-tabular"
               />
             </div>
 
@@ -537,8 +552,12 @@ export const ArtistsPage: React.FC = () => {
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-medium text-[#F5F5F5] truncate">{artist.name}</p>
                     <p className="text-[11px] text-[#8E8E8E] truncate">
-                      {artist.languages?.length
-                        ? artist.languages.slice(0, 2).join(' · ')
+                      {artist.industries?.length
+                        ? artist.industries
+                            .slice(0, 2)
+                            .map((ind) => formatIndustryLabel(ind))
+                            .filter(Boolean)
+                            .join(' · ')
                         : `${artist.region} · ${artist.genres[0] || 'Music'}`}
                     </p>
                   </div>
@@ -554,7 +573,7 @@ export const ArtistsPage: React.FC = () => {
               </p>
               <p className="text-xs text-[#8E8E8E]">
                 {youtubeConfigured
-                  ? 'Try another artist name, Indian language filter, or clear your search.'
+                  ? 'Try another artist name, film industry filter, or clear your search.'
                   : 'Configure YOUTUBE_API_KEY in environment Secrets to search additional artists live via YouTube Data API v3.'}
               </p>
             </div>
@@ -576,8 +595,11 @@ export const ArtistsPage: React.FC = () => {
                     <span>
                       {activeArtist.verified ? 'Verified Artist' : 'Independent Artist'} ·{' '}
                       {activeArtist.region}
-                      {activeArtist.languages?.length
-                        ? ` · ${activeArtist.languages.join(' / ')}`
+                      {activeArtist.industries?.length
+                        ? ` · ${activeArtist.industries
+                            .map((ind) => formatIndustryLabel(ind))
+                            .filter(Boolean)
+                            .join(' / ')}`
                         : ''}
                     </span>
                   </div>
@@ -691,8 +713,8 @@ export const ArtistsPage: React.FC = () => {
                         index={i}
                         queueContext={artistTracks}
                         subtitleExtra={
-                          t.language
-                            ? `${t.language} · ${t.playCount.toLocaleString()} plays`
+                          formatIndustryLabel(t.industry)
+                            ? `${formatIndustryLabel(t.industry)} · ${t.playCount.toLocaleString()} plays`
                             : `${t.playCount.toLocaleString()} plays`
                         }
                       />

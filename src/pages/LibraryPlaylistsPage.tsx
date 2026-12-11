@@ -9,13 +9,18 @@ import {
   Plus,
   Share2,
   Shuffle,
+  Sparkles,
   Trash2,
   Users,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
+import { aurixApi } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
-import { formatDuration, reorderList } from '../utils/audioSync';
+import type { Track } from '../types/aurix';
+import { formatDuration, isPlayableYouTubeTrack, reorderList } from '../utils/audioSync';
+import { dedupeRecentHistory } from '../utils/tasteEngine';
 import { Artwork } from '../components/common/Artwork';
+import { CreateAiPlaylistModal } from '../components/music/CreateAiPlaylistModal';
 import { TrackRow } from '../components/music/TrackRow';
 
 export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> = ({ mode }) => {
@@ -28,6 +33,8 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     likedPlaylists,
     follows,
     listeningHistory,
+    guestHistory,
+    recordListeningEvent,
     selectedPlaylistId,
     openPlaylist,
     openArtist,
@@ -48,6 +55,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
   const [isCollaborative, setIsCollaborative] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [addingTrackId, setAddingTrackId] = useState('');
+  const [aiModalOpen, setAiModalOpen] = useState(false);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,16 +82,21 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
   };
 
   if (mode === 'library') {
+    const trackMap = new Map<string, Track>();
+    for (const t of tracks) {
+      if (isPlayableYouTubeTrack(t)) trackMap.set(t.id, t);
+    }
     const likedTrackObjs = favourites
-      .map((id) => tracks.find((t) => t.id === id))
+      .map((id) => trackMap.get(id))
       .filter((t): t is NonNullable<typeof t> => Boolean(t));
-    const followedArtistObjs = follows
+    const followedArtistObjs = Array.from(new Set(follows))
       .map((id) => artists.find((a) => a.id === id))
       .filter((a): a is NonNullable<typeof a> => Boolean(a));
-    const historyTracks = listeningHistory
-      .map((h) => tracks.find((t) => t.id === h.trackId))
-      .filter((t): t is NonNullable<typeof t> => Boolean(t))
-      .slice(0, 8);
+    const activeHistory = user ? listeningHistory : guestHistory;
+    const historyTracks = dedupeRecentHistory(activeHistory, trackMap, {
+      limit: 10,
+      windowMs: 30 * 24 * 60 * 60 * 1000,
+    }).map((item) => item.track);
 
     return (
       <div className="space-y-10 pb-8">
@@ -94,15 +107,26 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
               Liked tracks, followed artists, playlists, and listening history.
             </p>
           </div>
-          {!user && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setAuthModalOpen(true)}
-              className="px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+              onClick={() => setAiModalOpen(true)}
+              data-testid="create-with-ai-button"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl liquid-glass-pill text-xs font-semibold text-[#F5F5F5] hover:bg-white/15 whitespace-nowrap"
             >
-              Sign In to Sync Library
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Create with AI</span>
             </button>
-          )}
+            {!user && (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+              >
+                Sign In to Sync Library
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Liked Tracks */}
@@ -168,6 +192,8 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
             </div>
           )}
         </section>
+
+        <CreateAiPlaylistModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
       </div>
     );
   }
@@ -194,14 +220,25 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
             Curate private, public, and collaborative collections.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowCreateForm((s) => !s)}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Playlist</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAiModalOpen(true)}
+            data-testid="create-with-ai-button"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl liquid-glass-pill text-xs font-semibold text-[#F5F5F5] hover:bg-white/15 whitespace-nowrap"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Create with AI</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCreateForm((s) => !s)}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Playlist</span>
+          </button>
+        </div>
       </div>
 
       {/* Create Playlist Form */}
@@ -442,6 +479,30 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
                       await updatePlaylist(activePlaylist.id, {
                         trackIds: [...activePlaylist.trackIds, addingTrackId],
                       });
+                      const addedTrack = tracks.find((t) => t.id === addingTrackId);
+                      if (addedTrack) {
+                        recordListeningEvent({
+                          id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                          userId: user?.id || 'guest',
+                          trackId: addedTrack.id,
+                          playedAt: new Date().toISOString(),
+                          progressSeconds: addedTrack.durationSeconds,
+                          durationSeconds: addedTrack.durationSeconds,
+                          skipped: false,
+                          qualified: true,
+                          eventType: 'playlist_add',
+                          trackSnapshot: addedTrack,
+                        });
+                        if (user) {
+                          void aurixApi
+                            .recordPlay(addedTrack.id, addedTrack.durationSeconds, false, {
+                              durationSeconds: addedTrack.durationSeconds,
+                              eventType: 'playlist_add',
+                              trackSnapshot: addedTrack,
+                            })
+                            .catch(() => {});
+                        }
+                      }
                       setAddingTrackId('');
                       pushToast('Track added to playlist');
                     }}
@@ -514,6 +575,8 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
           ) : null}
         </div>
       </div>
+
+      <CreateAiPlaylistModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
     </div>
   );
 };

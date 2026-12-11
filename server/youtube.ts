@@ -1,4 +1,13 @@
-import type { Album, Artist, Track } from '../src/types/aurix.ts';
+import type { Album, Artist, FilmIndustry, Track } from '../src/types/aurix.ts';
+import {
+  normalizeSongCacheKey,
+  rankAndFilterAudioFirstTracks,
+} from '../src/utils/audioMatching.ts';
+import {
+  cleanYouTubeSongTitle,
+  isExcludedRegionText,
+  isExcludedTrendingCandidate,
+} from '../src/utils/industryTrending.ts';
 import { mapYouTubeVideoToTrack } from '../src/utils/youtubeParsing.ts';
 
 export interface YouTubeApiError {
@@ -23,31 +32,21 @@ export interface YouTubeDiagnostic {
 }
 
 export const REGIONAL_INDIA_TAGS = [
-  { id: 'indian', label: 'Indian' },
+  { id: 'indian', label: 'All Industries' },
+  { id: 'tollywood', label: 'Tollywood' },
   { id: 'bollywood', label: 'Bollywood' },
+  { id: 'kollywood', label: 'Kollywood' },
+  { id: 'sandalwood', label: 'Sandalwood' },
   { id: 'classical', label: 'Classical' },
-  { id: 'devotional', label: 'Devotional' },
-  { id: 'sitar', label: 'Sitar' },
-  { id: 'tabla', label: 'Tabla' },
   { id: 'lofi', label: 'Lo-Fi' },
-] as const;
-
-export const REGIONAL_INDIA_LANGUAGES = [
-  { id: 'all', label: 'All Languages' },
-  { id: 'hindi', label: 'Hindi' },
-  { id: 'telugu', label: 'Telugu' },
-  { id: 'tamil', label: 'Tamil' },
-  { id: 'malayalam', label: 'Malayalam' },
-  { id: 'punjabi', label: 'Punjabi' },
 ] as const;
 
 export const DISCOVER_GENRES = [
   'trending',
-  'indian',
+  'tollywood',
   'bollywood',
-  'tamil',
-  'telugu',
-  'punjabi',
+  'kollywood',
+  'sandalwood',
   'classical',
   'lofi',
   'indie',
@@ -97,10 +96,6 @@ export function sanitizeYouTubeErrorMessage(raw: string): string {
     .slice(0, 260);
 }
 
-/**
- * Normalizes common Indian composer spelling variants for more accurate YouTube search matching
- * while preserving the user's exact query intent.
- */
 function expandIndianArtistSpelling(query: string): string {
   const trimmed = query.trim();
   if (/anirudh\s+ravichandran/i.test(trimmed)) {
@@ -111,21 +106,13 @@ function expandIndianArtistSpelling(query: string): string {
 
 interface RawSearchItem {
   id?: { videoId?: string };
-  snippet?: {
-    title?: string;
-    channelTitle?: string;
-    publishedAt?: string;
-    thumbnails?: {
-      high?: { url?: string };
-      medium?: { url?: string };
-    };
-  };
 }
 
 interface RawVideoDetailItem {
   id?: string;
   snippet?: {
     title?: string;
+    description?: string;
     channelTitle?: string;
     publishedAt?: string;
     thumbnails?: {
@@ -158,7 +145,6 @@ async function extractGoogleApiError(resp: Response): Promise<YouTubeApiError> {
       message = sanitizeYouTubeErrorMessage(rawMessage);
     }
   } catch {
-    // Fallback to HTTP status text
     if (resp.statusText) {
       message = `YouTube Data API v3 HTTP ${resp.status}: ${resp.statusText}`;
     }
@@ -166,18 +152,103 @@ async function extractGoogleApiError(resp: Response): Promise<YouTubeApiError> {
   return { status: resp.status, reason, message };
 }
 
+const ITUNES_ART_CACHE_TTL_MS = 1000 * 60 * 60 * 6;
+const itunesAlbumArtCache = new Map<string, { expiresAt: number; coverUrl: string | null }>();
+
+async function lookupItunesSquareCover(
+  title: string,
+  artist: string,
+  fetchFn: typeof fetch = fetch
+): Promise<string | null> {
+  const cleanTitle = cleanYouTubeSongTitle(title);
+  const key = normalizeSongCacheKey(cleanTitle, artist);
+  if (!key || key === '::') return null;
+
+  const cached = itunesAlbumArtCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.coverUrl;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+  try {
+    const url = new URL('https://itunes.apple.com/search');
+    url.searchParams.set('term', `${cleanTitle} ${artist}`.trim());
+    url.searchParams.set('country', 'in');
+    url.searchParams.set('media', 'music');
+    url.searchParams.set('entity', 'song');
+    url.searchParams.set('limit', '2');
+
+    const resp = await fetchFn(url.toString(), {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    const payload = (await resp.json()) as {
+      results?: Array<{ artworkUrl100?: string; artworkUrl60?: string }>;
+    };
+    const rawArt = payload.results?.[0]?.artworkUrl100 || payload.results?.[0]?.artworkUrl60 || '';
+    const squareArt = rawArt
+      ? rawArt.replace(/\/\d+x\d+bb\./, '/600x600bb.').replace(/^http:\/\//i, 'https://')
+      : null;
+    itunesAlbumArtCache.set(key, {
+      expiresAt: Date.now() + ITUNES_ART_CACHE_TTL_MS,
+      coverUrl: squareArt,
+    });
+    return squareArt;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Replaces 16:9 YouTube frame thumbnails with crisp square iTunes album cover art (cached, bounded latency)
+ * so search, mini players, Jam rooms, and Now Playing stay visually audio-first.
+ */
+export async function enrichTracksWithItunesAlbumArt(
+  tracks: Track[],
+  maxLookups = 10,
+  fetchFn: typeof fetch = fetch
+): Promise<Track[]> {
+  let remainingLookups = maxLookups;
+  return Promise.all(
+    tracks.map(async (track) => {
+      if (!track.coverUrl || /i\.ytimg\.com/i.test(track.coverUrl)) {
+        const key = normalizeSongCacheKey(cleanYouTubeSongTitle(track.title), track.artistName);
+        const cached = itunesAlbumArtCache.get(key);
+        if (cached && cached.expiresAt > Date.now()) {
+          return cached.coverUrl ? { ...track, coverUrl: cached.coverUrl } : track;
+        }
+        if (remainingLookups > 0) {
+          remainingLookups -= 1;
+          const squareCover = await lookupItunesSquareCover(track.title, track.artistName, fetchFn);
+          if (squareCover) {
+            return { ...track, coverUrl: squareCover };
+          }
+        }
+      }
+      return track;
+    })
+  );
+}
+
 /**
  * Queries YouTube Data API v3 (`type=video`, `videoCategoryId=10`, `videoEmbeddable=true`, `regionCode=IN`)
- * strictly on the server and returns full-length embeddable tracks (>= 60s, <= 40m) or the actual API error.
+ * strictly on the server and returns full-length embeddable tracks ranked audio-first.
  */
 export async function searchYouTubeMusic(
   query: string,
   options: {
     regionCode?: string;
     regionLabel?: string;
-    language?: string;
+    industry?: FilmIndustry;
     genre?: string;
     limit?: number;
+    targetDurationSeconds?: number;
   } = {}
 ): Promise<YouTubeSearchResult> {
   const apiKey = getYouTubeApiKey();
@@ -204,7 +275,7 @@ export async function searchYouTubeMusic(
   const effectiveQuery = expandIndianArtistSpelling(cleanRaw);
   const limit = Math.max(4, Math.min(options.limit ?? 16, 25));
   const regionCode = options.regionCode || 'IN';
-  const cacheKey = `yt:${effectiveQuery.toLowerCase()}:${regionCode}:${options.language || ''}:${limit}`;
+  const cacheKey = `yt:${effectiveQuery.toLowerCase()}:${regionCode}:${options.industry || ''}:${options.targetDurationSeconds || 0}:${limit}`;
 
   const cached = youtubeSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -219,7 +290,7 @@ export async function searchYouTubeMusic(
   searchUrl.searchParams.set('videoEmbeddable', 'true');
   searchUrl.searchParams.set('safeSearch', 'moderate');
   searchUrl.searchParams.set('regionCode', regionCode);
-  searchUrl.searchParams.set('maxResults', String(Math.min(25, limit + 5)));
+  searchUrl.searchParams.set('maxResults', String(Math.min(25, limit + 10)));
   searchUrl.searchParams.set('q', effectiveQuery);
 
   const controller = new AbortController();
@@ -278,21 +349,29 @@ export async function searchYouTubeMusic(
     lastYouTubeDiagnostic = { configured: true, ok: true, status: 200 };
 
     const videosPayload = (await videosResp.json()) as { items?: RawVideoDetailItem[] };
-    const tracks: Track[] = [];
-    const artistMap = new Map<string, Artist>();
-    const albumMap = new Map<string, Album>();
+    const rawTracks: Track[] = [];
 
     for (const item of videosPayload.items ?? []) {
+      const rawTitle = String(item.snippet?.title || '');
+      const rawChannel = String(item.snippet?.channelTitle || '');
+      const rawDesc = String(item.snippet?.description || '').slice(0, 400);
       const thumb =
         item.snippet?.thumbnails?.maxres?.url ||
         item.snippet?.thumbnails?.high?.url ||
         item.snippet?.thumbnails?.medium?.url;
 
+      if (
+        isExcludedRegionText(`${rawTitle} ${rawChannel} ${rawDesc}`) ||
+        /\b(?:playlist|vlogs?|mashup|bass\s*boosted|non[-\s]?stop)\b/i.test(`${rawTitle} ${rawChannel}`)
+      ) {
+        continue;
+      }
+
       const mapped = mapYouTubeVideoToTrack(
         {
           id: String(item.id || ''),
-          title: String(item.snippet?.title || ''),
-          channelTitle: String(item.snippet?.channelTitle || ''),
+          title: rawTitle,
+          channelTitle: rawChannel,
           publishedAt: item.snippet?.publishedAt,
           durationIso: item.contentDetails?.duration,
           thumbnailUrl: thumb,
@@ -301,24 +380,44 @@ export async function searchYouTubeMusic(
         },
         {
           region: options.regionLabel || 'India',
-          language: options.language,
+          industry: options.industry,
           genre: options.genre,
         }
       );
 
       if (!mapped) continue;
-      tracks.push(mapped);
+      if (
+        isExcludedRegionText(
+          `${mapped.title} ${mapped.artistName} ${mapped.albumTitle} ${mapped.genre}`
+        ) ||
+        /\b(?:playlist|vlogs?|mashup|creations?|djs?)\b/i.test(
+          `${mapped.title} ${mapped.artistName} ${mapped.albumTitle}`
+        )
+      ) {
+        continue;
+      }
+      rawTracks.push(mapped);
+    }
 
+    const audioRanked = rankAndFilterAudioFirstTracks(rawTracks, {
+      targetDurationSeconds: options.targetDurationSeconds,
+    }).slice(0, limit);
+
+    const tracks = await enrichTracksWithItunesAlbumArt(audioRanked, Math.min(8, limit));
+    const artistMap = new Map<string, Artist>();
+    const albumMap = new Map<string, Album>();
+
+    for (const mapped of tracks) {
       if (!artistMap.has(mapped.artistId)) {
         artistMap.set(mapped.artistId, {
           id: mapped.artistId,
           name: mapped.artistName,
           slug: mapped.artistId.replace(/^yt-art-/, ''),
           avatarUrl: mapped.coverUrl,
-          bio: 'Official full-length music streaming on AURIX via YouTube IFrame Player.',
+          bio: 'Official full-length music streaming on AURIX via YouTube Audio Engine.',
           verified: true,
           region: mapped.region,
-          languages: mapped.language ? [mapped.language] : undefined,
+          industries: mapped.industry ? [mapped.industry] : undefined,
           genres: [mapped.genre],
           followerCount: Math.max(1200, Math.round(mapped.playCount / 80)),
           monthlyListeners: Math.max(4500, Math.round(mapped.playCount / 20)),
@@ -337,8 +436,6 @@ export async function searchYouTubeMusic(
           genre: mapped.genre,
         });
       }
-
-      if (tracks.length >= limit) break;
     }
 
     const result = {
@@ -373,45 +470,92 @@ export async function searchYouTubeMusic(
   }
 }
 
+function filterCleanAudioDiscoveryTracks(tracks: Track[], requireIndustry: boolean): Track[] {
+  const candidates = tracks.filter((t) => {
+    const check = isExcludedTrendingCandidate({
+      title: t.title,
+      artistName: t.artistName,
+      albumTitle: t.albumTitle,
+      rightsHolder: t.rights?.rightsHolder,
+      durationSeconds: t.durationSeconds,
+      youtubeVideoId: t.youtubeVideoId,
+      genre: t.genre,
+      allowVideoFallback: true,
+    });
+    if (check.excluded) return false;
+    if (requireIndustry && !t.industry) return false;
+    return true;
+  });
+
+  const ranked = rankAndFilterAudioFirstTracks(candidates);
+  const audioOnly = ranked.filter((t) => !t.isAudioFallback && t.audioMatchTier !== 'video-fallback');
+  return audioOnly.length > 0 ? audioOnly : ranked;
+}
+
 export async function fetchYouTubeIndiaRegional(options: {
   tag?: string;
-  language?: string;
   limit?: number;
 } = {}): Promise<{ tracks: Track[]; error?: YouTubeApiError }> {
   const tag = (options.tag || 'indian').trim().toLowerCase();
-  const language = (options.language || 'all').trim().toLowerCase();
 
-  const tagTermMap: Record<string, string> = {
-    indian: 'Indian hit songs official audio',
-    bollywood: 'Bollywood official full song',
-    classical: 'Indian classical music raga full',
-    devotional: 'Indian devotional bhajan song',
-    sitar: 'Indian sitar classical music',
-    tabla: 'Indian tabla solo classical',
-    lofi: 'Indian lofi beats hindi chill',
+  const tagSpecMap: Record<string, { q: string; genre: string; industry?: FilmIndustry; requireIndustry: boolean }> = {
+    indian: {
+      q: 'Anirudh Arijit Singh A R Rahman official audio',
+      genre: 'Indian Film',
+      requireIndustry: true,
+    },
+    tollywood: {
+      q: 'Anirudh Devi Sri Prasad S Thaman Telugu official audio',
+      genre: 'Tollywood',
+      industry: 'tollywood',
+      requireIndustry: true,
+    },
+    bollywood: {
+      q: 'Arijit Singh Pritam Shreya Ghoshal Bollywood official audio',
+      genre: 'Bollywood',
+      industry: 'bollywood',
+      requireIndustry: true,
+    },
+    kollywood: {
+      q: 'A R Rahman Anirudh Yuvan Tamil official audio',
+      genre: 'Kollywood',
+      industry: 'kollywood',
+      requireIndustry: true,
+    },
+    sandalwood: {
+      q: 'Arjun Janya Ravi Basrur Vijay Prakash Kannada official audio',
+      genre: 'Sandalwood',
+      industry: 'sandalwood',
+      requireIndustry: true,
+    },
+    classical: {
+      q: 'Carnatic Hindustani Indian classical raga official audio',
+      genre: 'Indian Classical',
+      requireIndustry: false,
+    },
+    lofi: {
+      q: 'Arijit Singh Pritam Bollywood chill lofi official audio',
+      genre: 'Indian Lo-Fi',
+      industry: 'bollywood',
+      requireIndustry: false,
+    },
   };
 
-  const langLabelMap: Record<string, string> = {
-    hindi: 'Hindi',
-    telugu: 'Telugu',
-    tamil: 'Tamil',
-    malayalam: 'Malayalam',
-    punjabi: 'Punjabi',
-  };
-
-  const baseTerm = tagTermMap[tag] || `${tag} Indian music`;
-  const langLabel = langLabelMap[language];
-  const query = langLabel ? `${langLabel} ${baseTerm}` : baseTerm;
-
-  const res = await searchYouTubeMusic(query, {
+  const spec = tagSpecMap[tag] || tagSpecMap.indian;
+  const res = await searchYouTubeMusic(spec.q, {
     regionCode: 'IN',
     regionLabel: 'India',
-    language: langLabel,
-    genre: langLabel ? `${langLabel} Music` : 'Indian Music',
-    limit: options.limit ?? 14,
+    industry: spec.industry,
+    genre: spec.genre,
+    limit: Math.max(options.limit ?? 14, 18),
   });
 
-  return { tracks: res.tracks, error: res.error };
+  const cleanTracks = filterCleanAudioDiscoveryTracks(res.tracks, spec.requireIndustry).slice(
+    0,
+    options.limit ?? 14
+  );
+
+  return { tracks: cleanTracks, error: res.error };
 }
 
 export async function fetchYouTubeDiscover(options: {
@@ -420,17 +564,80 @@ export async function fetchYouTubeDiscover(options: {
   limit?: number;
 } = {}): Promise<{ tracks: Track[]; error?: YouTubeApiError }> {
   const genreKey = (options.genre || 'trending').trim().toLowerCase();
-  const queryMap: Record<string, { q: string; genre: string; language?: string }> = {
-    trending: { q: 'Top trending Indian songs official audio', genre: 'Trending India' },
-    indian: { q: 'Best Indian songs official full audio', genre: 'Indian Music' },
-    bollywood: { q: 'Bollywood hit songs official audio', genre: 'Bollywood', language: 'Hindi' },
-    tamil: { q: 'Anirudh A R Rahman Tamil hit songs official audio', genre: 'Tamil Film', language: 'Tamil' },
-    telugu: { q: 'Telugu hit songs official audio Devi Sri Prasad Sid Sriram', genre: 'Telugu Film', language: 'Telugu' },
-    punjabi: { q: 'Punjabi hit songs official audio Diljit Dosanjh', genre: 'Punjabi Pop', language: 'Punjabi' },
-    classical: { q: 'Indian classical Hindustani Carnatic full raga', genre: 'Indian Classical' },
-    lofi: { q: 'Indian lofi chill beats Bollywood lofi', genre: 'Indian Lo-Fi' },
-    indie: { q: 'Indian indie music official audio', genre: 'Indian Indie' },
-    cinematic: { q: 'Indian orchestral film score official audio', genre: 'Cinematic' },
+  const queryMap: Record<string, { q: string; genre: string; industry?: FilmIndustry; requireIndustry: boolean }> = {
+    trending: {
+      q: 'Anirudh Arijit Singh A R Rahman official audio',
+      genre: 'Indian Film',
+      requireIndustry: true,
+    },
+    indian: {
+      q: 'Anirudh Arijit Singh A R Rahman official audio',
+      genre: 'Indian Film',
+      requireIndustry: true,
+    },
+    tollywood: {
+      q: 'Anirudh Devi Sri Prasad S Thaman Sid Sriram Telugu official audio',
+      genre: 'Tollywood',
+      industry: 'tollywood',
+      requireIndustry: true,
+    },
+    telugu: {
+      q: 'Anirudh Devi Sri Prasad S Thaman Sid Sriram Telugu official audio',
+      genre: 'Tollywood',
+      industry: 'tollywood',
+      requireIndustry: true,
+    },
+    bollywood: {
+      q: 'Arijit Singh Pritam Shreya Ghoshal Bollywood official audio',
+      genre: 'Bollywood',
+      industry: 'bollywood',
+      requireIndustry: true,
+    },
+    kollywood: {
+      q: 'A R Rahman Anirudh Yuvan Shankar Raja Tamil official audio',
+      genre: 'Kollywood',
+      industry: 'kollywood',
+      requireIndustry: true,
+    },
+    tamil: {
+      q: 'A R Rahman Anirudh Yuvan Shankar Raja Tamil official audio',
+      genre: 'Kollywood',
+      industry: 'kollywood',
+      requireIndustry: true,
+    },
+    sandalwood: {
+      q: 'Arjun Janya Ravi Basrur Vijay Prakash Kannada official audio',
+      genre: 'Sandalwood',
+      industry: 'sandalwood',
+      requireIndustry: true,
+    },
+    kannada: {
+      q: 'Arjun Janya Ravi Basrur Vijay Prakash Kannada official audio',
+      genre: 'Sandalwood',
+      industry: 'sandalwood',
+      requireIndustry: true,
+    },
+    classical: {
+      q: 'Indian classical Hindustani Carnatic full raga',
+      genre: 'Indian Classical',
+      requireIndustry: false,
+    },
+    lofi: {
+      q: 'Arijit Singh Pritam Bollywood chill lofi official audio',
+      genre: 'Indian Lo-Fi',
+      industry: 'bollywood',
+      requireIndustry: false,
+    },
+    indie: {
+      q: 'Indian indie Hindi Telugu Tamil official audio',
+      genre: 'Indian Indie',
+      requireIndustry: false,
+    },
+    cinematic: {
+      q: 'A R Rahman Ravi Basrur Indian orchestral film score official audio',
+      genre: 'Cinematic',
+      requireIndustry: false,
+    },
   };
 
   const spec =
@@ -441,10 +648,176 @@ export async function fetchYouTubeDiscover(options: {
   const res = await searchYouTubeMusic(spec.q, {
     regionCode: 'IN',
     regionLabel: 'India',
-    language: spec.language,
+    industry: spec.industry,
     genre: spec.genre,
-    limit: options.limit ?? 12,
+    limit: Math.max(options.limit ?? 12, 18),
   });
 
-  return { tracks: res.tracks, error: res.error };
+  const cleanTracks = filterCleanAudioDiscoveryTracks(res.tracks, spec.requireIndustry).slice(
+    0,
+    options.limit ?? 12
+  );
+
+  return { tracks: cleanTracks, error: res.error };
 }
+
+export const INDIAN_DIRECTORY_ARTISTS: Artist[] = [
+  {
+    id: 'yt-art-anirudh-ravichander',
+    name: 'Anirudh Ravichander',
+    slug: 'anirudh-ravichander',
+    avatarUrl: '',
+    bio: 'Film composer and playback singer behind chart-topping Kollywood and Tollywood soundtracks.',
+    verified: true,
+    region: 'India',
+    industries: ['kollywood', 'tollywood'],
+    genres: ['Kollywood', 'Tollywood', 'Indian Pop'],
+    followerCount: 9420000,
+    monthlyListeners: 24800000,
+  },
+  {
+    id: 'yt-art-ar-rahman',
+    name: 'A. R. Rahman',
+    slug: 'a-r-rahman',
+    avatarUrl: '',
+    bio: 'Academy and Grammy Award-winning composer uniting Carnatic & Hindustani traditions across Kollywood and Bollywood.',
+    verified: true,
+    region: 'India',
+    industries: ['kollywood', 'bollywood', 'tollywood'],
+    genres: ['Kollywood', 'Bollywood', 'Classical Fusion'],
+    followerCount: 14200000,
+    monthlyListeners: 31500000,
+  },
+  {
+    id: 'yt-art-arijit-singh',
+    name: 'Arijit Singh',
+    slug: 'arijit-singh',
+    avatarUrl: '',
+    bio: 'Leading Bollywood playback vocalist celebrated for romantic ballads and contemporary Hindi film anthems.',
+    verified: true,
+    region: 'India',
+    industries: ['bollywood'],
+    genres: ['Bollywood', 'Romantic', 'Indian Indie'],
+    followerCount: 28600000,
+    monthlyListeners: 42400000,
+  },
+  {
+    id: 'yt-art-shreya-ghoshal',
+    name: 'Shreya Ghoshal',
+    slug: 'shreya-ghoshal',
+    avatarUrl: '',
+    bio: 'National Award-winning vocalist performing across Bollywood, Tollywood, Kollywood, and Sandalwood cinema.',
+    verified: true,
+    region: 'India',
+    industries: ['bollywood', 'tollywood', 'kollywood', 'sandalwood'],
+    genres: ['Bollywood', 'Melody', 'Indian Classical'],
+    followerCount: 16800000,
+    monthlyListeners: 29200000,
+  },
+  {
+    id: 'yt-art-sid-sriram',
+    name: 'Sid Sriram',
+    slug: 'sid-sriram',
+    avatarUrl: '',
+    bio: 'Carnatic vocalist and contemporary playback singer performing across Tollywood and Kollywood.',
+    verified: true,
+    region: 'India',
+    industries: ['tollywood', 'kollywood'],
+    genres: ['Tollywood', 'Kollywood', 'Carnatic Soul'],
+    followerCount: 6850000,
+    monthlyListeners: 16900000,
+  },
+  {
+    id: 'yt-art-devi-sri-prasad',
+    name: 'Devi Sri Prasad',
+    slug: 'devi-sri-prasad',
+    avatarUrl: '',
+    bio: 'Tollywood and Kollywood music director renowned for energetic dance scores and cinema anthems.',
+    verified: true,
+    region: 'India',
+    industries: ['tollywood', 'kollywood'],
+    genres: ['Tollywood', 'Kollywood', 'Dance'],
+    followerCount: 5940000,
+    monthlyListeners: 15600000,
+  },
+  {
+    id: 'yt-art-s-thaman',
+    name: 'S. Thaman',
+    slug: 's-thaman',
+    avatarUrl: '',
+    bio: 'Chart-topping Tollywood and Kollywood composer blending percussion-driven cinema anthems and melody.',
+    verified: true,
+    region: 'India',
+    industries: ['tollywood', 'kollywood'],
+    genres: ['Tollywood', 'Kollywood', 'Cinematic'],
+    followerCount: 5400000,
+    monthlyListeners: 14900000,
+  },
+  {
+    id: 'yt-art-pritam',
+    name: 'Pritam',
+    slug: 'pritam',
+    avatarUrl: '',
+    bio: 'Bollywood composer crafting romantic pop, folk fusion, rock, and timeless Hindi film soundtracks.',
+    verified: true,
+    region: 'India',
+    industries: ['bollywood'],
+    genres: ['Bollywood', 'Indian Pop', 'Rock'],
+    followerCount: 15100000,
+    monthlyListeners: 36400000,
+  },
+  {
+    id: 'yt-art-yuvan-shankar-raja',
+    name: 'Yuvan Shankar Raja',
+    slug: 'yuvan-shankar-raja',
+    avatarUrl: '',
+    bio: 'Kollywood composer celebrated for electronic-infused film themes and cult Tamil soundtracks.',
+    verified: true,
+    region: 'India',
+    industries: ['kollywood', 'tollywood'],
+    genres: ['Kollywood', 'Tollywood', 'Electronic'],
+    followerCount: 7200000,
+    monthlyListeners: 16200000,
+  },
+  {
+    id: 'yt-art-arjun-janya',
+    name: 'Arjun Janya',
+    slug: 'arjun-janya',
+    avatarUrl: '',
+    bio: 'Sandalwood music director delivering memorable Kannada cinema melodies and upbeat mass tracks.',
+    verified: true,
+    region: 'India',
+    industries: ['sandalwood'],
+    genres: ['Sandalwood', 'Kannada Film', 'Melody'],
+    followerCount: 4100000,
+    monthlyListeners: 9800000,
+  },
+  {
+    id: 'yt-art-ravi-basrur',
+    name: 'Ravi Basrur',
+    slug: 'ravi-basrur',
+    avatarUrl: '',
+    bio: 'Sandalwood composer known for monumental orchestral film scores and Kannada cinema themes.',
+    verified: true,
+    region: 'India',
+    industries: ['sandalwood', 'tollywood'],
+    genres: ['Sandalwood', 'Cinematic', 'Kannada Film'],
+    followerCount: 4600000,
+    monthlyListeners: 11200000,
+  },
+  {
+    id: 'yt-art-vijay-prakash',
+    name: 'Vijay Prakash',
+    slug: 'vijay-prakash',
+    avatarUrl: '',
+    bio: 'National Award-winning playback vocalist prominent in Sandalwood, Bollywood, Kollywood, and Tollywood.',
+    verified: true,
+    region: 'India',
+    industries: ['sandalwood', 'bollywood', 'kollywood', 'tollywood'],
+    genres: ['Sandalwood', 'Bollywood', 'Classical'],
+    followerCount: 4900000,
+    monthlyListeners: 12100000,
+  },
+];
+
+

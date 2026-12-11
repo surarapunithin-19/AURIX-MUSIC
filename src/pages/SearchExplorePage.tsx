@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpLeft,
   Compass,
   Disc3,
   Flame,
@@ -16,8 +17,10 @@ import {
 import { usePlayer } from '../context/PlayerContext';
 import { aurixApi, type YouTubeApiError } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
-import type { Album, Artist, Track } from '../types/aurix';
+import type { Album, Artist, FilmIndustry, Track } from '../types/aurix';
+import { isExcludedRegionText } from '../utils/industryTrending';
 import { mergeAndDedupeGlobalSearch } from '../utils/searchMerge';
+import { buildSearchSuggestions, type SearchSuggestion } from '../utils/searchSuggestions';
 import { Artwork } from '../components/common/Artwork';
 import { TrackRow } from '../components/music/TrackRow';
 
@@ -27,40 +30,45 @@ const TRENDING_TERMS = [
   'Arijit Singh',
   'Sid Sriram',
   'Shreya Ghoshal',
-  'Monsoon Raga',
+  'Devi Sri Prasad',
 ];
 
 const REGIONAL_INDIA_TAGS = [
   { id: 'indian', label: 'Indian' },
+  { id: 'tollywood', label: 'Tollywood' },
   { id: 'bollywood', label: 'Bollywood' },
+  { id: 'kollywood', label: 'Kollywood' },
+  { id: 'sandalwood', label: 'Sandalwood' },
   { id: 'classical', label: 'Classical' },
-  { id: 'devotional', label: 'Devotional' },
-  { id: 'sitar', label: 'Sitar' },
-  { id: 'tabla', label: 'Tabla' },
   { id: 'lofi', label: 'Lo-Fi' },
-] as const;
-
-const REGIONAL_INDIA_LANGUAGES = [
-  { id: 'all', label: 'All Languages' },
-  { id: 'hindi', label: 'Hindi' },
-  { id: 'telugu', label: 'Telugu' },
-  { id: 'tamil', label: 'Tamil' },
-  { id: 'malayalam', label: 'Malayalam' },
-  { id: 'punjabi', label: 'Punjabi' },
 ] as const;
 
 const DISCOVER_GENRES = [
   { id: 'trending', label: 'Trending India' },
-  { id: 'indian', label: 'Indian' },
+  { id: 'tollywood', label: 'Tollywood' },
   { id: 'bollywood', label: 'Bollywood' },
-  { id: 'tamil', label: 'Tamil' },
-  { id: 'telugu', label: 'Telugu' },
-  { id: 'punjabi', label: 'Punjabi' },
+  { id: 'kollywood', label: 'Kollywood' },
+  { id: 'sandalwood', label: 'Sandalwood' },
   { id: 'classical', label: 'Classical' },
   { id: 'lofi', label: 'Lo-Fi' },
   { id: 'indie', label: 'Indie' },
   { id: 'cinematic', label: 'Cinematic' },
 ] as const;
+
+function formatIndustryLabel(industry?: FilmIndustry): string | undefined {
+  switch (industry) {
+    case 'tollywood':
+      return 'Tollywood';
+    case 'bollywood':
+      return 'Bollywood';
+    case 'kollywood':
+      return 'Kollywood';
+    case 'sandalwood':
+      return 'Sandalwood';
+    default:
+      return undefined;
+  }
+}
 
 interface CachedGlobalSearch {
   query: string;
@@ -100,6 +108,10 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   const [filter, setFilter] = useState<'all' | 'songs' | 'artists' | 'albums' | 'playlists' | 'jam'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
   const [selectedRegion, setSelectedRegion] = useState<string>('All');
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
+  const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
+  const suppressSuggestionsRef = useRef(false);
 
   // Live merged global search state (YouTube Data API v3 + Supabase tracks + AURIX catalog)
   const [globalSearchResult, setGlobalSearchResult] = useState<CachedGlobalSearch | null>(null);
@@ -110,7 +122,6 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
 
   // Explore: Regional: India live YouTube Music discovery state
   const [regionalTag, setRegionalTag] = useState<string>('indian');
-  const [regionalLanguage, setRegionalLanguage] = useState<string>('all');
   const [regionalTracks, setRegionalTracks] = useState<Track[]>([]);
   const [loadingRegional, setLoadingRegional] = useState(false);
   const [regionalError, setRegionalError] = useState<YouTubeApiError | null>(null);
@@ -126,6 +137,20 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   useEffect(() => {
     setYoutubeReady(youtubeConfigured);
   }, [youtubeConfigured]);
+
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        searchBoxContainerRef.current &&
+        !searchBoxContainerRef.current.contains(event.target as Node)
+      ) {
+        setSuggestionsOpen(false);
+        setActiveSuggestionIndex(-1);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, []);
 
   const genres = useMemo(
     () => ['All', ...Array.from(new Set(tracks.map((t) => t.genre)))],
@@ -163,12 +188,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         if (controller.signal.aborted) return;
         const payload: CachedGlobalSearch = {
           query: clean,
-          songs: res.songs,
-          artists: res.artists,
-          albums: res.albums,
-          youtubeConfigured: Boolean(res.youtubeConfigured),
-          supabaseConfigured: Boolean(res.supabaseConfigured),
-          youtubeError: res.youtubeError ?? null,
+          songs: Array.isArray(res?.songs) ? res.songs : [],
+          artists: Array.isArray(res?.artists) ? res.artists : [],
+          albums: Array.isArray(res?.albums) ? res.albums : [],
+          youtubeConfigured: Boolean(res?.youtubeConfigured),
+          supabaseConfigured: Boolean(res?.supabaseConfigured),
+          youtubeError: res?.youtubeError ?? null,
         };
         setYoutubeReady(Boolean(res.youtubeConfigured));
         setGlobalSearchResult(payload);
@@ -203,11 +228,11 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     };
   }, [query, mode, youtubeConfigured]);
 
-  // Explore tab: load live "Regional: India" full-length YouTube Music tracks
+  // Explore tab: load live "Regional: India" full-length YouTube Music audio tracks
   useEffect(() => {
     if (mode !== 'explore') return;
 
-    const cacheKey = `${regionalTag}:${regionalLanguage}`;
+    const cacheKey = regionalTag;
     const cached = regionalCacheRef.current.get(cacheKey);
     if (cached) {
       setRegionalTracks(cached);
@@ -221,17 +246,15 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     setRegionalError(null);
 
     void aurixApi
-      .fetchRegionalIndia(
-        { tag: regionalTag, language: regionalLanguage, limit: 16 },
-        controller.signal
-      )
+      .fetchRegionalIndia({ tag: regionalTag, limit: 16 }, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        setYoutubeReady(Boolean(res.youtubeConfigured));
-        setRegionalTracks(res.tracks);
-        setRegionalError(res.youtubeError ?? null);
-        if (res.youtubeConfigured && !res.youtubeError) {
-          regionalCacheRef.current.set(cacheKey, res.tracks);
+        const nextTracks = Array.isArray(res?.tracks) ? res.tracks : [];
+        setYoutubeReady(Boolean(res?.youtubeConfigured));
+        setRegionalTracks(nextTracks);
+        setRegionalError(res?.youtubeError ?? null);
+        if (res?.youtubeConfigured && !res?.youtubeError) {
+          regionalCacheRef.current.set(cacheKey, nextTracks);
         }
       })
       .catch((err) => {
@@ -249,7 +272,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       });
 
     return () => controller.abort();
-  }, [mode, regionalTag, regionalLanguage]);
+  }, [mode, regionalTag]);
 
   // Explore tab: load full-length YouTube Music tracks by Trending or Genre
   useEffect(() => {
@@ -276,11 +299,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       )
       .then((res) => {
         if (controller.signal.aborted) return;
-        setYoutubeReady(Boolean(res.youtubeConfigured));
-        setDiscoverTracks(res.tracks);
-        setDiscoverError(res.youtubeError ?? null);
-        if (res.youtubeConfigured && !res.youtubeError) {
-          discoverCacheRef.current.set(discoverTab, res.tracks);
+        const nextTracks = Array.isArray(res?.tracks) ? res.tracks : [];
+        setYoutubeReady(Boolean(res?.youtubeConfigured));
+        setDiscoverTracks(nextTracks);
+        setDiscoverError(res?.youtubeError ?? null);
+        if (res?.youtubeConfigured && !res?.youtubeError) {
+          discoverCacheRef.current.set(discoverTab, nextTracks);
         }
       })
       .catch((err) => {
@@ -313,9 +337,9 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       globalSearchResult && globalSearchResult.query.trim().toLowerCase() === q;
     if (serverMatchesCurrent) {
       return {
-        songs: globalSearchResult.songs,
-        artists: globalSearchResult.artists,
-        albums: globalSearchResult.albums,
+        songs: Array.isArray(globalSearchResult.songs) ? globalSearchResult.songs : [],
+        artists: Array.isArray(globalSearchResult.artists) ? globalSearchResult.artists : [],
+        albums: Array.isArray(globalSearchResult.albums) ? globalSearchResult.albums : [],
       };
     }
     return mergeAndDedupeGlobalSearch({
@@ -325,6 +349,44 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       localAlbums: albums,
     });
   }, [q, trimmedQuery, globalSearchResult, tracks, artists, albums]);
+
+  const suggestions = useMemo(() => {
+    if (mode !== 'search' || trimmedQuery.length < 2) {
+      return [] as SearchSuggestion[];
+    }
+    const liveMatches =
+      globalSearchResult && globalSearchResult.query.trim().toLowerCase() === q
+        ? globalSearchResult
+        : null;
+    return buildSearchSuggestions({
+      query: trimmedQuery,
+      artists,
+      tracks,
+      albums,
+      liveArtists: liveMatches?.artists,
+      liveTracks: liveMatches?.songs,
+      liveAlbums: liveMatches?.albums,
+      limit: 6,
+    });
+  }, [mode, trimmedQuery, q, globalSearchResult, artists, tracks, albums]);
+
+  useEffect(() => {
+    setActiveSuggestionIndex(-1);
+  }, [trimmedQuery, suggestions.length]);
+
+  const showSuggestions =
+    mode === 'search' &&
+    suggestionsOpen &&
+    trimmedQuery.length >= 2 &&
+    suggestions.length > 0;
+
+  const handleSelectSuggestion = (item: SearchSuggestion) => {
+    suppressSuggestionsRef.current = true;
+    setQuery(item.queryText);
+    addRecentSearch(item.queryText);
+    setSuggestionsOpen(false);
+    setActiveSuggestionIndex(-1);
+  };
 
   const matchedPlaylists = useMemo(() => {
     if (!q) return [];
@@ -347,11 +409,15 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   }, [jamRooms, q]);
 
   const exploreFilteredTracks = useMemo(() => {
-    return tracks.filter(
-      (t) =>
+    return tracks.filter((t) => {
+      const meta = `${t.title} ${t.artistName} ${t.albumTitle} ${t.genre}`;
+      if (isExcludedRegionText(meta)) return false;
+      if (/\b(?:playlist|vlogs?|mashup|bass\s*boosted)\b/i.test(meta)) return false;
+      return (
         (selectedGenre === 'All' || t.genre === selectedGenre) &&
         (selectedRegion === 'All' || t.region === selectedRegion)
-    );
+      );
+    });
   }, [tracks, selectedGenre, selectedRegion]);
 
   const handlePlayAlbum = async (album: Album) => {
@@ -389,15 +455,13 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   if (mode === 'explore') {
     const activeTagLabel =
       REGIONAL_INDIA_TAGS.find((t) => t.id === regionalTag)?.label ?? 'Indian';
-    const activeLangLabel =
-      REGIONAL_INDIA_LANGUAGES.find((l) => l.id === regionalLanguage)?.label ?? 'All Languages';
 
     return (
       <div className="space-y-10 pb-8">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Explore</h1>
           <p className="text-sm text-[#A0A0A0] mt-1">
-            Live Indian & global full-length playback powered by YouTube Data API v3, Supabase tracks, and AURIX Indian releases.
+            Audio-first Indian playback across Tollywood, Bollywood, Kollywood, and Sandalwood powered by YouTube Data API v3.
           </p>
         </div>
 
@@ -414,75 +478,48 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                   id="regional-india-heading"
                   className="text-lg font-semibold text-[#F5F5F5] tracking-tight"
                 >
-                  Regional: India
+                  Explore Indian Music
                 </h2>
               </div>
               <p className="text-xs text-[#A0A0A0] mt-1">
-                Live full-length Indian music from YouTube Data API v3 (regionCode=IN) across regional genres and languages.
+                Live official audio and Topic tracks across Tollywood, Bollywood, Kollywood, and Sandalwood.
               </p>
             </div>
             <span className="text-xs font-mono-tabular text-[#666666]">
               {loadingRegional
                 ? 'Syncing…'
-                : `${regionalTracks.length} full-length ${regionalTracks.length === 1 ? 'track' : 'tracks'}`}
+                : `${regionalTracks.length} audio ${regionalTracks.length === 1 ? 'track' : 'tracks'}`}
             </span>
           </div>
 
-          {/* Tag & Language Filter Bars */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div
-              role="tablist"
-              aria-label="Regional India tags"
-              className="flex items-center gap-1 p-1 rounded-2xl bg-[#0D0D0D]/80 border border-white/10 overflow-x-auto max-w-full"
-            >
-              {REGIONAL_INDIA_TAGS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={regionalTag === item.id}
-                  onClick={() => setRegionalTag(item.id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-                    regionalTag === item.id
-                      ? 'bg-[#F5F5F5] text-[#080808]'
-                      : 'text-[#A0A0A0] hover:text-[#F5F5F5]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-
-            <div
-              role="group"
-              aria-label="Regional India language filter"
-              className="flex items-center gap-1 p-1 rounded-2xl bg-[#0D0D0D]/80 border border-white/10 self-start lg:self-auto overflow-x-auto max-w-full"
-            >
-              {REGIONAL_INDIA_LANGUAGES.map((lang) => (
-                <button
-                  key={lang.id}
-                  type="button"
-                  aria-pressed={regionalLanguage === lang.id}
-                  onClick={() => setRegionalLanguage(lang.id)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-                    regionalLanguage === lang.id
-                      ? 'bg-[#F5F5F5] text-[#080808]'
-                      : 'text-[#A0A0A0] hover:text-[#F5F5F5]'
-                  }`}
-                >
-                  {lang.label}
-                </button>
-              ))}
-            </div>
+          {/* Industry & Mood Tag Bar */}
+          <div
+            role="tablist"
+            aria-label="Indian music industry tags"
+            className="flex items-center gap-1 p-1 rounded-2xl bg-[#0D0D0D]/80 border border-white/10 overflow-x-auto max-w-full"
+          >
+            {REGIONAL_INDIA_TAGS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={regionalTag === item.id}
+                onClick={() => setRegionalTag(item.id)}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                  regionalTag === item.id
+                    ? 'bg-[#F5F5F5] text-[#080808]'
+                    : 'text-[#A0A0A0] hover:text-[#F5F5F5]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           {loadingRegional ? (
             <div className="p-6 rounded-2xl bg-[#111111]/85 border border-white/10 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
               <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
-              <span>
-                Fetching full-length {activeTagLabel}
-                {regionalLanguage !== 'all' ? ` · ${activeLangLabel}` : ''} tracks from YouTube Data API v3…
-              </span>
+              <span>Fetching audio-only {activeTagLabel} tracks from YouTube Data API v3…</span>
             </div>
           ) : regionalError ? (
             <div
@@ -507,26 +544,27 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                   track={track}
                   index={idx}
                   queueContext={regionalTracks}
-                  subtitleExtra={`${track.albumTitle} · YouTube Official`}
+                  subtitleExtra={
+                    formatIndustryLabel(track.industry) ||
+                    (track.albumTitle && track.albumTitle !== track.artistName
+                      ? track.albumTitle
+                      : 'Official Audio')
+                  }
                 />
               ))}
             </div>
           ) : (
             <div className="p-8 rounded-2xl bg-[#111111]/85 border border-white/10 text-center space-y-2">
               <p className="text-sm font-medium text-[#F5F5F5]">
-                No full-length YouTube Music tracks found for {activeTagLabel}
-                {regionalLanguage !== 'all' ? ` in ${activeLangLabel}` : ''}.
+                No full-length YouTube audio tracks found for {activeTagLabel}.
               </p>
-              {(regionalTag !== 'indian' || regionalLanguage !== 'all') && (
+              {regionalTag !== 'indian' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setRegionalTag('indian');
-                    setRegionalLanguage('all');
-                  }}
+                  onClick={() => setRegionalTag('indian')}
                   className="mt-2 px-4 py-2 rounded-xl bg-[#1C1C1C] border border-white/10 text-xs font-medium text-[#F5F5F5] hover:bg-[#252525] transition-colors"
                 >
-                  Show Indian · All Languages
+                  Show All Indian Releases
                 </button>
               )}
             </div>
@@ -585,7 +623,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                   track={track}
                   index={idx}
                   queueContext={discoverTracks}
-                  subtitleExtra={`${track.albumTitle} · YouTube Official`}
+                  subtitleExtra={
+                    formatIndustryLabel(track.industry) ||
+                    (track.albumTitle && track.albumTitle !== track.artistName
+                      ? track.albumTitle
+                      : 'Official Audio')
+                  }
                 />
               ))}
             </div>
@@ -677,7 +720,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         <section>
           <h2 className="text-base font-semibold text-[#F5F5F5] mb-4">Featured Indian & Global Artists</h2>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            {artists.map((artist) => (
+            {Array.from(new Map(artists.map((a) => [a.id, a])).values()).map((artist) => (
               <button
                 key={artist.id}
                 type="button"
@@ -694,8 +737,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                   {artist.name}
                 </p>
                 <p className="text-xs text-[#666666] text-center truncate mt-0.5">
-                  {artist.languages?.length
-                    ? artist.languages.slice(0, 3).join(' · ')
+                  {artist.industries?.length
+                    ? artist.industries
+                        .slice(0, 3)
+                        .map((ind) => formatIndustryLabel(ind))
+                        .filter(Boolean)
+                        .join(' · ')
                     : `${artist.region} · ${artist.followerCount.toLocaleString()} followers`}
                 </p>
               </button>
@@ -706,9 +753,21 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     );
   }
 
-  const matchedSongs = mergedSearch.songs;
-  const matchedArtists = mergedSearch.artists;
-  const matchedAlbums = mergedSearch.albums;
+  const matchedSongs = Array.from(
+    new Map(
+      (Array.isArray(mergedSearch?.songs) ? mergedSearch.songs : [])
+        .filter((t) => Boolean(t?.id))
+        .map((t) => [t.id, t])
+    ).values()
+  );
+  const matchedArtists = Array.from(
+    new Map(
+      (Array.isArray(mergedSearch?.artists) ? mergedSearch.artists : [])
+        .filter((a) => Boolean(a?.id))
+        .map((a) => [a.id, a])
+    ).values()
+  );
+  const matchedAlbums = Array.isArray(mergedSearch?.albums) ? mergedSearch.albums : [];
 
   const hasAnyResults =
     matchedSongs.length > 0 ||
@@ -744,41 +803,135 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         </p>
       </div>
 
-      {/* Floating Glass Search Bar */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (trimmedQuery) addRecentSearch(trimmedQuery);
-        }}
-        className="liquid-glass rounded-2xl flex items-center gap-3 px-4 py-3"
-      >
-        <SearchIcon className="w-5 h-5 text-[#A0A0A0] shrink-0" />
-        <label htmlFor="global-search-input" className="sr-only">
-          Search Indian and global songs, artists, or albums via YouTube Data API v3
-        </label>
-        <input
-          id="global-search-input"
-          type="text"
-          role="searchbox"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search songs, Indian artists, or albums via YouTube Music…"
-          className="flex-1 bg-transparent text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none"
-        />
-        {searchingGlobal && (
-          <Loader2 className="w-4 h-4 animate-spin text-[#A0A0A0] shrink-0" aria-label="Searching" />
-        )}
-        {query && (
-          <button
-            type="button"
-            onClick={() => setQuery('')}
-            aria-label="Clear search query"
-            className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5]"
+      {/* Floating Glass Search Bar + Live Autocomplete Dropdown */}
+      <div ref={searchBoxContainerRef} className="relative z-30">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (showSuggestions && activeSuggestionIndex >= 0 && suggestions[activeSuggestionIndex]) {
+              handleSelectSuggestion(suggestions[activeSuggestionIndex]);
+              return;
+            }
+            setSuggestionsOpen(false);
+            setActiveSuggestionIndex(-1);
+            if (trimmedQuery) addRecentSearch(trimmedQuery);
+          }}
+          className="liquid-glass rounded-2xl flex items-center gap-3 px-4 py-3"
+        >
+          <SearchIcon className="w-5 h-5 text-[#A0A0A0] shrink-0" />
+          <label htmlFor="global-search-input" className="sr-only">
+            Search Indian and global songs, artists, or albums via YouTube Data API v3
+          </label>
+          <input
+            id="global-search-input"
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={showSuggestions}
+            aria-controls="search-suggestions-listbox"
+            aria-activedescendant={
+              showSuggestions && activeSuggestionIndex >= 0
+                ? `search-suggestion-${activeSuggestionIndex}`
+                : undefined
+            }
+            autoComplete="off"
+            value={query}
+            onFocus={() => {
+              if (!suppressSuggestionsRef.current && query.trim().length >= 2) {
+                setSuggestionsOpen(true);
+              }
+            }}
+            onChange={(e) => {
+              const next = e.target.value;
+              suppressSuggestionsRef.current = false;
+              setQuery(next);
+              setSuggestionsOpen(next.trim().length >= 2);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setSuggestionsOpen(false);
+                setActiveSuggestionIndex(-1);
+                return;
+              }
+              if (!showSuggestions) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveSuggestionIndex((prev) =>
+                  prev < suggestions.length - 1 ? prev + 1 : 0
+                );
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveSuggestionIndex((prev) =>
+                  prev > 0 ? prev - 1 : suggestions.length - 1
+                );
+              }
+            }}
+            placeholder="Search songs, Indian artists, or albums via YouTube Music…"
+            className="flex-1 bg-transparent text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none min-w-0"
+          />
+          {searchingGlobal && (
+            <Loader2 className="w-4 h-4 animate-spin text-[#A0A0A0] shrink-0" aria-label="Searching" />
+          )}
+          {query && (
+            <button
+              type="button"
+              onClick={() => {
+                suppressSuggestionsRef.current = false;
+                setQuery('');
+                setSuggestionsOpen(false);
+                setActiveSuggestionIndex(-1);
+              }}
+              aria-label="Clear search query"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </form>
+
+        {showSuggestions && (
+          <div
+            id="search-suggestions-listbox"
+            role="listbox"
+            aria-label="Search suggestions"
+            className="liquid-glass-elevated absolute left-0 right-0 top-full mt-2 rounded-2xl overflow-hidden divide-y divide-white/[0.06] max-h-[360px] overflow-y-auto"
           >
-            <X className="w-4 h-4" />
-          </button>
+            {suggestions.map((item, idx) => {
+              const isHighlighted = idx === activeSuggestionIndex;
+              return (
+                <button
+                  key={item.id}
+                  id={`search-suggestion-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isHighlighted}
+                  onMouseEnter={() => setActiveSuggestionIndex(idx)}
+                  onMouseDown={(e) => {
+                    // Prevent input blur races before click selection finishes
+                    e.preventDefault();
+                  }}
+                  onClick={() => handleSelectSuggestion(item)}
+                  className={`w-full min-h-[48px] px-4 py-2.5 flex items-center gap-3 text-left transition-colors ${
+                    isHighlighted ? 'bg-white/10' : 'hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <Artwork
+                    src={item.imageUrl}
+                    alt={item.label}
+                    className="w-9 h-9 shrink-0"
+                    rounded={item.kind === 'artist' ? 'full' : 'lg'}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-[#F5F5F5] truncate">{item.label}</p>
+                    <p className="text-xs text-[#A0A0A0] truncate">{item.subtitle}</p>
+                  </div>
+                  <ArrowUpLeft className="w-4 h-4 text-[#666666] shrink-0" />
+                </button>
+              );
+            })}
+          </div>
         )}
-      </form>
+      </div>
 
       {/* Filter Tabs with live counts */}
       {q && (
@@ -824,7 +977,11 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                 <button
                   key={term}
                   type="button"
-                  onClick={() => setQuery(term)}
+                  onClick={() => {
+                    suppressSuggestionsRef.current = true;
+                    setSuggestionsOpen(false);
+                    setQuery(term);
+                  }}
                   className="px-3 py-1.5 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
                 >
                   {term}
@@ -841,6 +998,8 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                   key={term}
                   type="button"
                   onClick={() => {
+                    suppressSuggestionsRef.current = true;
+                    setSuggestionsOpen(false);
                     setQuery(term);
                     addRecentSearch(term);
                   }}
@@ -929,9 +1088,11 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                     index={idx}
                     queueContext={matchedSongs}
                     subtitleExtra={
-                      track.source === 'youtube'
-                        ? `${track.albumTitle} · YouTube Official`
-                        : track.albumTitle
+                      track.albumTitle && track.albumTitle !== track.artistName
+                        ? track.albumTitle
+                        : track.source === 'youtube'
+                          ? 'YouTube Official'
+                          : ''
                     }
                   />
                 ))}
@@ -970,8 +1131,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                     />
                     <p className="text-sm font-medium text-[#F5F5F5] truncate">{artist.name}</p>
                     <p className="text-xs text-[#666666] truncate mt-0.5">
-                      {artist.languages?.length
-                        ? artist.languages.slice(0, 3).join(' · ')
+                      {artist.industries?.length
+                        ? artist.industries
+                            .slice(0, 3)
+                            .map((ind) => formatIndustryLabel(ind))
+                            .filter(Boolean)
+                            .join(' · ')
                         : artist.region}
                     </p>
                   </button>

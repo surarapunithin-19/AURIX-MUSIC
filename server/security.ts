@@ -1,4 +1,104 @@
 import crypto from 'crypto';
+import os from 'os';
+import path from 'path';
+
+export function resolveServerMode(params: {
+  nodeEnv?: string;
+  importMetaUrl: string;
+}): { isCompiledServer: boolean; isProduction: boolean } {
+  const isCompiledServer = params.importMetaUrl.endsWith('.js');
+  const isProduction = params.nodeEnv === 'production' || isCompiledServer;
+  return { isCompiledServer, isProduction };
+}
+
+/**
+ * Resolves a fixed session signing secret.
+ * - Never generates a random secret per startup (which would invalidate all sessions on restart).
+ * - Uses SESSION_SECRET from the environment whenever configured (strongly recommended in production).
+ * - If SESSION_SECRET is unset in production (e.g., initial Cloud Run deploy before secrets are added),
+ *   derives a deterministic signing key from stable service-level environment values (never randomBytes
+ *   or ephemeral hostnames/revisions) and emits a clear warning so the container starts cleanly
+ *   without invalidating sessions on restart.
+ */
+export function resolveSessionSecret(params: {
+  envSecret?: string;
+  isProduction: boolean;
+  env?: NodeJS.ProcessEnv;
+  devSeed?: string;
+}): { secret: string; fromEnv: boolean; warning?: string } {
+  const trimmed = (params.envSecret || '').trim();
+  if (trimmed.length > 0) {
+    const warning =
+      trimmed.length < 32
+        ? '[AURIX] WARNING: SESSION_SECRET is shorter than 32 characters. Use at least 32 random bytes (e.g. `openssl rand -hex 32`).'
+        : undefined;
+    return { secret: trimmed, fromEnv: true, warning };
+  }
+
+  const env = params.env ?? process.env;
+  if (params.isProduction) {
+    const stableSeed =
+      params.devSeed ||
+      [
+        env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '',
+        env.ADMIN_PASSCODE?.trim() || '',
+        env.GEMINI_API_KEY?.trim() || '',
+        env.YOUTUBE_API_KEY?.trim() || '',
+        env.SUPABASE_URL?.trim() || '',
+        env.APP_URL?.trim() || '',
+        env.K_SERVICE?.trim() || '',
+        env.RENDER_SERVICE_ID?.trim() || '',
+        process.cwd(),
+      ].join('|');
+
+    const derived = crypto
+      .createHash('sha256')
+      .update(`aurix-prod-derived-session-secret-v1:${stableSeed}`)
+      .digest('hex');
+
+    return {
+      secret: derived,
+      fromEnv: false,
+      warning:
+        '[AURIX] WARNING: SESSION_SECRET is not set in production. Using a derived fallback signing key so the service can boot; set a dedicated 32+ character SESSION_SECRET environment variable (e.g. `openssl rand -hex 32`).',
+    };
+  }
+
+  const seed = params.devSeed || `${process.cwd()}:${os.hostname()}`;
+  const derived = crypto
+    .createHash('sha256')
+    .update(`aurix-dev-session-secret-v1:${seed}`)
+    .digest('hex');
+
+  return {
+    secret: derived,
+    fromEnv: false,
+    warning:
+      '[AURIX] WARNING: SESSION_SECRET is not set. Using a deterministic development-only key; set a fixed SESSION_SECRET in production.',
+  };
+}
+
+export function resolveSubdirWithFallback(params: {
+  serverDir: string;
+  cwd: string;
+  isCompiledServer: boolean;
+  subdir: string;
+  checkFile: string;
+  exists: (filePath: string) => boolean;
+}): string {
+  const rootFromServer = params.isCompiledServer
+    ? path.resolve(params.serverDir, '..')
+    : params.serverDir;
+  const candidates = [
+    path.resolve(params.cwd, params.subdir),
+    path.join(rootFromServer, params.subdir),
+    path.resolve(params.serverDir, '..', params.subdir),
+  ];
+  return (
+    candidates.find((dir) => params.exists(path.join(dir, params.checkFile))) ??
+    path.join(rootFromServer, params.subdir)
+  );
+}
 
 /**
  * Constant-time equality comparison using SHA-256 digests so differing lengths
@@ -8,34 +108,6 @@ export function constantTimeEquals(a: string, b: string): boolean {
   const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(digestA, digestB);
-}
-
-/**
- * Validates the private friends-only INVITE_CODE during registration.
- * If INVITE_CODE is configured on the server, callers must supply an exact match.
- */
-export function verifyInviteCode(
-  provided: string | undefined,
-  configuredCode: string | undefined
-): { ok: boolean; error?: string } {
-  const expected = (configuredCode || '').trim();
-  if (!expected) {
-    return { ok: true };
-  }
-  const supplied = (provided || '').trim();
-  if (!supplied) {
-    return {
-      ok: false,
-      error: 'An invite code is required to register on this private AURIX instance.',
-    };
-  }
-  if (!constantTimeEquals(supplied, expected)) {
-    return {
-      ok: false,
-      error: 'Invalid invite code. Ask your host for the current AURIX invite code.',
-    };
-  }
-  return { ok: true };
 }
 
 /**

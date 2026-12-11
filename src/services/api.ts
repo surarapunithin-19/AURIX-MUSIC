@@ -1,8 +1,11 @@
 import type {
   AdminAuditLog,
+  AiPlaylistResult,
   Album,
   Artist,
   FriendRequest,
+  HomeFeedResponse,
+  IndustryFilter,
   JamRoom,
   ListeningHistoryEntry,
   ModerationReport,
@@ -14,48 +17,204 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../types/aurix';
+import {
+  clearEmbeddedSessionToken,
+  isRunningInIframe,
+  loadEmbeddedSessionToken,
+  resolveFetchCredentials,
+  saveEmbeddedSessionToken,
+  shouldClearSessionOnStatus,
+} from '../utils/embeddedSession';
 import { resolveApiUrl } from '../utils/endpoints';
 
-// Auth bearer token stays strictly in JS memory (never persisted to localStorage)
+export interface PersistenceStatusInfo {
+  mode: 'supabase' | 'local-dev' | 'memory-ephemeral';
+  supabaseConfigured: boolean;
+  accountsPersist: boolean;
+  isProduction: boolean;
+  warning: string | null;
+}
+
+// Normal tabs & installed PWAs rely on HttpOnly 30-day session cookies (never localStorage).
+// Inside an embedded iframe where third-party/sandboxed cookies may be blocked, we fall back
+// to an expiring signed Bearer token stored in localStorage.
 let authToken: string | null = null;
+let onUnauthorizedCallback: (() => void) | null = null;
+
+if (typeof window !== 'undefined') {
+  if (isRunningInIframe()) {
+    const saved = loadEmbeddedSessionToken();
+    authToken = saved?.token ?? null;
+  } else {
+    clearEmbeddedSessionToken();
+  }
+}
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  if (!token) {
+    clearEmbeddedSessionToken();
+  }
 }
 
 export function getAuthToken(): string | null {
   return authToken;
 }
 
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedCallback = handler;
+}
+
+export function syncEmbeddedTokenExpiry(expiresAt: number): void {
+  if (typeof window === 'undefined' || !isRunningInIframe()) return;
+  if (authToken && Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+    saveEmbeddedSessionToken(authToken, expiresAt);
+  }
+}
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly fieldErrors?: Record<string, string>;
+  public readonly sessionExpired?: boolean;
+  public readonly retryAfterMinutes?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    extra?: {
+      fieldErrors?: Record<string, string>;
+      sessionExpired?: boolean;
+      retryAfterMinutes?: number;
+    }
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.fieldErrors = extra?.fieldErrors;
+    this.sessionExpired = extra?.sessionExpired;
+    this.retryAfterMinutes = extra?.retryAfterMinutes;
+  }
+}
+
 const OFFLINE_CATALOG_KEY = 'aurix_offline_catalog_v1';
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (!headers.has('Content-Type') && options.body) {
+interface InternalRequestOptions extends RequestInit {
+  skipBearer?: boolean;
+  skipUnauthorizedHandler?: boolean;
+}
+
+async function request<T>(path: string, options: InternalRequestOptions = {}): Promise<T> {
+  const { skipBearer = false, skipUnauthorizedHandler = false, ...fetchInit } = options;
+  const headers = new Headers(fetchInit.headers);
+  const isFormData = typeof FormData !== 'undefined' && fetchInit.body instanceof FormData;
+  if (!isFormData && !headers.has('Content-Type') && fetchInit.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (authToken) {
+  headers.set('X-Requested-With', 'AURIX-App');
+  if (authToken && !skipBearer) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
 
   const url = resolveApiUrl(path, import.meta.env.VITE_API_BASE_URL);
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, {
+    ...fetchInit,
+    credentials: resolveFetchCredentials(url),
+    headers,
+  });
   const text = await res.text();
   let data: unknown = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = {};
+  let jsonValid = !text;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+      jsonValid = true;
+    } catch {
+      data = {};
+      jsonValid = false;
+    }
   }
 
   if (!res.ok) {
+    const obj = typeof data === 'object' && data ? (data as Record<string, unknown>) : {};
     const msg =
-      typeof data === 'object' && data && 'error' in data
-        ? String((data as { error: string }).error)
-        : `Request failed (${res.status})`;
-    throw new Error(msg);
+      typeof obj.error === 'string' && obj.error.trim()
+        ? obj.error
+        : 'Something went wrong. Please try again.';
+    const fieldErrors =
+      obj.fieldErrors && typeof obj.fieldErrors === 'object'
+        ? (obj.fieldErrors as Record<string, string>)
+        : undefined;
+    const sessionExpired = Boolean(obj.sessionExpired);
+    const retryAfterMinutes =
+      typeof obj.retryAfterMinutes === 'number' ? obj.retryAfterMinutes : undefined;
+
+    // Never log the user out on network errors or 5xx responses — ONLY on a genuine 401.
+    if (
+      !skipUnauthorizedHandler &&
+      shouldClearSessionOnStatus(res.status) &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register') &&
+      !path.startsWith('/api/auth/change-password') &&
+      !path.startsWith('/api/account')
+    ) {
+      setAuthToken(null);
+      onUnauthorizedCallback?.();
+    }
+
+    throw new ApiError(msg, res.status, {
+      fieldErrors,
+      sessionExpired,
+      retryAfterMinutes,
+    });
+  }
+  if (!jsonValid) {
+    throw new Error('Unexpected response format from AURIX server.');
   }
   return data as T;
+}
+
+/**
+ * Verifies whether the HttpOnly session cookie stuck after login/register/password change.
+ * - Normal browser/PWA tab: keeps cookie-only auth (no localStorage token).
+ * - Embedded iframe with blocked cookies: persists the signed expiring Bearer token in localStorage.
+ */
+export async function configureSessionAfterAuth(
+  token: string,
+  expiresAt?: number
+): Promise<void> {
+  const effectiveExpiry = expiresAt ?? Date.now() + 1000 * 60 * 60 * 24 * 30;
+  if (!isRunningInIframe()) {
+    clearEmbeddedSessionToken();
+    try {
+      await aurixApi.fetchMe({ skipBearer: true });
+      authToken = null;
+      return;
+    } catch (err) {
+      // If cookie was not sent (e.g., cross-origin dev setup), keep token in memory only (never localStorage)
+      if (err instanceof ApiError && err.status === 401) {
+        authToken = token;
+      } else {
+        authToken = null;
+      }
+      return;
+    }
+  }
+
+  // Inside an iframe: test if cookies work first; only fall back to localStorage Bearer if blocked
+  try {
+    await aurixApi.fetchMe({ skipBearer: true });
+    clearEmbeddedSessionToken();
+    authToken = null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      authToken = token;
+      saveEmbeddedSessionToken(token, effectiveExpiry);
+    } else {
+      // Transient network error while probing — keep token available in embedded fallback
+      authToken = token;
+      saveEmbeddedSessionToken(token, effectiveExpiry);
+    }
+  }
 }
 
 export interface FriendSummary {
@@ -74,6 +233,7 @@ export interface YouTubeApiError {
 }
 
 export interface CatalogPayload {
+  currentUser?: UserProfile | null;
   tracks: Track[];
   albums: Album[];
   artists: Artist[];
@@ -88,17 +248,34 @@ export interface CatalogPayload {
   friendRequests: FriendRequest[];
   adminClaimed: boolean;
   adminClaimEnabled?: boolean;
-  inviteCodeRequired?: boolean;
   supabaseConfigured?: boolean;
+  persistenceStatus?: PersistenceStatusInfo;
   youtubeConfigured?: boolean;
 }
 
 export const aurixApi = {
+  fetchMe(options?: { skipBearer?: boolean }) {
+    return request<{
+      user: UserProfile;
+      authMethod: 'cookie' | 'bearer';
+      expiresAt: number;
+    }>('/api/auth/me', {
+      cache: 'no-store',
+      skipBearer: options?.skipBearer,
+      skipUnauthorizedHandler: true,
+    });
+  },
+
   async fetchCatalog(): Promise<CatalogPayload> {
     try {
-      const data = await request<CatalogPayload>('/api/catalog');
+      const data = await request<CatalogPayload>('/api/catalog', { cache: 'no-store' });
+      if (!data || !Array.isArray(data.tracks)) {
+        throw new Error('Invalid catalog payload received from server.');
+      }
       try {
-        localStorage.setItem(OFFLINE_CATALOG_KEY, JSON.stringify(data));
+        // Cache only public catalog data offline, never user credentials/profile
+        const { currentUser: _ignored, ...publicCatalog } = data;
+        localStorage.setItem(OFFLINE_CATALOG_KEY, JSON.stringify(publicCatalog));
       } catch {
         // Ignore storage quota errors
       }
@@ -106,7 +283,12 @@ export const aurixApi = {
     } catch (err) {
       try {
         const cached = localStorage.getItem(OFFLINE_CATALOG_KEY);
-        if (cached) return JSON.parse(cached) as CatalogPayload;
+        if (cached) {
+          const parsed = JSON.parse(cached) as CatalogPayload;
+          if (parsed && Array.isArray(parsed.tracks)) {
+            return parsed;
+          }
+        }
       } catch {
         // Ignore cache parse error
       }
@@ -119,20 +301,35 @@ export const aurixApi = {
     username: string;
     displayName: string;
     password: string;
+    confirmPassword?: string;
     accountType?: 'listener' | 'artist';
-    inviteCode?: string;
+    website?: string;
   }) {
-    return request<{ token: string; user: UserProfile }>('/api/auth/register', {
+    return request<{ token: string; expiresAt?: number; user: UserProfile }>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  login(payload: { email: string; password: string }) {
-    return request<{ token: string; user: UserProfile }>('/api/auth/login', {
+  login(payload: { identifier: string; password: string }) {
+    return request<{ token: string; expiresAt?: number; user: UserProfile }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  changePassword(payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) {
+    return request<{ ok: boolean; token: string; expiresAt?: number; user: UserProfile }>(
+      '/api/auth/change-password',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   logout() {
@@ -142,6 +339,7 @@ export const aurixApi = {
   updateProfile(payload: {
     displayName?: string;
     bio?: string;
+    avatarId?: string;
     favouriteGenres?: string[];
     preferences?: Partial<UserPreferences>;
   }) {
@@ -151,8 +349,33 @@ export const aurixApi = {
     });
   },
 
-  deleteAccount() {
-    return request<{ ok: boolean }>('/api/account', { method: 'DELETE' });
+  selectBuiltInAvatar(avatarId: string) {
+    return request<{ user: UserProfile }>('/api/profile/avatar', {
+      method: 'POST',
+      body: JSON.stringify({ avatarId }),
+    });
+  },
+
+  uploadAvatarPhoto(blob: Blob, filename = 'avatar.webp') {
+    const form = new FormData();
+    form.append('file', blob, filename);
+    return request<{ user: UserProfile }>('/api/profile/avatar', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  removeAvatarPhoto() {
+    return request<{ user: UserProfile }>('/api/profile/avatar', {
+      method: 'DELETE',
+    });
+  },
+
+  deleteAccount(password: string) {
+    return request<{ ok: boolean }>('/api/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ password }),
+    });
   },
 
   searchExternalTracks(query: string, signal?: AbortSignal) {
@@ -184,19 +407,16 @@ export const aurixApi = {
   },
 
   fetchRegionalIndia(
-    params: { tag?: string; language?: string; limit?: number } = {},
+    params: { tag?: string; limit?: number } = {},
     signal?: AbortSignal
   ) {
     const qs = new URLSearchParams();
     if (params.tag) qs.set('tag', params.tag);
-    if (params.language) qs.set('language', params.language);
     if (params.limit) qs.set('limit', String(params.limit));
     return request<{
       tracks: Track[];
       tag: string;
-      language: string;
       tags: Array<{ id: string; label: string }>;
-      languages: Array<{ id: string; label: string }>;
       youtubeConfigured: boolean;
       youtubeError?: YouTubeApiError | null;
     }>(`/api/explore/regional-india?${qs.toString()}`, { signal });
@@ -255,17 +475,93 @@ export const aurixApi = {
     );
   },
 
-  recordPlay(trackId: string, progressSeconds = 0, skipped = false) {
-    return request<{ ok: boolean }>(`/api/tracks/${encodeURIComponent(trackId)}/play`, {
+  fetchHomeFeed(
+    params: {
+      industry?: IndustryFilter;
+      artists?: string[];
+      notInterestedTrackIds?: string[];
+      notInterestedArtists?: string[];
+    } = {},
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    if (params.industry) {
+      qs.set('industry', params.industry);
+    }
+    if (params.artists && params.artists.length > 0) {
+      qs.set('artists', params.artists.join(','));
+    }
+    if (params.notInterestedTrackIds && params.notInterestedTrackIds.length > 0) {
+      qs.set('notInterestedTrack', params.notInterestedTrackIds.slice(0, 60).join(','));
+    }
+    if (params.notInterestedArtists && params.notInterestedArtists.length > 0) {
+      qs.set('notInterestedArtist', params.notInterestedArtists.slice(0, 40).join(','));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<HomeFeedResponse>(`/api/home/feed${suffix}`, { signal });
+  },
+
+  saveTastePreferences(payload: { preferredArtists: string[] }) {
+    return request<{ user: UserProfile }>('/api/taste/preferences', {
       method: 'POST',
-      body: JSON.stringify({ progressSeconds, skipped }),
+      body: JSON.stringify(payload),
     });
   },
 
-  toggleFavourite(trackId: string) {
+  markNotInterested(payload: {
+    kind: 'track' | 'artist';
+    trackId?: string;
+    artistName?: string;
+  }) {
+    return request<{ user: UserProfile }>('/api/taste/not-interested', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  removeNotInterested(kind?: 'track' | 'artist', value?: string) {
+    const qs = new URLSearchParams();
+    if (kind && value) {
+      qs.set('kind', kind);
+      qs.set('value', value);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ user: UserProfile }>(`/api/taste/not-interested${suffix}`, {
+      method: 'DELETE',
+    });
+  },
+
+  clearHistory() {
+    return request<{ ok: boolean }>('/api/history', { method: 'DELETE' });
+  },
+
+  recordPlay(
+    trackId: string,
+    progressSeconds = 0,
+    skipped = false,
+    extra?: {
+      durationSeconds?: number;
+      eventType?: 'play' | 'repeat' | 'like' | 'playlist_add' | 'skip';
+      trackSnapshot?: Track;
+    }
+  ) {
+    return request<{ ok: boolean; qualified?: boolean; earlySkip?: boolean }>(
+      `/api/tracks/${encodeURIComponent(trackId)}/play`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          progressSeconds,
+          skipped,
+          ...(extra ?? {}),
+        }),
+      }
+    );
+  },
+
+  toggleFavourite(trackId: string, trackSnapshot?: Track) {
     return request<{ favourites: string[]; liked: boolean }>('/api/favourites/toggle', {
       method: 'POST',
-      body: JSON.stringify({ trackId }),
+      body: JSON.stringify({ trackId, trackSnapshot }),
     });
   },
 
@@ -281,6 +577,7 @@ export const aurixApi = {
     description?: string;
     isPublic?: boolean;
     isCollaborative?: boolean;
+    coverUrl?: string;
     trackIds?: string[];
   }) {
     return request<{ playlist: Playlist }>('/api/playlists', {
@@ -413,6 +710,13 @@ export const aurixApi = {
     });
   },
 
+  generateAiPlaylist(prompt: string) {
+    return request<AiPlaylistResult>('/api/ai/playlist', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    });
+  },
+
   submitReport(payload: {
     targetType: 'track' | 'jam_room' | 'jam_message' | 'user';
     targetId: string;
@@ -459,6 +763,7 @@ export const aurixApi = {
         message?: string;
       };
       supabaseConfigured?: boolean;
+      persistenceStatus?: PersistenceStatusInfo;
     }>('/api/admin/overview');
   },
 
@@ -473,6 +778,13 @@ export const aurixApi = {
     return request<{ user: UserProfile }>(`/api/admin/users/${encodeURIComponent(userId)}/suspend`, {
       method: 'POST',
       body: JSON.stringify({ suspend }),
+    });
+  },
+
+  adminResetUserPassword(userId: string, newPassword: string) {
+    return request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
     });
   },
 

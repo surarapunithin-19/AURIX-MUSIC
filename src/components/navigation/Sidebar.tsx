@@ -16,9 +16,9 @@ import {
 } from 'lucide-react';
 import { useAurixStore } from '../../store/useAurixStore';
 import type { NavSection } from '../../types/aurix';
-import { Artwork } from '../common/Artwork';
 import { AurixLogo } from '../common/AurixLogo';
 import { PWAInstallButton } from '../common/PWAInstallButton';
+import { UserAvatar } from '../common/UserAvatar';
 
 interface NavItem {
   id: NavSection;
@@ -52,7 +52,7 @@ const PILL_SPRING = {
 };
 
 export const Sidebar: React.FC = () => {
-  const { activeNav, setNav, user, notifications, setAuthModalOpen } = useAurixStore();
+  const { activeNav, setNav, authStatus, user, notifications, setAuthModalOpen } = useAurixStore();
   const unreadCount = notifications.filter((n) => !n.isRead).length;
 
   return (
@@ -154,12 +154,26 @@ export const Sidebar: React.FC = () => {
             onClick={() => setNav('profile')}
             className="glass-tap w-full flex items-center gap-2.5 p-2 rounded-2xl hover:bg-white/[0.06] transition-colors text-left"
           >
-            <Artwork src={user.avatarUrl} alt={user.displayName} className="w-8 h-8" rounded="full" />
+            <UserAvatar
+              avatarUrl={user.avatarUrl}
+              avatarId={user.avatarId}
+              avatarUpdatedAt={user.avatarUpdatedAt}
+              displayName={user.displayName}
+              username={user.username}
+              seed={user.id}
+              className="w-8 h-8"
+              textClassName="text-[11px]"
+            />
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-[#F5F5F5] truncate">{user.displayName}</p>
               <p className="text-[11px] text-[#7A7A7A] truncate">@{user.username}</p>
             </div>
           </button>
+        ) : authStatus === 'checking' ? (
+          <div
+            aria-label="Restoring session"
+            className="w-full h-10 rounded-full aurix-skeleton"
+          />
         ) : (
           <button
             type="button"

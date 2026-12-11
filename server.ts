@@ -6,136 +6,91 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
-import { generateAurixRecommendations } from './server/gemini.ts';
+import { generateAiPlaylistFromPrompt } from './server/aiPlaylist.ts';
+import {
+  explainTasteSuggestionsGemini,
+  generateAurixRecommendations,
+} from './server/gemini.ts';
 import { attachJamWebSocketServer, broadcastRoomState } from './server/jamSocket.ts';
+import { lookupTrackLyrics } from './server/lyrics.ts';
+import {
+  createAuthManager,
+  registerAuthRoutes,
+  type AuthedRequest,
+} from './server/authRoutes.ts';
+import { ensureFreshSignedAvatarUrl } from './server/avatarService.ts';
 import {
   evaluateAdminClaim,
-  hashSessionToken,
-  signSessionToken,
-  verifyInviteCode,
-  verifySessionTokenSignature,
+  resolveServerMode,
+  resolveSessionSecret,
+  resolveSubdirWithFallback,
 } from './server/security.ts';
-import { aurixDb, defaultPreferences, hashSecret, verifySecret, type StoredUser } from './server/store.ts';
+import { aurixDb, hashSecret, verifySecret, type StoredUser } from './server/store.ts';
 import {
-  deleteSessionFromSupabase,
-  deleteUserSessionsFromSupabase,
   isSupabaseConfigured,
   loadValidSessionsFromSupabase,
-  saveSessionToSupabase,
   searchSupabaseTracks,
 } from './server/supabaseSync.ts';
 import {
+  fetchIndustryTrendingFeed,
+  normalizeIndustryFilter,
+} from './server/industryTrending.ts';
+import {
   DISCOVER_GENRES,
+  enrichTracksWithItunesAlbumArt,
   fetchYouTubeDiscover,
   fetchYouTubeIndiaRegional,
   getYouTubeDiagnostic,
+  INDIAN_DIRECTORY_ARTISTS,
   isYouTubeConfigured,
-  REGIONAL_INDIA_LANGUAGES,
   REGIONAL_INDIA_TAGS,
   searchYouTubeMusic,
 } from './server/youtube.ts';
-import type { Track, UserProfile } from './src/types/aurix.ts';
-import { isFullLengthAudioTrack, parseLrcLyrics, rankTrackSearchMatches } from './src/utils/audioSync.ts';
+import type { HomeFeedResponse, Track } from './src/types/aurix.ts';
+import { rankAndFilterAudioFirstTracks } from './src/utils/audioMatching.ts';
+import {
+  isFullLengthAudioTrack,
+  isPlayableYouTubeTrack,
+  parseLrcLyrics,
+  rankTrackSearchMatches,
+} from './src/utils/audioSync.ts';
+import {
+  isExcludedRegionText,
+  isFourIndustryTrack,
+  matchesNotInterested,
+} from './src/utils/industryTrending.ts';
 import { mergeAndDedupeGlobalSearch } from './src/utils/searchMerge.ts';
+import {
+  buildTasteProfile,
+  isEarlySkip,
+  isQualifiedPlay,
+  selectMadeForYouTracks,
+} from './src/utils/tasteEngine.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
-const IS_COMPILED_SERVER = import.meta.url.endsWith('.js');
-const IS_PRODUCTION =
-  process.env.NODE_ENV === 'production' ||
-  Boolean(process.env.K_SERVICE) ||
-  Boolean(process.env.RENDER) ||
-  IS_COMPILED_SERVER;
-
-interface SessionRecord {
-  tokenHash: string;
-  userId: string;
-  expiresAt: number;
+const { isCompiledServer: IS_COMPILED_SERVER, isProduction: IS_PRODUCTION } = resolveServerMode({
+  nodeEnv: process.env.NODE_ENV,
+  importMetaUrl: import.meta.url,
+});
+const resolvedSessionSecret = resolveSessionSecret({
+  envSecret: process.env.SESSION_SECRET,
+  isProduction: IS_PRODUCTION,
+});
+if (resolvedSessionSecret.warning) {
+  console.warn(resolvedSessionSecret.warning);
 }
+const SESSION_SECRET = resolvedSessionSecret.secret;
 
-// Indexed by SHA-256(token) so raw bearer tokens are never stored in memory or DB
-const activeSessions = new Map<string, SessionRecord>();
-
-function issueSessionToken(userId: string): string {
-  const token = signSessionToken(userId, SESSION_SECRET);
-  const tokenHash = hashSessionToken(token);
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  activeSessions.set(tokenHash, {
-    tokenHash,
-    userId,
-    expiresAt,
-  });
-  void saveSessionToSupabase(tokenHash, userId, expiresAt).catch(() => {});
-  return token;
-}
-
-function revokeUserSessions(userId: string): void {
-  for (const [tokenHash, rec] of activeSessions.entries()) {
-    if (rec.userId === userId) {
-      activeSessions.delete(tokenHash);
-    }
-  }
-  void deleteUserSessionsFromSupabase(userId).catch(() => {});
-}
-
-interface AuthedRequest extends Request {
-  user?: StoredUser;
-}
-
-function resolveUserFromRequest(req: Request): StoredUser | undefined {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return undefined;
-  const token = header.slice('Bearer '.length).trim();
-  if (!token) return undefined;
-  const tokenHash = hashSessionToken(token);
-  const rec = activeSessions.get(tokenHash);
-  if (!rec || rec.expiresAt < Date.now()) {
-    if (rec) {
-      activeSessions.delete(tokenHash);
-      void deleteSessionFromSupabase(tokenHash).catch(() => {});
-    }
-    return undefined;
-  }
-  // Verify cryptographic signature when SESSION_SECRET is stable in current process
-  // (Sessions hydrated from Supabase across restarts with an ephemeral secret still match tokenHash + expiresAt)
-  const hasExplicitSecret = Boolean(process.env.SESSION_SECRET?.trim());
-  if (hasExplicitSecret && !verifySessionTokenSignature(token, rec.userId, SESSION_SECRET)) {
-    activeSessions.delete(tokenHash);
-    return undefined;
-  }
-  const user = aurixDb.state.users.find((u) => u.id === rec.userId && !u.isSuspended);
-  return user;
-}
-
-function attachOptionalAuth(req: AuthedRequest, _res: Response, next: NextFunction) {
-  req.user = resolveUserFromRequest(req);
-  next();
-}
-
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const user = resolveUserFromRequest(req);
-  if (!user) {
-    return res.status(401).json({ error: 'Authentication required.' });
-  }
-  req.user = user;
-  next();
-}
-
-function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
-  const user = resolveUserFromRequest(req);
-  if (!user) {
-    return res.status(401).json({ error: 'Authentication required.' });
-  }
-  if (!user.roles.includes('admin')) {
-    return res.status(403).json({ error: 'Administrator privileges required.' });
-  }
-  req.user = user;
-  next();
-}
+const allowedOrigins = getAllowedCorsOrigins();
+const auth = createAuthManager({
+  sessionSecret: SESSION_SECRET,
+  allowedOrigins,
+  isProduction: IS_PRODUCTION,
+});
+const { attachOptionalAuth, requireAuth, requireAdmin } = auth;
 
 // Lightweight sliding-window rate limiter with periodic cleanup
 const rateBuckets = new Map<string, number[]>();
@@ -200,28 +155,30 @@ function isSafeMediaUrl(url: string): boolean {
 }
 
 async function startServer() {
-  if (!process.env.INVITE_CODE?.trim()) {
-    console.warn(
-      '[AURIX] WARNING: INVITE_CODE is not set. Account registration is currently open without an invite code.'
-    );
-  }
   if (IS_PRODUCTION && !process.env.ADMIN_PASSCODE?.trim()) {
     console.warn(
       '[AURIX] WARNING: ADMIN_PASSCODE is not set in production. The /api/admin/claim endpoint is disabled.'
     );
   }
 
+  const persistenceStatus = aurixDb.getPersistenceStatus(IS_PRODUCTION);
+  if (persistenceStatus.warning) {
+    console.warn(`[AURIX] WARNING: ${persistenceStatus.warning}`);
+  }
+
   if (isSupabaseConfigured()) {
     const hydrated = await aurixDb.hydrateFromSupabase();
     const persistedSessions = await loadValidSessionsFromSupabase();
     for (const s of persistedSessions) {
-      activeSessions.set(s.tokenHash, s);
+      auth.activeSessions.set(s.tokenHash, s);
     }
     console.log(
-      `[AURIX] Supabase persistence ${hydrated ? 'connected' : 'fallback to local store'} (${persistedSessions.length} active sessions loaded).`
+      `[AURIX] Supabase persistence ${hydrated ? 'connected' : 'unavailable'} (${aurixDb.state.users.length} accounts, ${persistedSessions.length} active sessions loaded).`
     );
-  } else {
-    console.log('[AURIX] Using local .aurix-data store (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for cloud persistence).');
+  } else if (!IS_PRODUCTION) {
+    console.log(
+      `[AURIX] Local dev store active (${aurixDb.state.users.length} accounts, ${auth.activeSessions.size} sessions). Set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for cloud persistence.`
+    );
   }
 
   const app = express();
@@ -229,17 +186,19 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   // Explicit origin-matched CORS only for configured APP_URL / CORS_ORIGIN (never wildcard *)
-  const allowedOrigins = getAllowedCorsOrigins();
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
       }
+    } else if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+      return res.status(204).end();
     }
     next();
   });
@@ -252,8 +211,17 @@ async function startServer() {
     next();
   });
 
+  const publicDir = resolveSubdirWithFallback({
+    serverDir: SERVER_DIR,
+    cwd: process.cwd(),
+    isCompiledServer: IS_COMPILED_SERVER,
+    subdir: 'public',
+    checkFile: 'manifest.webmanifest',
+    exists: fs.existsSync,
+  });
+
   // Serve static audio and icons with Range support for instant HTML5 Audio seeking
-  app.use(express.static(path.resolve('public'), { acceptRanges: true }));
+  app.use(express.static(publicDir, { acceptRanges: true }));
 
   // ------------------------------------------------------------------
   // 1. HEALTH & CATALOG BOOTSTRAP
@@ -262,43 +230,43 @@ async function startServer() {
     res.json({ status: 'ok', timestamp: Date.now(), youtubeStatus: getYouTubeDiagnostic() });
   });
 
-  app.get('/api/catalog', attachOptionalAuth, (req: AuthedRequest, res) => {
+  app.get('/api/catalog', attachOptionalAuth, async (req: AuthedRequest, res) => {
     const state = aurixDb.state;
     const userId = req.user?.id;
+    if (req.user) {
+      await ensureFreshSignedAvatarUrl(req.user);
+    }
     const approvedTracks = state.tracks.filter(
       (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
     );
     const visiblePlaylists = state.playlists.filter((p) => p.isPublic || (userId && p.ownerId === userId));
     const activeRooms = state.jamRooms.filter((r) => r.isActive && (r.isPublic || (userId && r.hostId === userId)));
 
-    const friends = userId
+    const friendUsers = userId
       ? state.friendships
           .filter((f) => f.userA === userId || f.userB === userId)
           .map((f) => (f.userA === userId ? f.userB : f.userA))
           .map((fid) => state.users.find((u) => u.id === fid))
           .filter((u): u is StoredUser => Boolean(u))
-          .map((u) => ({
-            id: u.id,
-            username: u.username,
-            displayName: u.displayName,
-            avatarUrl: u.avatarUrl,
-            isOnline: u.preferences.appearOnline ? u.isOnline : false,
-            currentTrackId:
-              u.preferences.showListeningActivity !== 'nobody' ? u.currentTrackId : null,
-          }))
-      : state.users.slice(0, 3).map((u) => ({
-          id: u.id,
-          username: u.username,
-          displayName: u.displayName,
-          avatarUrl: u.avatarUrl,
-          isOnline: u.preferences.appearOnline ? u.isOnline : false,
-          currentTrackId:
-            u.preferences.showListeningActivity === 'everyone' || u.id === 'usr-kaito'
-              ? u.currentTrackId
-              : null,
-        }));
+      : [];
+
+    for (const fu of friendUsers) {
+      if (fu.avatarStoragePath) {
+        await ensureFreshSignedAvatarUrl(fu);
+      }
+    }
+
+    const friends = friendUsers.map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      avatarUrl: aurixDb.sanitizeUser(u).avatarUrl,
+      isOnline: u.preferences.appearOnline ? u.isOnline : false,
+      currentTrackId: u.preferences.showListeningActivity !== 'nobody' ? u.currentTrackId : null,
+    }));
 
     res.json({
+      currentUser: req.user ? aurixDb.sanitizeUser(req.user) : null,
       tracks: approvedTracks,
       albums: state.albums,
       artists: state.artists,
@@ -309,7 +277,7 @@ async function startServer() {
       likedPlaylists: userId ? state.likedPlaylists[userId] ?? [] : [],
       follows: userId ? state.follows[userId] ?? [] : [],
       listeningHistory: userId
-        ? state.listeningHistory.filter((h) => h.userId === userId).slice(0, 40)
+        ? state.listeningHistory.filter((h) => h.userId === userId).slice(0, 60)
         : [],
       notifications: userId
         ? state.notifications.filter((n) => n.userId === userId).slice(0, 30)
@@ -319,8 +287,8 @@ async function startServer() {
         : [],
       adminClaimed: Boolean(process.env.ADMIN_PASSCODE?.trim() || state.adminPasscodeHash),
       adminClaimEnabled: Boolean(process.env.ADMIN_PASSCODE?.trim()) || !IS_PRODUCTION,
-      inviteCodeRequired: Boolean(process.env.INVITE_CODE?.trim()),
       supabaseConfigured: isSupabaseConfigured(),
+      persistenceStatus: aurixDb.getPersistenceStatus(IS_PRODUCTION),
       youtubeConfigured: isYouTubeConfigured(),
     });
   });
@@ -328,172 +296,7 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 2. AUTHENTICATION & ACCOUNT MANAGEMENT
   // ------------------------------------------------------------------
-  const registerSchema = z.object({
-    email: z.string().email().max(120),
-    username: z
-      .string()
-      .min(3)
-      .max(24)
-      .regex(/^[a-zA-Z0-9_]+$/),
-    displayName: z.string().min(2).max(48),
-    password: z.string().min(6).max(128),
-    accountType: z.enum(['listener', 'artist']).optional(),
-    inviteCode: z.string().max(128).optional(),
-  });
-
-  app.post('/api/auth/register', rateLimit(10, 60_000), (req, res) => {
-    const parsed = registerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: 'Please complete all fields with a valid email, username, and password (6+ chars).' });
-    }
-    const inviteCheck = verifyInviteCode(parsed.data.inviteCode, process.env.INVITE_CODE);
-    if (!inviteCheck.ok) {
-      return res.status(403).json({ error: inviteCheck.error || 'Invalid invite code.' });
-    }
-    const { email, username, displayName, password, accountType } = parsed.data;
-    const normalizedEmail = email.toLowerCase();
-    const normalizedUsername = username.toLowerCase();
-
-    if (aurixDb.state.users.some((u) => u.email === normalizedEmail)) {
-      return res.status(409).json({ error: 'An account with this email already exists.' });
-    }
-    if (aurixDb.state.users.some((u) => u.username === normalizedUsername)) {
-      return res.status(409).json({ error: 'This username is already taken.' });
-    }
-
-    const userId = `usr-${crypto.randomUUID().slice(0, 8)}`;
-    const roles: UserProfile['roles'] = accountType === 'artist' ? ['listener', 'artist'] : ['listener'];
-    const newUser: StoredUser = {
-      id: userId,
-      email: normalizedEmail,
-      username: normalizedUsername,
-      displayName: displayName.trim(),
-      avatarUrl: '/src/assets/images/album_nocturne_glass_1796450253769.jpg',
-      bio: '',
-      favouriteGenres: ['Ambient', 'Minimal Electronic'],
-      roles,
-      isSuspended: false,
-      isOnline: true,
-      currentTrackId: null,
-      preferences: defaultPreferences(),
-      passwordHash: hashSecret(password),
-      createdAt: new Date().toISOString(),
-    };
-    aurixDb.state.users.push(newUser);
-
-    if (accountType === 'artist') {
-      aurixDb.state.artists.push({
-        id: `art-${crypto.randomUUID().slice(0, 8)}`,
-        name: displayName.trim(),
-        slug: normalizedUsername,
-        avatarUrl: newUser.avatarUrl,
-        bio: 'Independent artist on AURIX.',
-        verified: false,
-        region: 'Global',
-        genres: ['Ambient'],
-        followerCount: 0,
-        monthlyListeners: 0,
-        ownerUserId: userId,
-      });
-    }
-
-    aurixDb.addNotification(
-      userId,
-      'security',
-      'Welcome to AURIX',
-      'Your account is active. Verify your privacy preferences anytime in Settings.'
-    );
-    aurixDb.save();
-
-    const token = issueSessionToken(userId);
-    res.status(201).json({ token, user: aurixDb.sanitizeUser(newUser) });
-  });
-
-  const loginSchema = z.object({
-    email: z.string().email(),
-    password: z.string().min(1),
-  });
-
-  app.post('/api/auth/login', rateLimit(15, 60_000), (req, res) => {
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: 'Enter a valid email and password.' });
-    }
-    const user = aurixDb.state.users.find((u) => u.email === parsed.data.email.toLowerCase());
-    if (!user || !verifySecret(parsed.data.password, user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
-    if (user.isSuspended) {
-      return res.status(403).json({ error: 'This account has been suspended by moderation.' });
-    }
-    user.isOnline = true;
-    aurixDb.save();
-    const token = issueSessionToken(user.id);
-    res.json({ token, user: aurixDb.sanitizeUser(user) });
-  });
-
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-    const header = req.headers.authorization;
-    if (header?.startsWith('Bearer ')) {
-      const tokenHash = hashSessionToken(header.slice('Bearer '.length).trim());
-      activeSessions.delete(tokenHash);
-      void deleteSessionFromSupabase(tokenHash).catch(() => {});
-    }
-    if (req.user) {
-      req.user.isOnline = false;
-      aurixDb.save();
-    }
-    res.json({ ok: true });
-  });
-
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: aurixDb.sanitizeUser(req.user!) });
-  });
-
-  app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
-    const schema = z.object({
-      displayName: z.string().min(2).max(48).optional(),
-      bio: z.string().max(240).optional(),
-      favouriteGenres: z.array(z.string().max(32)).max(8).optional(),
-      preferences: z
-        .object({
-          showListeningActivity: z.enum(['everyone', 'friends', 'nobody']).optional(),
-          allowFriendRequests: z.enum(['everyone', 'nobody']).optional(),
-          allowJamInvites: z.enum(['everyone', 'friends', 'nobody']).optional(),
-          publicPlaylistsDefault: z.boolean().optional(),
-          appearOnline: z.boolean().optional(),
-          notifyFriendRequests: z.boolean().optional(),
-          notifyJamInvites: z.boolean().optional(),
-          notifyArtistReleases: z.boolean().optional(),
-        })
-        .optional(),
-    });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: 'Invalid profile fields.' });
-
-    const user = req.user!;
-    if (parsed.data.displayName) user.displayName = parsed.data.displayName.trim();
-    if (parsed.data.bio !== undefined) user.bio = parsed.data.bio.trim();
-    if (parsed.data.favouriteGenres) user.favouriteGenres = parsed.data.favouriteGenres;
-    if (parsed.data.preferences) {
-      user.preferences = { ...user.preferences, ...parsed.data.preferences };
-    }
-    aurixDb.save();
-    res.json({ user: aurixDb.sanitizeUser(user) });
-  });
-
-  app.delete('/api/account', requireAuth, (req: AuthedRequest, res) => {
-    const uid = req.user!.id;
-    revokeUserSessions(uid);
-    aurixDb.state.users = aurixDb.state.users.filter((u) => u.id !== uid);
-    aurixDb.state.playlists = aurixDb.state.playlists.filter((p) => p.ownerId !== uid);
-    delete aurixDb.state.favourites[uid];
-    delete aurixDb.state.follows[uid];
-    aurixDb.state.listeningHistory = aurixDb.state.listeningHistory.filter((h) => h.userId !== uid);
-    aurixDb.state.notifications = aurixDb.state.notifications.filter((n) => n.userId !== uid);
-    aurixDb.save();
-    res.json({ ok: true });
-  });
+  registerAuthRoutes(app, auth);
 
   // ------------------------------------------------------------------
   // 3. YOUTUBE DATA API v3 STREAMING & SUPABASE SEARCH + SYNCED LYRICS
@@ -516,14 +319,18 @@ async function startServer() {
       limit: 18,
     });
     const ranked = rankTrackSearchMatches(ytRes.tracks, term);
-    const fullLengthOnly = (ranked.length > 0 ? ranked : ytRes.tracks).filter((t) =>
-      isFullLengthAudioTrack(t)
+    const audioFirst = rankAndFilterAudioFirstTracks(
+      (ranked.length > 0 ? ranked : ytRes.tracks).filter((t) => isFullLengthAudioTrack(t))
     );
+    const enriched = await enrichTracksWithItunesAlbumArt(audioFirst, 8);
+    if (enriched.length > 0 && aurixDb.ensureTracksCached(enriched) > 0) {
+      aurixDb.save();
+    }
     if (!ytRes.error) {
       res.setHeader('Cache-Control', 'private, max-age=120');
     }
     res.json({
-      tracks: fullLengthOnly,
+      tracks: enriched,
       youtubeConfigured,
       source: 'youtube',
       youtubeError: ytRes.error ?? null,
@@ -569,12 +376,18 @@ async function startServer() {
       youtubeAlbums: youtubeResult.albums,
     });
 
+    const audioFirstSongs = rankAndFilterAudioFirstTracks(merged.songs);
+    const enrichedSongs = await enrichTracksWithItunesAlbumArt(audioFirstSongs, 10);
+    if (enrichedSongs.length > 0 && aurixDb.ensureTracksCached(enrichedSongs) > 0) {
+      aurixDb.save();
+    }
+
     if (!youtubeResult.error) {
       res.setHeader('Cache-Control', 'private, max-age=120');
     }
     res.json({
       query: term,
-      songs: merged.songs,
+      songs: enrichedSongs,
       artists: merged.artists,
       albums: merged.albums,
       supabaseConfigured,
@@ -596,14 +409,11 @@ async function startServer() {
   app.get('/api/explore/regional-india', rateLimit(45, 60_000), async (req, res) => {
     const youtubeConfigured = isYouTubeConfigured();
     const rawTag = String(req.query.tag || 'indian').trim().toLowerCase().slice(0, 32);
-    const rawLang = String(req.query.language || 'all').trim().toLowerCase().slice(0, 24);
     const validTagIds = new Set<string>(REGIONAL_INDIA_TAGS.map((t) => t.id));
-    const validLangIds = new Set<string>(REGIONAL_INDIA_LANGUAGES.map((l) => l.id));
     const tag = validTagIds.has(rawTag) ? rawTag : 'indian';
-    const language = validLangIds.has(rawLang) ? rawLang : 'all';
     const limit = Math.max(4, Math.min(Number(req.query.limit) || 16, 24));
 
-    const ytRes = await fetchYouTubeIndiaRegional({ tag, language, limit });
+    const ytRes = await fetchYouTubeIndiaRegional({ tag, limit });
     const tracks = ytRes.tracks.filter((t) => isFullLengthAudioTrack(t)).slice(0, limit);
     if (!ytRes.error) {
       res.setHeader('Cache-Control', 'private, max-age=180');
@@ -611,9 +421,7 @@ async function startServer() {
     res.json({
       tracks,
       tag,
-      language,
       tags: REGIONAL_INDIA_TAGS,
-      languages: REGIONAL_INDIA_LANGUAGES,
       youtubeConfigured,
       youtubeError: ytRes.error ?? null,
     });
@@ -645,29 +453,35 @@ async function startServer() {
     const region = String(req.query.region || 'all').trim().toLowerCase().slice(0, 32);
     const limit = Math.max(6, Math.min(Number(req.query.limit) || 32, 48));
 
+    const directoryMap = new Map<string, (typeof aurixDb.state.artists)[number]>();
+    for (const a of [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS]) {
+      if (isExcludedRegionText(`${a.name} ${a.bio} ${(a.genres || []).join(' ')}`)) continue;
+      if (!directoryMap.has(a.id)) directoryMap.set(a.id, a);
+    }
+
     const qLower = q.toLowerCase();
-    const localMatches = aurixDb.state.artists.filter((a) => {
-      const langs = (a.languages || []).map((l) => l.toLowerCase());
+    const localMatches = Array.from(directoryMap.values()).filter((a) => {
+      const inds = (a.industries || []).map((i) => i.toLowerCase());
       const regionOk =
         region === 'all' ||
         region === 'trending' ||
         (region === 'india'
           ? a.region.toLowerCase().includes('india') ||
-            langs.length > 0 ||
+            inds.length > 0 ||
             a.genres.some((g) =>
-              /indian|hindi|telugu|tamil|malayalam|punjabi|marathi|bengali|kannada|gujarati|odia|assamese|kashmiri|urdu|sufi|raga|carnatic|bollywood|tollywood|kollywood/i.test(
+              /indian|tollywood|bollywood|kollywood|sandalwood|telugu|hindi|tamil|kannada|sufi|raga|carnatic|hindustani/i.test(
                 g
               )
             )
           : a.region.toLowerCase().includes(region) ||
-            langs.some((l) => l.includes(region)) ||
+            inds.some((i) => i.includes(region)) ||
             a.genres.some((g) => g.toLowerCase().includes(region)));
       if (!regionOk) return false;
       if (!qLower) return true;
       return (
         a.name.toLowerCase().includes(qLower) ||
         a.region.toLowerCase().includes(qLower) ||
-        langs.some((l) => l.includes(qLower)) ||
+        inds.some((i) => i.includes(qLower)) ||
         a.bio.toLowerCase().includes(qLower) ||
         a.genres.some((g) => g.toLowerCase().includes(qLower))
       );
@@ -679,6 +493,7 @@ async function startServer() {
 
     const mergedMap = new Map<string, (typeof localMatches)[number]>();
     for (const a of [...localMatches, ...ytRes.artists]) {
+      if (isExcludedRegionText(`${a.name} ${a.bio} ${(a.genres || []).join(' ')}`)) continue;
       if (!mergedMap.has(a.id)) {
         mergedMap.set(a.id, a);
       }
@@ -710,19 +525,28 @@ async function startServer() {
     }
 
     if (artistId.startsWith('yt-art-')) {
-      const matchedArtist = aurixDb.state.artists.find((a) => a.id === artistId);
+      const matchedArtist =
+        aurixDb.state.artists.find((a) => a.id === artistId) ||
+        INDIAN_DIRECTORY_ARTISTS.find((a) => a.id === artistId);
       const artistName = String(
         req.query.name || matchedArtist?.name || artistId.replace(/^yt-art-/, '').replace(/-/g, ' ')
       ).trim();
-      const ytRes = await searchYouTubeMusic(`${artistName} official songs`, {
+      const ytRes = await searchYouTubeMusic(`${artistName} official audio`, {
         regionCode: 'IN',
         regionLabel: 'India',
-        language: matchedArtist?.languages?.[0],
+        industry: matchedArtist?.industries?.[0],
         genre: matchedArtist?.genres?.[0],
         limit: 20,
       });
+      const audioPlayable = rankAndFilterAudioFirstTracks(
+        ytRes.tracks.filter((t) => isFullLengthAudioTrack(t))
+      );
+      const enriched = await enrichTracksWithItunesAlbumArt(audioPlayable, 10);
+      if (enriched.length > 0 && aurixDb.ensureTracksCached(enriched) > 0) {
+        aurixDb.save();
+      }
       return res.json({
-        tracks: ytRes.tracks.filter((t) => isFullLengthAudioTrack(t)),
+        tracks: enriched,
         youtubeError: ytRes.error ?? null,
       });
     }
@@ -730,117 +554,361 @@ async function startServer() {
     return res.json({ tracks: localTracks, youtubeError: null });
   });
 
-  app.get('/api/lyrics/:trackId', async (req, res) => {
-    const trackId = String(req.params.trackId);
-    const local = aurixDb.state.lyrics[trackId];
-    if (local) {
-      return res.json({ available: true, lyrics: local });
-    }
+  app.get('/api/lyrics/:trackId', rateLimit(60, 60_000), async (req, res) => {
+    const trackId = String(req.params.trackId || '').trim().slice(0, 120);
+    const trackMeta = aurixDb.state.tracks.find((t) => t.id === trackId);
+    const title = String(req.query.title || trackMeta?.title || '').trim().slice(0, 120);
+    const artist = String(req.query.artist || trackMeta?.artistName || '').trim().slice(0, 120);
 
-    // Attempt free LRCLIB lookup when artist & title are provided (never fabricates lyrics)
-    const title = String(req.query.title || '').trim().slice(0, 100);
-    const artist = String(req.query.artist || '').trim().slice(0, 100);
-    let lrclibFailed = false;
-    if (title && artist) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
-      try {
-        const url = new URL('https://lrclib.net/api/get');
-        url.searchParams.set('track_name', title);
-        url.searchParams.set('artist_name', artist);
-        const resp = await fetch(url.toString(), {
-          signal: controller.signal,
-          headers: { 'User-Agent': 'AURIX/1.0 (https://aurix.audio)' },
-        });
-
-        if (resp.ok) {
-          const payload = (await resp.json()) as {
-            syncedLyrics?: string;
-            plainLyrics?: string;
-          };
-          if (payload.syncedLyrics) {
-            const lines = parseLrcLyrics(payload.syncedLyrics);
-            if (lines.length > 0) {
-              return res.json({
-                available: true,
-                lyrics: {
-                  trackId,
-                  provider: 'LRCLIB Synced Lyrics',
-                  isSynced: true,
-                  lrcContent: payload.syncedLyrics,
-                  lines,
-                },
-              });
-            }
-          }
-          if (payload.plainLyrics) {
-            const plainLines = payload.plainLyrics
-              .split(/\r?\n/)
-              .map((text) => text.trim())
-              .filter(Boolean)
-              .map((text, idx) => ({ timeSeconds: idx * 4, text }));
-            return res.json({
-              available: true,
-              lyrics: {
-                trackId,
-                provider: 'LRCLIB Plain Lyrics',
-                isSynced: false,
-                lrcContent: payload.plainLyrics,
-                lines: plainLines,
-              },
-            });
-          }
-        } else if (resp.status >= 500 || resp.status === 429) {
-          lrclibFailed = true;
-        }
-      } catch {
-        lrclibFailed = true;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    return res.json({
-      available: false,
-      message: lrclibFailed
-        ? 'Lyrics provider is temporarily unavailable. Playback continues normally.'
-        : 'Synchronized lyrics are unavailable for this track.',
+    const result = await lookupTrackLyrics({
+      trackId,
+      title,
+      artist,
+      localLyrics: aurixDb.state.lyrics[trackId],
     });
+    if (result.available) {
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+    }
+    return res.json(result);
   });
 
   // ------------------------------------------------------------------
-  // 4. PLAYBACK TRACKING, FAVOURITES, FOLLOWS & PLAYLISTS
+  // 4. PERSONALIZED HOME FEED, PLAYBACK TELEMETRY, TASTE & PLAYLISTS
   // ------------------------------------------------------------------
-  app.post('/api/tracks/:trackId/play', attachOptionalAuth, (req: AuthedRequest, res) => {
-    const track = aurixDb.state.tracks.find((t) => t.id === req.params.trackId);
-    if (track) {
-      track.playCount += 1;
+  const homeFeedCache = new Map<string, { expiresAt: number; payload: HomeFeedResponse }>();
+  const HOME_FEED_TTL_MS = 1000 * 60 * 30;
+  const invalidateHomeFeedForUser = (uid?: string) => {
+    for (const key of homeFeedCache.keys()) {
+      if (!uid || key.startsWith(`${uid}:`)) {
+        homeFeedCache.delete(key);
+      }
     }
+  };
+
+  const parseMultiParam = (val: unknown, max = 50): string[] => {
+    if (Array.isArray(val)) {
+      return val.map((v) => String(v).trim()).filter(Boolean).slice(0, max);
+    }
+    if (typeof val === 'string' && val.trim()) {
+      return val
+        .split(',')
+        .map((v) => v.trim())
+        .filter(Boolean)
+        .slice(0, max);
+    }
+    return [];
+  };
+
+  app.get('/api/home/feed', attachOptionalAuth, rateLimit(45, 60_000), async (req: AuthedRequest, res) => {
+    const uid = req.user?.id || 'guest';
+    const industry = normalizeIndustryFilter(
+      req.query.industry ? String(req.query.industry) : 'all'
+    );
+    const rawArtists = parseMultiParam(req.query.artists, 8);
+    const queryNotTracks = parseMultiParam(req.query.notInterestedTrack, 100);
+    const queryNotArtists = parseMultiParam(req.query.notInterestedArtist, 60);
+
+    const preferredArtists =
+      rawArtists.length > 0 ? rawArtists : req.user?.preferredArtists ?? [];
+    const notInterestedTrackIds = Array.from(
+      new Set([...(req.user?.notInterestedTrackIds ?? []), ...queryNotTracks])
+    );
+    const notInterestedArtists = Array.from(
+      new Set([...(req.user?.notInterestedArtists ?? []), ...queryNotArtists])
+    );
+
+    const userHistory = req.user
+      ? aurixDb.state.listeningHistory.filter((h) => h.userId === req.user!.id)
+      : [];
+    const likedTrackIds = req.user ? aurixDb.state.favourites[req.user.id] ?? [] : [];
+    const playlistTrackIds = req.user
+      ? aurixDb.state.playlists
+          .filter((p) => p.ownerId === req.user!.id)
+          .flatMap((p) => p.trackIds)
+      : [];
+
+    const tasteProfile = buildTasteProfile({
+      history: userHistory,
+      likedTrackIds,
+      playlistTrackIds,
+      catalogTracks: aurixDb.state.tracks,
+      preferredArtists,
+    });
+
+    const sig = [
+      industry,
+      preferredArtists.join('|'),
+      tasteProfile.topArtists.slice(0, 3).join('|'),
+      tasteProfile.topIndustries.slice(0, 3).join('|'),
+      notInterestedTrackIds.slice(0, 12).join('|'),
+      notInterestedArtists.slice(0, 12).join('|'),
+      String(tasteProfile.qualifiedPlays),
+      String(likedTrackIds.length),
+    ].join('::');
+    const cacheKey = `${uid}:${sig}`;
+
+    const cached = homeFeedCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.payload);
+    }
+
+    const trendingRes = await fetchIndustryTrendingFeed(industry, {
+      cachedCatalog: aurixDb.state.tracks,
+      userTopArtists: tasteProfile.topArtists,
+      getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      onMatchedVideo: (title, artist, track) => {
+        if (aurixDb.saveCachedVideoMatch(title, artist, track)) {
+          aurixDb.save();
+        }
+      },
+      onResolvedTracks: (resolved) => {
+        if (aurixDb.ensureTracksCached(resolved) > 0) {
+          aurixDb.save();
+        }
+      },
+    });
+
+    const trendingIndia = trendingRes.tracks
+      .filter((t) => !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists))
+      .slice(0, 20);
+
+    let madeForYou: HomeFeedResponse['madeForYou'] = [];
+    const hasSeededTaste = tasteProfile.hasHistory || preferredArtists.length > 0;
+
+    if (hasSeededTaste) {
+      const candidateMap = new Map<string, Track>();
+      for (const t of [...aurixDb.state.tracks, ...trendingRes.tracks]) {
+        if (
+          isFourIndustryTrack(t) &&
+          !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists) &&
+          !candidateMap.has(t.id)
+        ) {
+          candidateMap.set(t.id, t);
+        }
+      }
+
+      // Sparingly enrich from YouTube only if cached 4-industry tracks lack coverage for top artist
+      const topQueries: string[] = [];
+      for (const art of tasteProfile.topArtists.slice(0, 2)) {
+        if (isExcludedRegionText(art)) continue;
+        const cachedMatches = Array.from(candidateMap.values()).filter(
+          (t) =>
+            t.artistName.toLowerCase().includes(art.toLowerCase()) &&
+            !tasteProfile.recentlyPlayedIds24h.includes(t.id)
+        );
+        if (cachedMatches.length < 3) {
+          topQueries.push(`${art} official audio`);
+        }
+      }
+
+      if (isYouTubeConfigured() && topQueries.length > 0) {
+        let fetchedAdded = 0;
+        for (const q of topQueries.slice(0, 2)) {
+          const ytRes = await searchYouTubeMusic(q, {
+            regionCode: 'IN',
+            regionLabel: 'India',
+            industry: tasteProfile.topIndustries[0],
+            limit: 8,
+          });
+          const valid = ytRes.tracks.filter(
+            (t) =>
+              isFourIndustryTrack(t) &&
+              !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists)
+          );
+          for (const t of valid) {
+            if (!candidateMap.has(t.id)) candidateMap.set(t.id, t);
+          }
+          fetchedAdded += aurixDb.ensureTracksCached(valid);
+        }
+        if (fetchedAdded > 0) {
+          aurixDb.save();
+        }
+      }
+
+      const rawSuggestions = selectMadeForYouTracks({
+        candidatePool: Array.from(candidateMap.values()),
+        tasteProfile,
+        excludedTrackIds: notInterestedTrackIds,
+        notInterestedArtists,
+        targetCount: 12,
+      });
+
+      madeForYou = await explainTasteSuggestionsGemini({
+        topArtists: tasteProfile.topArtists,
+        topIndustries: tasteProfile.topIndustries,
+        suggestions: rawSuggestions,
+      });
+    }
+
+    const payload: HomeFeedResponse = {
+      madeForYou,
+      trendingIndia,
+      trendingIndustry: trendingRes.industry,
+      trendingCachedAt: trendingRes.cachedAt,
+      topArtists: tasteProfile.topArtistsByPlays.slice(0, 8),
+      tasteProfile,
+      hasHistory: tasteProfile.hasHistory,
+      youtubeConfigured: isYouTubeConfigured(),
+      youtubeError: trendingRes.error ?? null,
+    };
+
+    homeFeedCache.set(cacheKey, {
+      expiresAt: Date.now() + HOME_FEED_TTL_MS,
+      payload,
+    });
+    return res.json(payload);
+  });
+
+  app.post('/api/taste/preferences', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      preferredArtists: z.array(z.string().min(1).max(80)).max(12),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Select valid artists.' });
+    }
+    const user = req.user!;
+    delete (user as unknown as Record<string, unknown>).preferredLanguages;
+    user.preferredArtists = parsed.data.preferredArtists;
+    user.tasteOnboardingCompleted = true;
+    invalidateHomeFeedForUser(user.id);
+    await aurixDb.persistUser(user);
+    return res.json({ user: aurixDb.sanitizeUser(user) });
+  });
+
+  app.post('/api/taste/not-interested', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      kind: z.enum(['track', 'artist']),
+      trackId: z.string().min(1).max(120).optional(),
+      artistName: z.string().min(1).max(120).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid Not Interested request.' });
+    }
+    const user = req.user!;
+    if (parsed.data.kind === 'track' && parsed.data.trackId) {
+      const existing = new Set(user.notInterestedTrackIds ?? []);
+      existing.add(parsed.data.trackId.trim());
+      user.notInterestedTrackIds = Array.from(existing).slice(-200);
+    } else if (parsed.data.kind === 'artist' && parsed.data.artistName) {
+      const existing = new Set(user.notInterestedArtists ?? []);
+      existing.add(parsed.data.artistName.trim());
+      user.notInterestedArtists = Array.from(existing).slice(-100);
+    } else {
+      return res.status(400).json({ error: 'Missing track or artist identifier.' });
+    }
+    invalidateHomeFeedForUser(user.id);
+    await aurixDb.persistUser(user);
+    return res.json({ user: aurixDb.sanitizeUser(user) });
+  });
+
+  app.delete('/api/taste/not-interested', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const kind = String(req.query.kind || '').trim();
+    const value = String(req.query.value || '').trim();
+    if (!kind || !value) {
+      user.notInterestedTrackIds = [];
+      user.notInterestedArtists = [];
+    } else if (kind === 'track') {
+      user.notInterestedTrackIds = (user.notInterestedTrackIds ?? []).filter((id) => id !== value);
+    } else if (kind === 'artist') {
+      user.notInterestedArtists = (user.notInterestedArtists ?? []).filter(
+        (a) => a.toLowerCase() !== value.toLowerCase()
+      );
+    }
+    invalidateHomeFeedForUser(user.id);
+    await aurixDb.persistUser(user);
+    return res.json({ user: aurixDb.sanitizeUser(user) });
+  });
+
+  app.delete('/api/history', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    aurixDb.state.listeningHistory = aurixDb.state.listeningHistory.filter(
+      (h) => h.userId !== uid
+    );
+    req.user!.currentTrackId = null;
+    invalidateHomeFeedForUser(uid);
+    aurixDb.save();
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/tracks/:trackId/play', attachOptionalAuth, (req: AuthedRequest, res) => {
+    const trackId = String(req.params.trackId || '').trim().slice(0, 120);
+    if (!trackId) return res.status(400).json({ error: 'Track ID required.' });
+
+    const candidateSnapshot = req.body?.trackSnapshot as Track | undefined;
+    if (candidateSnapshot && isPlayableYouTubeTrack(candidateSnapshot)) {
+      aurixDb.ensureTracksCached([candidateSnapshot]);
+    }
+
+    const track = aurixDb.state.tracks.find((t) => t.id === trackId) || candidateSnapshot;
+    const progressSeconds = Math.max(0, Number(req.body?.progressSeconds || 0));
+    const durationSeconds = Math.max(
+      0,
+      Number(req.body?.durationSeconds || track?.durationSeconds || 0)
+    );
+    const skipped = Boolean(req.body?.skipped);
+    const eventTypeRaw = String(req.body?.eventType || '');
+    const eventType: 'play' | 'repeat' | 'like' | 'playlist_add' | 'skip' =
+      eventTypeRaw === 'repeat' ||
+      eventTypeRaw === 'like' ||
+      eventTypeRaw === 'playlist_add' ||
+      eventTypeRaw === 'skip'
+        ? eventTypeRaw
+        : skipped
+          ? 'skip'
+          : 'play';
+
+    const qualified =
+      eventType === 'repeat' ||
+      eventType === 'like' ||
+      eventType === 'playlist_add' ||
+      isQualifiedPlay(progressSeconds, durationSeconds);
+    const earlySkip = eventType === 'skip' || isEarlySkip(progressSeconds, skipped);
+
+    const dbTrack = aurixDb.state.tracks.find((t) => t.id === trackId);
+    if (dbTrack && qualified && !earlySkip) {
+      dbTrack.playCount += 1;
+    }
+
     if (req.user) {
-      req.user.currentTrackId = String(req.params.trackId);
+      req.user.currentTrackId = trackId;
       aurixDb.state.listeningHistory.unshift({
         id: `hist-${crypto.randomUUID().slice(0, 8)}`,
         userId: req.user.id,
-        trackId: String(req.params.trackId),
-        progressSeconds: Number(req.body?.progressSeconds || 0),
-        skipped: Boolean(req.body?.skipped),
+        trackId,
+        progressSeconds,
+        durationSeconds,
+        eventType,
+        qualified,
+        skipped: earlySkip,
         playedAt: new Date().toISOString(),
+        trackSnapshot: track && isPlayableYouTubeTrack(track) ? track : undefined,
       });
-      if (aurixDb.state.listeningHistory.length > 400) {
-        aurixDb.state.listeningHistory.length = 400;
+      if (aurixDb.state.listeningHistory.length > 500) {
+        aurixDb.state.listeningHistory.length = 500;
+      }
+      if (qualified || earlySkip) {
+        invalidateHomeFeedForUser(req.user.id);
       }
     }
     aurixDb.save();
-    res.json({ ok: true });
+    res.json({ ok: true, qualified, earlySkip });
   });
 
   app.post('/api/favourites/toggle', requireAuth, (req: AuthedRequest, res) => {
     const trackId = String(req.body?.trackId || '');
     if (!trackId) return res.status(400).json({ error: 'Track ID required.' });
+    const snapshot = req.body?.trackSnapshot as Track | undefined;
+    if (snapshot && isPlayableYouTubeTrack(snapshot)) {
+      aurixDb.ensureTracksCached([snapshot]);
+    }
     const uid = req.user!.id;
     const list = aurixDb.state.favourites[uid] ?? [];
     const exists = list.includes(trackId);
     aurixDb.state.favourites[uid] = exists ? list.filter((id) => id !== trackId) : [trackId, ...list];
+    invalidateHomeFeedForUser(uid);
     aurixDb.save();
     res.json({ favourites: aurixDb.state.favourites[uid], liked: !exists });
   });
@@ -878,7 +946,7 @@ async function startServer() {
     const cover =
       parsed.data.coverUrl && isSafeMediaUrl(parsed.data.coverUrl)
         ? parsed.data.coverUrl
-        : '/src/assets/images/album_nocturne_glass_1796450253769.jpg';
+        : '';
 
     const playlist = {
       id: `pl-${crypto.randomUUID().slice(0, 8)}`,
@@ -895,6 +963,7 @@ async function startServer() {
       updatedAt: now,
     };
     aurixDb.state.playlists.unshift(playlist);
+    invalidateHomeFeedForUser(req.user!.id);
     aurixDb.save();
     res.status(201).json({ playlist });
   });
@@ -925,6 +994,7 @@ async function startServer() {
       playlist.trackIds = req.body.trackIds.map(String);
     }
     playlist.updatedAt = new Date().toISOString();
+    invalidateHomeFeedForUser(req.user!.id);
     aurixDb.save();
     res.json({ playlist });
   });
@@ -996,10 +1066,16 @@ async function startServer() {
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Provide track title, genre, authorized audio URL, and rights declaration.' });
+      return res.status(400).json({ error: 'Provide track title, genre, YouTube link, and rights declaration.' });
     }
-    if (!isSafeMediaUrl(parsed.data.audioUrl)) {
-      return res.status(400).json({ error: 'Audio URL must be a valid HTTPS or verified AURIX audio path.' });
+    const ytMatch = parsed.data.audioUrl
+      .trim()
+      .match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{6,20})/);
+    const youtubeVideoId = ytMatch?.[1];
+    if (!youtubeVideoId) {
+      return res.status(400).json({
+        error: 'Provide a valid full-length YouTube watch URL (e.g. https://www.youtube.com/watch?v=...).',
+      });
     }
 
     // Ensure user has an artist profile
@@ -1022,24 +1098,30 @@ async function startServer() {
       aurixDb.state.artists.push(artist);
     }
 
-    const trackId = `trk-${crypto.randomUUID().slice(0, 8)}`;
+    const trackId = `yt-${youtubeVideoId}`;
     const newTrack: Track = {
       id: trackId,
+      externalId: `youtube:${youtubeVideoId}`,
+      source: 'youtube',
+      youtubeVideoId,
       albumId: `alb-single-${trackId}`,
       albumTitle: `${parsed.data.title} — Single`,
       artistId: artist.id,
       artistName: artist.name,
       title: parsed.data.title.trim(),
-      durationSeconds: 36,
-      audioUrl: parsed.data.audioUrl.trim(),
-      coverUrl: artist.avatarUrl,
+      durationSeconds: 180,
+      audioUrl: `https://www.youtube.com/watch?v=${youtubeVideoId}`,
+      coverUrl: `https://i.ytimg.com/vi/${youtubeVideoId}/hqdefault.jpg`,
       genre: parsed.data.genre.trim(),
-      moods: parsed.data.moods?.length ? parsed.data.moods : ['focus'],
+      moods: parsed.data.moods?.length ? parsed.data.moods : ['full-length'],
       region: artist.region,
       playCount: 0,
       approvalStatus: 'pending',
+      isExternal: true,
+      externalSource: 'YouTube Official Embed',
       rights: {
         licenseType: parsed.data.licenseType.trim(),
+        licenseUrl: `https://www.youtube.com/watch?v=${youtubeVideoId}`,
         rightsHolder: parsed.data.rightsHolder.trim(),
         territories: ['WORLDWIDE'],
         verified: false,
@@ -1075,9 +1157,9 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 6. FRIENDS, SOCIAL & NOTIFICATIONS
   // ------------------------------------------------------------------
-  app.get('/api/users/search', (req, res) => {
+  app.get('/api/users/search', async (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
-    const matches = aurixDb.state.users
+    const matchedUsers = aurixDb.state.users
       .filter(
         (u) =>
           !u.isSuspended &&
@@ -1085,15 +1167,22 @@ async function startServer() {
             u.username.toLowerCase().includes(q) ||
             u.displayName.toLowerCase().includes(q))
       )
-      .slice(0, 15)
-      .map((u) => ({
-        id: u.id,
-        username: u.username,
-        displayName: u.displayName,
-        avatarUrl: u.avatarUrl,
-        isOnline: u.preferences.appearOnline ? u.isOnline : false,
-        allowFriendRequests: u.preferences.allowFriendRequests,
-      }));
+      .slice(0, 15);
+
+    for (const u of matchedUsers) {
+      if (u.avatarStoragePath) {
+        await ensureFreshSignedAvatarUrl(u);
+      }
+    }
+
+    const matches = matchedUsers.map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      avatarUrl: aurixDb.sanitizeUser(u).avatarUrl,
+      isOnline: u.preferences.appearOnline ? u.isOnline : false,
+      allowFriendRequests: u.preferences.allowFriendRequests,
+    }));
     res.json({ users: matches });
   });
 
@@ -1193,8 +1282,7 @@ async function startServer() {
     const hostId = req.user?.id || parsed.data.guestId || `guest-${crypto.randomUUID().slice(0, 6)}`;
     const hostName = req.user?.displayName || parsed.data.guestName || 'Session Host';
     const hostUsername = req.user?.username || 'host';
-    const hostAvatar =
-      req.user?.avatarUrl || '/src/assets/images/album_nocturne_glass_1796450253769.jpg';
+    const hostAvatar = req.user ? aurixDb.sanitizeUser(req.user).avatarUrl : '';
 
     const roomCode = `AURX-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const initialTrack =
@@ -1220,6 +1308,7 @@ async function startServer() {
           displayName: hostName,
           username: hostUsername,
           avatarUrl: hostAvatar,
+          avatarId: req.user?.avatarId ?? null,
           isHost: true,
           joinedAt: now,
         },
@@ -1238,6 +1327,7 @@ async function startServer() {
           roomId: '',
           userId: hostId,
           userName: hostName,
+          userAvatar: hostAvatar,
           content: `Opened Jam Room "${parsed.data.name.trim()}" (${roomCode}).`,
           createdAt: now,
         },
@@ -1306,6 +1396,49 @@ async function startServer() {
     res.json(result);
   });
 
+  app.post('/api/ai/playlist', attachOptionalAuth, rateLimit(8, 60_000), async (req, res) => {
+    const schema = z.object({
+      prompt: z.string().trim().min(2).max(240),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please describe the playlist you want (2+ characters).' });
+    }
+
+    try {
+      let addedNewTracks = false;
+      const playlist = await generateAiPlaylistFromPrompt({
+        prompt: parsed.data.prompt,
+        catalog: aurixDb.state.tracks,
+        deps: {
+          getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        },
+        onResolvedPlayableTrack: (resolvedTrack) => {
+          aurixDb.saveCachedVideoMatch(resolvedTrack.title, resolvedTrack.artistName, resolvedTrack);
+          if (!aurixDb.state.tracks.some((t) => t.id === resolvedTrack.id)) {
+            aurixDb.state.tracks.push(resolvedTrack);
+            addedNewTracks = true;
+          }
+        },
+      });
+      if (addedNewTracks) {
+        aurixDb.save();
+      }
+      return res.json(playlist);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'MISSING_GEMINI_API_KEY') {
+        return res.status(503).json({
+          error: 'AI playlist generation is not configured yet (missing GEMINI_API_KEY on server).',
+        });
+      }
+      console.error('AI playlist generation error:', err);
+      return res.status(502).json({
+        error: 'Unable to generate an AI playlist right now. Please try again in a moment.',
+      });
+    }
+  });
+
   // ------------------------------------------------------------------
   // 9. ABUSE REPORTS & SERVER-ENFORCED ADMIN DASHBOARD
   // ------------------------------------------------------------------
@@ -1334,7 +1467,7 @@ async function startServer() {
   });
 
   // Admin Claim / Passcode Verification (disabled in production if ADMIN_PASSCODE is unset)
-  app.post('/api/admin/claim', requireAuth, rateLimit(8, 60_000), (req: AuthedRequest, res) => {
+  app.post('/api/admin/claim', requireAuth, rateLimit(8, 60_000), async (req: AuthedRequest, res) => {
     const passcode = String(req.body?.passcode || '');
     const evaluation = evaluateAdminClaim({
       isProduction: IS_PRODUCTION,
@@ -1353,6 +1486,7 @@ async function startServer() {
     if (!req.user!.roles.includes('admin')) {
       req.user!.roles.push('admin');
     }
+    await aurixDb.persistUser(req.user!);
     aurixDb.addAuditLog(
       aurixDb.sanitizeUser(req.user!),
       'ADMIN_ACCESS_GRANTED',
@@ -1360,7 +1494,6 @@ async function startServer() {
       req.user!.id,
       'Verified administrator privileges.'
     );
-    aurixDb.save();
     res.json({ user: aurixDb.sanitizeUser(req.user!) });
   });
 
@@ -1388,6 +1521,7 @@ async function startServer() {
       youtubeConfigured: isYouTubeConfigured(),
       youtubeStatus: getYouTubeDiagnostic(),
       supabaseConfigured: isSupabaseConfigured(),
+      persistenceStatus: aurixDb.getPersistenceStatus(IS_PRODUCTION),
     });
   });
 
@@ -1410,15 +1544,16 @@ async function startServer() {
     res.json({ track });
   });
 
-  app.post('/api/admin/users/:id/suspend', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/users/:id/suspend', requireAdmin, async (req: AuthedRequest, res) => {
     const target = aurixDb.state.users.find((u) => u.id === req.params.id);
     if (!target) return res.status(404).json({ error: 'User not found.' });
     if (target.id === req.user!.id) {
       return res.status(400).json({ error: 'Cannot suspend your own admin account.' });
     }
     target.isSuspended = Boolean(req.body?.suspend);
+    await aurixDb.persistUser(target);
     if (target.isSuspended) {
-      revokeUserSessions(target.id);
+      await auth.revokeUserSessions(target.id);
     }
     aurixDb.addAuditLog(
       aurixDb.sanitizeUser(req.user!),
@@ -1460,17 +1595,34 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Always return structured JSON (never HTML) for errors on /api/* routes
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({
+        error: 'Invalid request format. Please check your input and try again.',
+      });
+    }
+    console.error('[AURIX API] Unhandled error:', err);
+    if (res.headersSent) return;
+    return res.status(500).json({
+      error: 'Something went wrong on our end. Please try again.',
+    });
+  });
+
   // ------------------------------------------------------------------
   // 10. HTTP + WEBSOCKET SERVER & VITE MIDDLEWARE
   // ------------------------------------------------------------------
   const server = http.createServer(app);
   attachJamWebSocketServer(server);
 
-  const compiledDistDir = path.resolve(SERVER_DIR, '..', 'dist');
-  const cwdDistDir = path.resolve('dist');
-  const distDir = fs.existsSync(path.join(cwdDistDir, 'index.html'))
-    ? cwdDistDir
-    : compiledDistDir;
+  const distDir = resolveSubdirWithFallback({
+    serverDir: SERVER_DIR,
+    cwd: process.cwd(),
+    isCompiledServer: IS_COMPILED_SERVER,
+    subdir: 'dist',
+    checkFile: 'index.html',
+    exists: fs.existsSync,
+  });
 
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
@@ -1487,6 +1639,12 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.error(
+        `[AURIX] Production static bundle missing at ${indexHtmlPath}. Run "npm run build" before starting in production.`
+      );
+    }
     app.use(
       express.static(distDir, {
         maxAge: '1h',
@@ -1503,8 +1661,13 @@ async function startServer() {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ error: 'API route not found.' });
       }
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(503).json({
+          error: 'Frontend bundle not built yet. Run "npm run build" and restart the server.',
+        });
+      }
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(indexHtmlPath);
     });
   }
 

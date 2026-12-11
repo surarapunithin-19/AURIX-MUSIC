@@ -168,7 +168,9 @@ export function computeFallbackRecommendations(params: {
     limit = 6,
   } = params;
 
-  const approved = catalog.filter((t) => t.approvalStatus === 'approved' && Boolean(t.audioUrl));
+  const approved = catalog.filter(
+    (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+  );
   if (approved.length === 0) return [];
 
   const tokens = `${mood} ${query}`
@@ -256,9 +258,41 @@ export function formatCreativeCommonsLicense(licenseUrl?: string): string {
   return 'Creative Commons';
 }
 
+export function isValidYouTubeVideoId(videoId?: string | null): boolean {
+  return Boolean(videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(videoId.trim()));
+}
+
 /**
- * Enforces AURIX's full-length-only playback policy:
- * rejects missing URLs, iTunes/preview URLs, 30-second preview clips, and external tracks under 45s.
+ * Strict playable check: only tracks backed by a real embeddable full-length
+ * YouTube video ID (>= 45s and <= 40 minutes) are ever allowed in AURIX.
+ */
+export function isPlayableYouTubeTrack(
+  track:
+    | (Pick<Track, 'durationSeconds' | 'isExternal' | 'externalSource'> & {
+        youtubeVideoId?: string | null;
+        source?: Track['source'] | string;
+        audioUrl?: string;
+        rights?: { licenseType?: string };
+      })
+    | null
+    | undefined
+): boolean {
+  if (!track) return false;
+  if (!isValidYouTubeVideoId(track.youtubeVideoId)) return false;
+  if (track.source && track.source !== 'youtube') return false;
+  const url = (track.audioUrl || '').trim();
+  if (url && /itunes\.apple\.com|preview/i.test(url)) return false;
+  if (track.externalSource && /preview|itunes/i.test(track.externalSource)) return false;
+  if (track.rights?.licenseType && /\b30s\b|preview/i.test(track.rights.licenseType)) return false;
+  if (!Number.isFinite(track.durationSeconds) || track.durationSeconds < 45 || track.durationSeconds > 2400) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Enforces AURIX's full-length YouTube-playable-only policy:
+ * rejects demo MP3s, preview clips, missing YouTube IDs, and non-full-length tracks.
  */
 export function isFullLengthAudioTrack(
   track: Pick<Track, 'audioUrl' | 'durationSeconds' | 'isExternal' | 'externalSource'> & {
@@ -267,16 +301,7 @@ export function isFullLengthAudioTrack(
     rights?: { licenseType?: string };
   }
 ): boolean {
-  const url = (track.audioUrl || '').trim();
-  const hasYouTubeId = Boolean(track.youtubeVideoId && track.youtubeVideoId.trim().length >= 6);
-  if (!url && !hasYouTubeId) return false;
-  if (url && /itunes\.apple\.com/i.test(url)) return false;
-  if (url && /preview/i.test(url)) return false;
-  if (track.externalSource && /preview|itunes/i.test(track.externalSource)) return false;
-  if (track.rights?.licenseType && /\b30s\b|preview/i.test(track.rights.licenseType)) return false;
-  if (!Number.isFinite(track.durationSeconds) || track.durationSeconds <= 30) return false;
-  if (track.isExternal && track.durationSeconds < 45) return false;
-  return true;
+  return isPlayableYouTubeTrack(track);
 }
 
 /**

@@ -11,13 +11,13 @@ services:
         value: "20"
       - key: NODE_ENV
         value: production
+      - key: SESSION_SECRET
+        generateValue: true
       - key: GEMINI_API_KEY
         sync: false
       - key: YOUTUBE_API_KEY
         sync: false
       - key: ADMIN_PASSCODE
-        sync: false
-      - key: INVITE_CODE
         sync: false
       - key: APP_URL
         sync: false

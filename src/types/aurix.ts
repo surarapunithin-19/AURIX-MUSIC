@@ -1,5 +1,8 @@
 export type UserRole = 'listener' | 'artist' | 'admin';
 
+export type FilmIndustry = 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood';
+export type IndustryFilter = 'all' | FilmIndustry;
+
 export interface UserPreferences {
   showListeningActivity: 'everyone' | 'friends' | 'nobody';
   allowFriendRequests: 'everyone' | 'nobody';
@@ -17,8 +20,14 @@ export interface UserProfile {
   username: string;
   displayName: string;
   avatarUrl: string;
+  avatarId?: string | null;
+  avatarUpdatedAt?: number;
   bio: string;
   favouriteGenres: string[];
+  preferredArtists?: string[];
+  tasteOnboardingCompleted?: boolean;
+  notInterestedTrackIds?: string[];
+  notInterestedArtists?: string[];
   roles: UserRole[];
   isSuspended: boolean;
   isOnline: boolean;
@@ -35,7 +44,7 @@ export interface Artist {
   bio: string;
   verified: boolean;
   region: string;
-  languages?: string[];
+  industries?: FilmIndustry[];
   genres: string[];
   followerCount: number;
   monthlyListeners: number;
@@ -61,11 +70,15 @@ export interface TrackRights {
   verified: boolean;
 }
 
+export type AudioMatchTier = 'topic' | 'official-audio' | 'label-audio' | 'video-fallback';
+
 export interface Track {
   id: string;
   externalId?: string;
   source?: 'aurix' | 'youtube';
   youtubeVideoId?: string;
+  audioMatchTier?: AudioMatchTier;
+  isAudioFallback?: boolean;
   albumId: string;
   albumTitle: string;
   artistId: string;
@@ -77,7 +90,7 @@ export interface Track {
   genre: string;
   moods: string[];
   region: string;
-  language?: string;
+  industry?: FilmIndustry;
   playCount: number;
   isTrending?: boolean;
   approvalStatus: 'pending' | 'approved' | 'rejected';
@@ -120,8 +133,12 @@ export interface ListeningHistoryEntry {
   userId: string;
   trackId: string;
   progressSeconds: number;
+  durationSeconds?: number;
+  eventType?: 'play' | 'repeat' | 'like' | 'playlist_add' | 'skip';
+  qualified?: boolean;
   skipped: boolean;
   playedAt: string;
+  trackSnapshot?: Track;
 }
 
 export interface FriendRequest {
@@ -146,10 +163,20 @@ export interface JamPlaybackState {
 export interface JamQueueItem {
   id: string;
   trackId: string;
+  track?: Track;
   addedByUserId: string;
   addedByName: string;
   voterIds: string[];
   addedAt: string;
+}
+
+export interface JamFloatingReaction {
+  id: string;
+  roomId: string;
+  userId: string;
+  userName: string;
+  emoji: string;
+  createdAt: string;
 }
 
 export interface JamMessage {
@@ -157,6 +184,7 @@ export interface JamMessage {
   roomId: string;
   userId: string;
   userName: string;
+  userAvatar?: string;
   content: string;
   reaction?: string;
   sharedTrackId?: string;
@@ -168,6 +196,7 @@ export interface JamParticipant {
   displayName: string;
   username: string;
   avatarUrl: string;
+  avatarId?: string | null;
   isHost: boolean;
   joinedAt: string;
 }
@@ -183,8 +212,11 @@ export interface JamRoom {
   isActive: boolean;
   participants: JamParticipant[];
   playback: JamPlaybackState;
+  activeTrack?: Track | null;
   queue: JamQueueItem[];
   messages: JamMessage[];
+  skipVotes?: string[];
+  connectedCount?: number;
   createdAt: string;
 }
 
@@ -214,6 +246,28 @@ export interface RecommendationResult {
     explanation: string;
   }>;
 }
+
+export interface AiPlaylistItem {
+  id: string;
+  suggestedTitle: string;
+  suggestedArtist: string;
+  track: Track | null;
+  coverUrl: string;
+  albumTitle: string;
+  durationSeconds: number;
+  matchSource: 'catalog' | 'youtube' | 'itunes-metadata';
+  playable: boolean;
+}
+
+export interface AiPlaylistResult {
+  title: string;
+  description: string;
+  prompt: string;
+  items: AiPlaylistItem[];
+  tracks: Track[];
+}
+
+export type SleepTimerMode = 'off' | '15' | '30' | '45' | '60' | 'end-of-song';
 
 export interface ModerationReport {
   id: string;
@@ -252,3 +306,42 @@ export type NavSection =
   | 'settings'
   | 'notifications'
   | 'admin';
+
+export interface TopArtistSummary {
+  artistId: string;
+  artistName: string;
+  avatarUrl: string;
+  playCount: number;
+  qualifiedPlayCount: number;
+  topIndustry?: FilmIndustry;
+}
+
+export interface TasteProfile {
+  topArtists: string[];
+  topIndustries: FilmIndustry[];
+  topGenres: string[];
+  topMoods: string[];
+  topArtistsByPlays: TopArtistSummary[];
+  recentlyPlayedIds24h: string[];
+  repeatedlySkippedIds: string[];
+  qualifiedPlays: number;
+  hasHistory: boolean;
+}
+
+export interface MadeForYouSuggestion {
+  track: Track;
+  reason: string;
+}
+
+export interface HomeFeedResponse {
+  madeForYou: MadeForYouSuggestion[];
+  trendingIndia: Track[];
+  trendingIndustry: IndustryFilter;
+  trendingCachedAt?: string;
+  topArtists: TopArtistSummary[];
+  tasteProfile: TasteProfile;
+  hasHistory: boolean;
+  youtubeConfigured: boolean;
+  youtubeError?: { status?: number; reason?: string; message: string } | null;
+}
+

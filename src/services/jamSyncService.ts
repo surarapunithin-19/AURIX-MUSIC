@@ -1,4 +1,4 @@
-import type { JamRoom, Track } from '../types/aurix';
+import type { JamFloatingReaction, JamRoom, Track } from '../types/aurix';
 import { computeExpectedJamPosition, shouldCorrectJamDrift } from '../utils/audioSync';
 import { resolveJamWebSocketUrl } from '../utils/endpoints';
 import { audioPlayerService } from './audioPlayerService';
@@ -13,15 +13,17 @@ export interface JamSyncSnapshot {
 }
 
 type JamListener = (snap: JamSyncSnapshot) => void;
+type JamReactionListener = (reaction: JamFloatingReaction) => void;
 
 /**
  * UI-independent WebSocket client for AURIX JAM synchronized rooms.
- * Maintains server clock offset, auto-reconnection, and threshold-based
- * drift correction against the shared AudioPlayerService.
+ * Maintains server clock offset, auto-reconnection, live floating reactions,
+ * and threshold-based drift correction against the shared AudioPlayerService.
  */
 class JamSyncService {
   private ws: WebSocket | null = null;
   private listeners = new Set<JamListener>();
+  private reactionListeners = new Set<JamReactionListener>();
   private reconnectTimer: number | null = null;
   private driftTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -49,6 +51,12 @@ class JamSyncService {
     }
   }
 
+  private emitReaction(reaction: JamFloatingReaction): void {
+    for (const fn of this.reactionListeners) {
+      fn(reaction);
+    }
+  }
+
   private patch(next: Partial<JamSyncSnapshot>): void {
     this.state = { ...this.state, ...next };
     this.emit();
@@ -66,6 +74,13 @@ class JamSyncService {
     };
   }
 
+  public subscribeReactions(fn: JamReactionListener): () => void {
+    this.reactionListeners.add(fn);
+    return () => {
+      this.reactionListeners.delete(fn);
+    };
+  }
+
   public getSnapshot(): JamSyncSnapshot {
     return this.state;
   }
@@ -79,6 +94,15 @@ class JamSyncService {
   }): void {
     this.activeJoinParams = params;
     this.openSocket();
+  }
+
+  private resolveRoomTrack(room: JamRoom, trackId: string | null): Track | undefined {
+    if (!trackId) return undefined;
+    const fromStore = this.trackLookup(trackId);
+    if (fromStore) return fromStore;
+    if (room.activeTrack && room.activeTrack.id === trackId) return room.activeTrack;
+    const fromQueue = room.queue.find((q) => q.trackId === trackId)?.track;
+    return fromQueue;
   }
 
   private openSocket(): void {
@@ -141,6 +165,11 @@ class JamSyncService {
           return;
         }
 
+        if (type === 'jam:reaction' && msg.reaction) {
+          this.emitReaction(msg.reaction as JamFloatingReaction);
+          return;
+        }
+
         if (type === 'jam:ended') {
           audioPlayerService.pause();
           this.activeJoinParams = null;
@@ -181,7 +210,7 @@ class JamSyncService {
   private syncAudioWithRoom(room: JamRoom, offsetMs: number): void {
     const trackId = room.playback.currentTrackId;
     if (!trackId) return;
-    const track = this.trackLookup(trackId);
+    const track = this.resolveRoomTrack(room, trackId);
     if (!track) return;
 
     const expected = computeExpectedJamPosition(
@@ -214,7 +243,7 @@ class JamSyncService {
   private applyDriftCorrection(): void {
     const room = this.state.room;
     if (!room || !room.playback.isPlaying || !room.playback.currentTrackId) return;
-    const track = this.trackLookup(room.playback.currentTrackId);
+    const track = this.resolveRoomTrack(room, room.playback.currentTrackId);
     if (!track) return;
     const snap = audioPlayerService.getSnapshot();
     if (snap.currentTrack?.id !== track.id || !snap.isPlaying) return;

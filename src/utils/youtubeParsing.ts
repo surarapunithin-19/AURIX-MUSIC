@@ -1,4 +1,10 @@
-import type { Track } from '../types/aurix.ts';
+import type { FilmIndustry, Track } from '../types/aurix.ts';
+import { classifyYouTubeAudioCandidate } from './audioMatching.ts';
+import {
+  classifyTrackIndustry,
+  cleanYouTubeSongTitle,
+  extractRealArtistName,
+} from './industryTrending.ts';
 
 export interface RawYouTubeVideoInput {
   id: string;
@@ -21,7 +27,7 @@ const HTML_ENTITIES: Record<string, string> = {
 };
 
 export function decodeYouTubeEntities(value: string): string {
-  return value.replace(/&(amp|quot|#39|apos|lt|gt);/g, (m) => HTML_ENTITIES[m] ?? m);
+  return value.replace(/&(amp|quot|#39|apos|lt|gt);/gi, (m) => HTML_ENTITIES[m.toLowerCase()] ?? m);
 }
 
 /**
@@ -42,13 +48,15 @@ export function parseIso8601Duration(iso?: string): number {
 }
 
 /**
- * Normalizes noisy YouTube video titles & "- Topic" channel names into clean
- * Song Title, Artist Name, and Album/Release label without inventing data.
+ * Normalizes noisy YouTube video titles & channel names into clean
+ * Song Title (preserving `(From "Movie")`), Real Artist Name, and Album/Movie label.
+ * Rejects generic chart/label names such as "India Music Chart" or "T-Series" as the artist.
  */
 export function parseYouTubeTitleAndArtist(
   rawTitle: string,
   rawChannelTitle: string,
-  fallbackArtist?: string
+  fallbackArtist?: string,
+  itunesArtist?: string
 ): { title: string; artistName: string; albumTitle: string } {
   const decodedTitle = decodeYouTubeEntities(rawTitle).trim();
   const decodedChannel = decodeYouTubeEntities(rawChannelTitle)
@@ -56,62 +64,52 @@ export function parseYouTubeTitleAndArtist(
     .replace(/\s*VEVO$/i, '')
     .trim();
 
-  // Strip common decorative bracketed video suffixes while keeping real song subtitles
-  const withoutBrackets = decodedTitle
-    .replace(
-      /\s*[\(\[]\s*(official\s*(music\s*)?(video|audio|lyric(\s*video)?)|lyrical(\s*video)?|full\s*(video\s*)?song|4k(\s*video)?|hd|video\s*song|audio\s*song)\s*[\)\]]/gi,
-      ''
-    )
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+  const cleanedTitle = cleanYouTubeSongTitle(decodedTitle);
+  const artistName = extractRealArtistName({
+    itunesArtist,
+    rawTitle: decodedTitle,
+    rawChannelTitle: decodedChannel,
+    fallbackArtist,
+  });
 
-  // Split pipe-delimited film/album/channel tags (e.g. "Artist - Song | Jailer | Sun Pictures")
-  const pipeSegments = withoutBrackets
-    .split(/\s*\|\s*/)
-    .map((segment) => segment.trim())
-    .filter(Boolean);
-  const cleanedTitle = pipeSegments[0] || withoutBrackets;
-  const pipeAlbumCandidate = pipeSegments
-    .slice(1)
-    .find(
-      (segment) =>
-        !/^(official\s*(music\s*)?(video|audio|lyric(\s*video)?)|lyrical(\s*video)?|full\s*(video\s*)?song|4k(\s*video)?|hd|video\s*song|audio\s*song)$/i.test(
-          segment
-        )
-    );
-
-  // Split "Artist - Track Title" if cleanly formatted
+  // Extract clean song title when formatted as "Artist - Song Title"
+  let songTitle = cleanedTitle;
   const dashSplit = cleanedTitle.split(/\s+[-–—]\s+/);
   if (dashSplit.length >= 2) {
     const left = dashSplit[0].trim();
     const right = dashSplit.slice(1).join(' — ').trim();
     if (left.length >= 2 && right.length >= 2) {
-      // If channel is a music label (Sony Music, T-Series, Sun Pictures, etc.), left is usually song or artist
-      const isLabelChannel =
-        /(sony\s*music|t-series|sun\s*pictures|think\s*music|zee\s*music|saregama|aditya\s*music|lahari|tips\s*official|yrf)/i.test(
-          decodedChannel
-        );
-      if (isLabelChannel && fallbackArtist) {
-        return {
-          title: left,
-          artistName: fallbackArtist,
-          albumTitle: pipeAlbumCandidate || right,
-        };
+      if (artistName && left.toLowerCase().includes(artistName.toLowerCase())) {
+        songTitle = right;
+      } else if (artistName && right.toLowerCase().includes(artistName.toLowerCase())) {
+        songTitle = left;
+      } else if (!fallbackArtist && !itunesArtist && left.toLowerCase() === artistName.toLowerCase()) {
+        songTitle = right;
       }
-      return {
-        title: right,
-        artistName: left,
-        albumTitle: pipeAlbumCandidate || decodedChannel || 'YouTube Official Release',
-      };
     }
   }
 
+  // Extract "(From \"Movie\")" or pipe movie segment for albumTitle
+  const fromMovieMatch = songTitle.match(/\(From\s+"([^"]+)"\)/i);
+  const pipeSegments = decodedTitle
+    .split(/\s*\|\s*/)
+    .map((s) => cleanYouTubeSongTitle(s))
+    .filter((s) => Boolean(s) && s.length >= 2);
+  const albumCandidate =
+    fromMovieMatch?.[1] ||
+    pipeSegments.slice(1).find(
+      (seg) =>
+        seg.toLowerCase() !== songTitle.toLowerCase() &&
+        seg.toLowerCase() !== artistName.toLowerCase() &&
+        !/^(official|lyrical|video|audio|t-series|aditya music|lahari|sony music|saregama|think music|zee music|anand audio|mango music|prk audio)/i.test(
+          seg
+        )
+    );
+
   return {
-    title: cleanedTitle || decodedTitle || 'Untitled Track',
-    artistName: fallbackArtist || decodedChannel || 'Independent Artist',
-    albumTitle:
-      pipeAlbumCandidate ||
-      (decodedChannel ? `${decodedChannel} · Official Release` : 'Official Release'),
+    title: songTitle || cleanedTitle || 'Untitled Track',
+    artistName,
+    albumTitle: albumCandidate || `${songTitle || cleanedTitle} — Single`,
   };
 }
 
@@ -133,9 +131,13 @@ export function mapYouTubeVideoToTrack(
   raw: RawYouTubeVideoInput,
   hints: {
     region?: string;
-    language?: string;
+    industry?: FilmIndustry;
     genre?: string;
     fallbackArtist?: string;
+    itunesTitle?: string;
+    itunesArtist?: string;
+    itunesAlbum?: string;
+    itunesArtwork?: string;
   } = {}
 ): Track | null {
   const videoId = String(raw.id || '').trim();
@@ -149,31 +151,68 @@ export function mapYouTubeVideoToTrack(
   const parsed = parseYouTubeTitleAndArtist(
     raw.title,
     raw.channelTitle,
-    hints.fallbackArtist
+    hints.fallbackArtist,
+    hints.itunesArtist
   );
+
+  const finalTitle = hints.itunesTitle ? cleanYouTubeSongTitle(hints.itunesTitle) : parsed.title;
+  const finalArtist = parsed.artistName;
+  if (!finalArtist) return null;
+
+  const finalAlbum = hints.itunesAlbum?.trim() || parsed.albumTitle;
+  const detectedIndustry =
+    classifyTrackIndustry({
+      title: finalTitle,
+      rawTitle: raw.title,
+      artistName: finalArtist,
+      albumTitle: finalAlbum,
+      genre: hints.genre,
+      channelTitle: raw.channelTitle,
+      industry: hints.industry,
+      hintIndustry: hints.industry,
+    }) ?? undefined;
+
   const artistSlug =
-    parsed.artistName
+    finalArtist
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 48) || videoId;
 
-  const coverUrl = isSafeYouTubeThumbnail(raw.thumbnailUrl)
-    ? raw.thumbnailUrl!
-    : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const coverUrl = isSafeYouTubeThumbnail(hints.itunesArtwork)
+    ? hints.itunesArtwork!
+    : isSafeYouTubeThumbnail(raw.thumbnailUrl)
+      ? raw.thumbnailUrl!
+      : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-  const genre = hints.genre || (hints.region === 'India' ? 'Indian Music' : 'Official Music');
+  const genre =
+    hints.genre ||
+    (detectedIndustry === 'tollywood'
+      ? 'Tollywood'
+      : detectedIndustry === 'bollywood'
+        ? 'Bollywood'
+        : detectedIndustry === 'kollywood'
+          ? 'Kollywood'
+          : detectedIndustry === 'sandalwood'
+            ? 'Sandalwood'
+            : hints.region === 'India'
+              ? 'Indian Film'
+              : 'Official Music');
+
+  const audioClass = classifyYouTubeAudioCandidate(raw.title, raw.channelTitle);
 
   return {
     id: `yt-${videoId}`,
     externalId: `youtube:${videoId}`,
     source: 'youtube',
     youtubeVideoId: videoId,
+    audioMatchTier: audioClass.tier,
+    isAudioFallback: audioClass.isAudioFallback,
     albumId: `yt-alb-${videoId}`,
-    albumTitle: parsed.albumTitle,
+    albumTitle: finalAlbum,
     artistId: `yt-art-${artistSlug}`,
-    artistName: parsed.artistName,
-    title: parsed.title,
+    artistName: finalArtist,
+    title: finalTitle,
     durationSeconds,
     audioUrl: `https://www.youtube.com/watch?v=${videoId}`,
     coverUrl,
@@ -181,10 +220,10 @@ export function mapYouTubeVideoToTrack(
     moods: [
       'full-length',
       ...(hints.region ? [hints.region.toLowerCase()] : []),
-      ...(hints.language ? [hints.language.toLowerCase()] : []),
+      ...(detectedIndustry ? [detectedIndustry] : []),
     ],
     region: hints.region || 'India',
-    language: hints.language,
+    industry: detectedIndustry,
     playCount: Math.max(1000, Number(raw.viewCount || 0) || 15000),
     approvalStatus: 'approved',
     isExternal: true,
@@ -192,7 +231,7 @@ export function mapYouTubeVideoToTrack(
     rights: {
       licenseType: 'YouTube Official Embed',
       licenseUrl: `https://www.youtube.com/watch?v=${videoId}`,
-      rightsHolder: decodeYouTubeEntities(raw.channelTitle || parsed.artistName),
+      rightsHolder: decodeYouTubeEntities(raw.channelTitle || finalArtist),
       territories: ['WORLDWIDE'],
       verified: true,
     },

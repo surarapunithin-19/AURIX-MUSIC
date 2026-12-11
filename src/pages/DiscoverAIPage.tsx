@@ -4,6 +4,7 @@ import { usePlayer } from '../context/PlayerContext';
 import { aurixApi } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
 import type { RecommendationResult } from '../types/aurix';
+import { CreateAiPlaylistModal } from '../components/music/CreateAiPlaylistModal';
 import { TrackRow } from '../components/music/TrackRow';
 
 const MOODS = [
@@ -39,6 +40,7 @@ export const DiscoverAIPage: React.FC = () => {
   const [result, setResult] = useState<RecommendationResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
 
   const runRecommendation = async (payload: {
     mood?: string;
@@ -76,17 +78,28 @@ export const DiscoverAIPage: React.FC = () => {
 
   return (
     <div className="space-y-10 pb-8">
-      <div>
-        <div className="flex items-center gap-2 text-xs text-[#A0A0A0]">
-          <Sparkles className="w-4 h-4 text-[#F5F5F5]" />
-          <span>AURIX Intelligence</span>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-xs text-[#A0A0A0]">
+            <Sparkles className="w-4 h-4 text-[#F5F5F5]" />
+            <span>AURIX Intelligence</span>
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5] mt-1">
+            Discover AI
+          </h1>
+          <p className="text-sm text-[#A0A0A0] mt-1 max-w-2xl">
+            Describe a mood, setting, or sonic texture. AURIX Intelligence recommends exclusively from verified playable tracks in the catalogue.
+          </p>
         </div>
-        <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5] mt-1">
-          Discover AI
-        </h1>
-        <p className="text-sm text-[#A0A0A0] mt-1 max-w-2xl">
-          Describe a mood, setting, or sonic texture. AURIX Intelligence recommends exclusively from verified playable tracks in the catalogue.
-        </p>
+        <button
+          type="button"
+          onClick={() => setAiModalOpen(true)}
+          data-testid="discover-create-with-ai-button"
+          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white whitespace-nowrap"
+        >
+          <Sparkles className="w-4 h-4" />
+          <span>Create with AI</span>
+        </button>
       </div>
 
       {/* Natural Language Prompt */}
@@ -109,7 +122,7 @@ export const DiscoverAIPage: React.FC = () => {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder="e.g. Find peaceful instrumental music for midnight focus…"
-            className="flex-1 rounded-xl bg-[#111111] border border-white/10 px-4 py-2.5 text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none focus:border-white/30"
+            className="flex-1 rounded-xl liquid-glass-input px-4 py-2.5 text-sm text-[#F5F5F5] placeholder-[#787882] focus:outline-none"
           />
           <button
             type="submit"
@@ -190,11 +203,22 @@ export const DiscoverAIPage: React.FC = () => {
       </div>
 
       {/* Results */}
-      <section className="bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-5">
+      <section className="liquid-glass rounded-2xl p-6 space-y-5">
         {loading ? (
-          <div className="py-12 flex items-center justify-center gap-3 text-sm text-[#A0A0A0]">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            <span>Curating catalog tracks…</span>
+          <div className="space-y-3 py-2" aria-label="Curating catalog tracks">
+            <div className="flex items-center gap-2 text-xs text-[#A0A0A0] mb-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Curating playable tracks…</span>
+            </div>
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <div key={idx} className="flex items-center gap-3 py-2">
+                <div className="w-11 h-11 rounded-lg aurix-skeleton shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3.5 w-2/5 rounded aurix-skeleton" />
+                  <div className="h-3 w-3/5 rounded aurix-skeleton" />
+                </div>
+              </div>
+            ))}
           </div>
         ) : error ? (
           <p className="text-sm text-[#F5F5F5]">{error}</p>
@@ -245,6 +269,8 @@ export const DiscoverAIPage: React.FC = () => {
           </>
         ) : null}
       </section>
+
+      <CreateAiPlaylistModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
     </div>
   );
 };

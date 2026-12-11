@@ -14,6 +14,7 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../src/types/aurix.ts';
+import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
 
 export interface SupabaseSyncResult {
   configured: boolean;
@@ -65,10 +66,10 @@ export async function syncTracksToSupabase(tracks: Track[]): Promise<SupabaseSyn
   }
 
   const rows = tracks
-    .filter((t) => t.durationSeconds > 30 && Boolean(t.audioUrl))
+    .filter((t) => isPlayableYouTubeTrack(t))
     .map((t) => ({
-      external_id: t.externalId || t.id,
-      source: t.source || 'aurix',
+      external_id: t.externalId || `youtube:${t.youtubeVideoId}`,
+      source: 'youtube',
       title: t.title,
       artist_name: t.artistName,
       album_title: t.albumTitle,
@@ -204,39 +205,39 @@ export async function searchSupabaseTracks(query: string, limit = 20): Promise<T
     const mapped: Track[] = [];
     for (const row of rows) {
       if (row.source === 'jamendo' || row.external_id?.startsWith('jamendo:')) continue;
-      const title = String(row.title ?? '').trim();
-      const artistName = String(row.artist_name ?? '').trim();
-      const audioUrl = String(row.audio_url ?? '').trim();
-      const durationSeconds = Number(row.duration_seconds ?? 0);
-      if (!title || !artistName || !audioUrl || durationSeconds < 45) continue;
-
       const extId = row.external_id ? String(row.external_id) : undefined;
       const youtubeVideoId = extId?.startsWith('youtube:')
-        ? extId.slice('youtube:'.length)
+        ? extId.slice('youtube:'.length).trim()
         : undefined;
-      const trackId = youtubeVideoId
-        ? `yt-${youtubeVideoId}`
-        : String(row.id || `sb-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`);
+      if (!youtubeVideoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(youtubeVideoId)) continue;
+
+      const title = String(row.title ?? '').trim();
+      const artistName = String(row.artist_name ?? '').trim();
+      const audioUrl = String(row.audio_url ?? '').trim() || `https://www.youtube.com/watch?v=${youtubeVideoId}`;
+      const durationSeconds = Number(row.duration_seconds ?? 0);
+      if (!title || !artistName || durationSeconds < 45 || durationSeconds > 2400) continue;
+
+      const trackId = `yt-${youtubeVideoId}`;
       const albumTitle = String(row.album_title || '').trim() || `${title} — Single`;
       const artistSlug = artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
       const albumSlug = albumTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
       mapped.push({
         id: trackId,
-        externalId: extId,
-        source: row.source === 'youtube' || youtubeVideoId ? 'youtube' : 'aurix',
+        externalId: `youtube:${youtubeVideoId}`,
+        source: 'youtube',
         youtubeVideoId,
-        albumId: `sb-alb-${albumSlug}`,
+        albumId: `yt-alb-${albumSlug}`,
         albumTitle,
-        artistId: `sb-art-${artistSlug}`,
+        artistId: `yt-art-${artistSlug}`,
         artistName,
         title,
         durationSeconds: Math.round(durationSeconds),
         audioUrl,
         coverUrl:
-          row.cover_url && (row.cover_url.startsWith('https://') || row.cover_url.startsWith('/'))
+          row.cover_url && row.cover_url.startsWith('https://')
             ? row.cover_url
-            : '/src/assets/images/album_nocturne_glass_1796450253769.jpg',
+            : `https://i.ytimg.com/vi/${youtubeVideoId}/hqdefault.jpg`,
         genre: String(row.genre || 'Independent'),
         moods: Array.isArray(row.moods) ? row.moods.map(String) : ['full-length'],
         region: String(row.region || 'India'),
@@ -269,6 +270,8 @@ export async function searchSupabaseTracks(query: string, limit = 20): Promise<T
 
 export interface PersistedUserRecord extends UserProfile {
   passwordHash: string;
+  previousAvatarId?: string | null;
+  avatarStoragePath?: string | null;
 }
 
 export interface PersistedDatabaseSnapshot {
@@ -289,12 +292,15 @@ export interface PersistedDatabaseSnapshot {
   reports: ModerationReport[];
   adminAuditLogs: AdminAuditLog[];
   adminPasscodeHash: string | null;
+  matchedVideoCache?: Record<string, Track>;
 }
 
 export interface PersistedSessionRow {
   tokenHash: string;
   userId: string;
+  authMode: 'cookie' | 'bearer';
   expiresAt: number;
+  lastActiveAt: number;
 }
 
 function getSupabaseCredentials(): { baseUrl: string; serviceKey: string } | null {
@@ -358,6 +364,174 @@ async function supabaseRestRequest(
   }
 }
 
+interface SupabaseUserTableRow {
+  id?: string;
+  email?: string;
+  username?: string;
+  display_name?: string;
+  password_hash?: string;
+  avatar_url?: string | null;
+  avatar_id?: string | null;
+  previous_avatar_id?: string | null;
+  avatar_storage_path?: string | null;
+  avatar_updated_at?: number | string | null;
+  bio?: string | null;
+  favourite_genres?: string[] | null;
+  preferred_artists?: string[] | null;
+  taste_onboarding_completed?: boolean | null;
+  not_interested_track_ids?: string[] | null;
+  not_interested_artists?: string[] | null;
+  roles?: string[] | null;
+  is_suspended?: boolean | null;
+  is_online?: boolean | null;
+  current_track_id?: string | null;
+  preferences?: Partial<UserPreferences> | null;
+  created_at?: string | null;
+}
+
+function defaultUserPreferencesRow(raw?: Partial<UserPreferences> | null): UserPreferences {
+  return {
+    showListeningActivity:
+      raw?.showListeningActivity === 'everyone' || raw?.showListeningActivity === 'nobody'
+        ? raw.showListeningActivity
+        : 'friends',
+    allowFriendRequests: raw?.allowFriendRequests === 'nobody' ? 'nobody' : 'everyone',
+    allowJamInvites:
+      raw?.allowJamInvites === 'everyone' || raw?.allowJamInvites === 'nobody'
+        ? raw.allowJamInvites
+        : 'friends',
+    publicPlaylistsDefault: raw?.publicPlaylistsDefault !== false,
+    appearOnline: raw?.appearOnline !== false,
+    notifyFriendRequests: raw?.notifyFriendRequests !== false,
+    notifyJamInvites: raw?.notifyJamInvites !== false,
+    notifyArtistReleases: raw?.notifyArtistReleases !== false,
+  };
+}
+
+function mapSupabaseRowToUser(row: SupabaseUserTableRow): PersistedUserRecord | null {
+  if (!row.id || !row.email || !row.username || !row.password_hash) return null;
+  const roles = (Array.isArray(row.roles) ? row.roles : ['listener']).filter(
+    (r): r is UserProfile['roles'][number] => r === 'listener' || r === 'artist' || r === 'admin'
+  );
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    username: String(row.username),
+    displayName: String(row.display_name || row.username),
+    passwordHash: String(row.password_hash),
+    avatarUrl: String(row.avatar_url || ''),
+    avatarId: row.avatar_id ? String(row.avatar_id) : null,
+    previousAvatarId: row.previous_avatar_id ? String(row.previous_avatar_id) : null,
+    avatarStoragePath: row.avatar_storage_path ? String(row.avatar_storage_path) : null,
+    avatarUpdatedAt:
+      row.avatar_updated_at !== null && row.avatar_updated_at !== undefined
+        ? Number(row.avatar_updated_at) || undefined
+        : undefined,
+    bio: String(row.bio || ''),
+    favouriteGenres: Array.isArray(row.favourite_genres) ? row.favourite_genres.map(String) : [],
+    preferredArtists: Array.isArray(row.preferred_artists) ? row.preferred_artists.map(String) : [],
+    tasteOnboardingCompleted: Boolean(row.taste_onboarding_completed),
+    notInterestedTrackIds: Array.isArray(row.not_interested_track_ids)
+      ? row.not_interested_track_ids.map(String)
+      : [],
+    notInterestedArtists: Array.isArray(row.not_interested_artists)
+      ? row.not_interested_artists.map(String)
+      : [],
+    roles: roles.length > 0 ? roles : ['listener'],
+    isSuspended: Boolean(row.is_suspended),
+    isOnline: Boolean(row.is_online),
+    currentTrackId: row.current_track_id ? String(row.current_track_id) : null,
+    preferences: defaultUserPreferencesRow(row.preferences),
+    createdAt: row.created_at ? String(row.created_at) : new Date().toISOString(),
+  };
+}
+
+function mapUserToSupabaseRow(u: PersistedUserRecord) {
+  return {
+    id: u.id,
+    email: u.email,
+    username: u.username,
+    display_name: u.displayName,
+    password_hash: u.passwordHash,
+    avatar_url: u.avatarUrl || '',
+    avatar_id: u.avatarId ?? null,
+    previous_avatar_id: u.previousAvatarId ?? null,
+    avatar_storage_path: u.avatarStoragePath ?? null,
+    avatar_updated_at: u.avatarUpdatedAt ?? null,
+    bio: u.bio || '',
+    favourite_genres: u.favouriteGenres || [],
+    preferred_artists: u.preferredArtists || [],
+    taste_onboarding_completed: Boolean(u.tasteOnboardingCompleted),
+    not_interested_track_ids: u.notInterestedTrackIds || [],
+    not_interested_artists: u.notInterestedArtists || [],
+    roles: u.roles && u.roles.length > 0 ? u.roles : ['listener'],
+    is_suspended: Boolean(u.isSuspended),
+    is_online: Boolean(u.isOnline),
+    current_track_id: u.currentTrackId ?? null,
+    preferences: u.preferences,
+    created_at: u.createdAt || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export async function loadUsersFromSupabase(): Promise<PersistedUserRecord[] | null> {
+  if (!isSupabaseConfigured()) return null;
+  const resp = await supabaseRestRequest('/rest/v1/users?select=*&order=created_at.asc&limit=5000');
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseUserTableRow[];
+    if (!Array.isArray(rows)) return null;
+    return rows
+      .map(mapSupabaseRowToUser)
+      .filter((u): u is PersistedUserRecord => Boolean(u));
+  } catch {
+    return null;
+  }
+}
+
+export async function loadUserByIdFromSupabase(
+  userId: string
+): Promise<PersistedUserRecord | null> {
+  if (!isSupabaseConfigured() || !userId) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseUserTableRow[];
+    if (!Array.isArray(rows) || !rows[0]) return null;
+    return mapSupabaseRowToUser(rows[0]);
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertUserToSupabase(user: PersistedUserRecord): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const resp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: [mapUserToSupabaseRow(user)],
+  });
+  if (resp && resp.ok) {
+    return true;
+  }
+  if (resp && resp.status >= 400) {
+    console.warn(
+      `[AURIX] Supabase public.users upsert failed (HTTP ${resp.status}). Ensure migration 0006_persistent_users_and_sessions.sql has been applied.`
+    );
+  }
+  return false;
+}
+
+export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !userId) return false;
+  const resp = await supabaseRestRequest(`/rest/v1/users?id=eq.${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
+  return Boolean(resp && resp.ok);
+}
+
 export async function loadAppStateFromSupabase(): Promise<PersistedDatabaseSnapshot | null> {
   if (!isSupabaseConfigured()) return null;
   const resp = await supabaseRestRequest(
@@ -376,9 +550,8 @@ export async function loadAppStateFromSupabase(): Promise<PersistedDatabaseSnaps
 }
 
 /**
- * Persists full AURIX state into `aurix_app_state` and mirrors core user, playlist,
- * credential, preference, and Jam room records into the normalized relational tables
- * created by `supabase/migrations/0001_initial_schema.sql`.
+ * Persists full AURIX state into `aurix_app_state` and mirrors users into `public.users`
+ * plus relational tables created by `supabase/migrations/0001_initial_schema.sql`.
  */
 export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): Promise<boolean> {
   if (!isSupabaseConfigured()) return false;
@@ -395,9 +568,15 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
     ],
   });
 
-  // Best-effort relational table mirror for SQL inspection / PostgREST queries
+  // Mirror users to dedicated public.users table and legacy relational tables
   try {
     if (state.users.length > 0) {
+      await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        body: state.users.map(mapUserToSupabaseRow),
+      });
+
       const profileRows = state.users.map((u) => ({
         id: toStableUuid(u.id),
         email: u.email,
@@ -499,10 +678,28 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
 export async function saveSessionToSupabase(
   tokenHash: string,
   userId: string,
-  expiresAtMs: number
-): Promise<void> {
-  if (!isSupabaseConfigured()) return;
-  await supabaseRestRequest('/rest/v1/user_sessions?on_conflict=token_hash', {
+  expiresAtMs: number,
+  authMode: 'cookie' | 'bearer' = 'cookie',
+  lastActiveAtMs = Date.now()
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const resp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: [
+      {
+        token_hash: tokenHash,
+        user_id: userId,
+        auth_mode: authMode,
+        expires_at: new Date(expiresAtMs).toISOString(),
+        last_active_at: new Date(lastActiveAtMs).toISOString(),
+      },
+    ],
+  });
+  if (resp && resp.ok) return true;
+
+  // Fallback to legacy user_sessions table if migration 0006 has not been applied yet
+  const legacyResp = await supabaseRestRequest('/rest/v1/user_sessions?on_conflict=token_hash', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: [
@@ -514,17 +711,156 @@ export async function saveSessionToSupabase(
       },
     ],
   });
+  if (!legacyResp || !legacyResp.ok) {
+    console.warn(
+      '[AURIX] Failed to persist session to Supabase. Run migration 0006_persistent_users_and_sessions.sql.'
+    );
+    return false;
+  }
+  return true;
+}
+
+export async function touchSessionInSupabase(
+  tokenHash: string,
+  expiresAtMs: number,
+  lastActiveAtMs = Date.now()
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: {
+        expires_at: new Date(expiresAtMs).toISOString(),
+        last_active_at: new Date(lastActiveAtMs).toISOString(),
+      },
+    }
+  );
+  if (resp && resp.ok) return true;
+
+  const legacyResp = await supabaseRestRequest(
+    `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: {
+        expires_at: new Date(expiresAtMs).toISOString(),
+      },
+    }
+  );
+  return Boolean(legacyResp && legacyResp.ok);
+}
+
+export async function findSessionInSupabase(
+  tokenHash: string
+): Promise<PersistedSessionRow | null> {
+  if (!isSupabaseConfigured() || !tokenHash) return null;
+  const nowIso = encodeURIComponent(new Date().toISOString());
+  const resp = await supabaseRestRequest(
+    `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=token_hash,user_id,auth_mode,expires_at,last_active_at&limit=1`
+  );
+  if (resp && resp.ok) {
+    try {
+      const rows = (await resp.json()) as Array<{
+        token_hash?: string;
+        user_id?: string;
+        auth_mode?: string;
+        expires_at?: string;
+        last_active_at?: string;
+      }>;
+      const r = Array.isArray(rows) ? rows[0] : undefined;
+      if (r?.token_hash && r.user_id && r.expires_at) {
+        const expiresAt = new Date(String(r.expires_at)).getTime();
+        if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+          return {
+            tokenHash: String(r.token_hash),
+            userId: String(r.user_id),
+            authMode: r.auth_mode === 'bearer' ? 'bearer' : 'cookie',
+            expiresAt,
+            lastActiveAt: r.last_active_at
+              ? new Date(String(r.last_active_at)).getTime() || Date.now()
+              : Date.now(),
+          };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Fallback to legacy user_sessions table if migration 0006 is not applied yet
+  const legacyResp = await supabaseRestRequest(
+    `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=token_hash,user_key,expires_at&limit=1`
+  );
+  if (!legacyResp || !legacyResp.ok) return null;
+  try {
+    const rows = (await legacyResp.json()) as Array<{
+      token_hash?: string;
+      user_key?: string;
+      expires_at?: string;
+    }>;
+    const r = Array.isArray(rows) ? rows[0] : undefined;
+    if (r?.token_hash && r.user_key && r.expires_at) {
+      const expiresAt = new Date(String(r.expires_at)).getTime();
+      if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+        return {
+          tokenHash: String(r.token_hash),
+          userId: String(r.user_key),
+          authMode: 'cookie',
+          expiresAt,
+          lastActiveAt: Date.now(),
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionRow[]> {
   if (!isSupabaseConfigured()) return [];
   const nowIso = encodeURIComponent(new Date().toISOString());
   const resp = await supabaseRestRequest(
+    `/rest/v1/sessions?expires_at=gt.${nowIso}&select=token_hash,user_id,auth_mode,expires_at,last_active_at&limit=1000`
+  );
+  if (resp && resp.ok) {
+    try {
+      const rows = (await resp.json()) as Array<{
+        token_hash?: string;
+        user_id?: string;
+        auth_mode?: string;
+        expires_at?: string;
+        last_active_at?: string;
+      }>;
+      if (Array.isArray(rows)) {
+        return rows
+          .filter((r) => r.token_hash && r.user_id && r.expires_at)
+          .map((r) => ({
+            tokenHash: String(r.token_hash),
+            userId: String(r.user_id),
+            authMode: (r.auth_mode === 'bearer' ? 'bearer' : 'cookie') as 'cookie' | 'bearer',
+            expiresAt: new Date(String(r.expires_at)).getTime(),
+            lastActiveAt: r.last_active_at
+              ? new Date(String(r.last_active_at)).getTime() || Date.now()
+              : Date.now(),
+          }))
+          .filter((r) => Number.isFinite(r.expiresAt) && r.expiresAt > Date.now());
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  // Fallback to legacy user_sessions table if migration 0006 is not applied yet
+  const legacyResp = await supabaseRestRequest(
     `/rest/v1/user_sessions?expires_at=gt.${nowIso}&select=token_hash,user_key,expires_at&limit=500`
   );
-  if (!resp || !resp.ok) return [];
+  if (!legacyResp || !legacyResp.ok) return [];
   try {
-    const rows = (await resp.json()) as Array<{
+    const rows = (await legacyResp.json()) as Array<{
       token_hash?: string;
       user_key?: string;
       expires_at?: string;
@@ -535,7 +871,9 @@ export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionR
       .map((r) => ({
         tokenHash: String(r.token_hash),
         userId: String(r.user_key),
+        authMode: 'cookie' as const,
         expiresAt: new Date(String(r.expires_at)).getTime(),
+        lastActiveAt: Date.now(),
       }))
       .filter((r) => Number.isFinite(r.expiresAt) && r.expiresAt > Date.now());
   } catch {
@@ -545,18 +883,27 @@ export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionR
 
 export async function deleteSessionFromSupabase(tokenHash: string): Promise<void> {
   if (!isSupabaseConfigured()) return;
-  await supabaseRestRequest(
-    `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
-    { method: 'DELETE' }
-  );
+  await Promise.all([
+    supabaseRestRequest(`/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`, {
+      method: 'DELETE',
+    }),
+    supabaseRestRequest(`/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`, {
+      method: 'DELETE',
+    }),
+  ]);
 }
 
 export async function deleteUserSessionsFromSupabase(userId: string): Promise<void> {
   if (!isSupabaseConfigured()) return;
-  await supabaseRestRequest(
-    `/rest/v1/user_sessions?user_key=eq.${encodeURIComponent(userId)}`,
-    { method: 'DELETE' }
-  );
+  await Promise.all([
+    supabaseRestRequest(`/rest/v1/sessions?user_id=eq.${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    }),
+    supabaseRestRequest(`/rest/v1/user_sessions?user_key=eq.${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    }),
+  ]);
 }
+
 
 
