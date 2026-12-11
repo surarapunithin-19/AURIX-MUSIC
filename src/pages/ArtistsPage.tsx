@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
-import { aurixApi, type YouTubeApiError } from '../services/api';
+import { aurixApi } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
 import type { Artist, FilmIndustry, Track } from '../types/aurix';
 import { Artwork } from '../components/common/Artwork';
@@ -61,7 +61,6 @@ export const ArtistsPage: React.FC = () => {
     tracks,
     follows,
     selectedArtistId,
-    youtubeConfigured,
     openArtist,
     toggleFollowArtist,
     mergeCatalogTracks,
@@ -75,12 +74,12 @@ export const ArtistsPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [worldArtists, setWorldArtists] = useState<Artist[]>(artists);
   const [loadingWorld, setLoadingWorld] = useState(false);
-  const [worldError, setWorldError] = useState<YouTubeApiError | null>(null);
+  const [worldNotice, setWorldNotice] = useState<string | null>(null);
 
   const [selectedArtistOverride, setSelectedArtistOverride] = useState<Artist | null>(null);
   const [remoteTracks, setRemoteTracks] = useState<Track[]>([]);
   const [loadingArtistTracks, setLoadingArtistTracks] = useState(false);
-  const [artistTracksError, setArtistTracksError] = useState<YouTubeApiError | null>(null);
+  const [artistTracksNotice, setArtistTracksNotice] = useState<string | null>(null);
 
   const [myTracks, setMyTracks] = useState<Track[]>([]);
   const [uploadTitle, setUploadTitle] = useState('');
@@ -111,7 +110,7 @@ export const ArtistsPage: React.FC = () => {
     const cached = worldCacheRef.current.get(cacheKey);
     if (cached) {
       setWorldArtists(cached);
-      setWorldError(null);
+      setWorldNotice(null);
       setLoadingWorld(false);
       return;
     }
@@ -120,24 +119,25 @@ export const ArtistsPage: React.FC = () => {
     const timer = window.setTimeout(
       async () => {
         setLoadingWorld(true);
-        setWorldError(null);
+        setWorldNotice(null);
         try {
           const res = await aurixApi.fetchWorldArtists(
             { query: cleanQ || undefined, region: worldRegion, limit: 36 },
             controller.signal
           );
-          if (!res.youtubeError) {
+          if (!res.quotaLimited) {
             worldCacheRef.current.set(cacheKey, res.artists);
           }
           setWorldArtists(res.artists);
-          setWorldError(res.youtubeError ?? null);
+          setWorldNotice(
+            res.quotaLimited
+              ? res.notice || 'Search is limited right now, showing saved results.'
+              : null
+          );
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') return;
           setWorldArtists(artists);
-          setWorldError({
-            reason: 'requestFailed',
-            message: err instanceof Error ? err.message : 'Artist directory request failed.',
-          });
+          setWorldNotice('Search is limited right now, showing saved results.');
         } finally {
           setLoadingWorld(false);
         }
@@ -178,38 +178,39 @@ export const ArtistsPage: React.FC = () => {
     );
   }, [searchQuery, selectedArtistOverride, selectedArtistId, displayedArtists, artists]);
 
-  // Load full-length tracks for any selected artist via YouTube Data API v3 on demand
+  // Load tracks for any selected artist (iTunes + permanent cached YouTube video IDs)
   useEffect(() => {
     if (!activeArtist) {
       setRemoteTracks([]);
-      setArtistTracksError(null);
+      setArtistTracksNotice(null);
       return;
     }
     const local = tracks.filter((t) => t.artistId === activeArtist.id);
-    if (local.length > 0 && !activeArtist.id.startsWith('yt-art-')) {
+    if (local.length > 0 && !activeArtist.id.startsWith('yt-art-') && !activeArtist.id.startsWith('itunes-art-')) {
       setRemoteTracks([]);
-      setArtistTracksError(null);
+      setArtistTracksNotice(null);
       setLoadingArtistTracks(false);
       return;
     }
 
     const controller = new AbortController();
     setLoadingArtistTracks(true);
-    setArtistTracksError(null);
+    setArtistTracksNotice(null);
     aurixApi
       .fetchArtistTracks(activeArtist.id, controller.signal, activeArtist.name)
       .then((res) => {
         setRemoteTracks(res.tracks);
         if (res.tracks.length > 0) mergeCatalogTracks(res.tracks);
-        setArtistTracksError(res.youtubeError ?? null);
+        setArtistTracksNotice(
+          res.quotaLimited
+            ? res.notice || 'Search is limited right now, showing saved results.'
+            : null
+        );
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         setRemoteTracks([]);
-        setArtistTracksError({
-          reason: 'requestFailed',
-          message: err instanceof Error ? err.message : 'Failed to load artist tracks.',
-        });
+        setArtistTracksNotice('Search is limited right now, showing saved results.');
       })
       .finally(() => setLoadingArtistTracks(false));
 
@@ -514,17 +515,13 @@ export const ArtistsPage: React.FC = () => {
             </div>
           </div>
 
-          {worldError && (
+          {worldNotice && (
             <div
-              role="alert"
-              className="rounded-2xl bg-[#1A1111] border border-red-400/35 p-4 flex items-start gap-3 text-xs"
+              role="status"
+              className="rounded-2xl bg-[#141416] border border-white/15 px-4 py-3 flex items-center gap-2.5 text-xs text-[#D4D4DC]"
             >
-              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
-              <p className="text-[#F5F5F5]">
-                YouTube Data API v3 Error
-                {worldError.status ? ` (HTTP ${worldError.status}${worldError.reason ? ` · ${worldError.reason}` : ''})` : ''}:{' '}
-                {worldError.message}
-              </p>
+              <AlertCircle className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+              <span>{worldNotice}</span>
             </div>
           )}
 
@@ -572,9 +569,7 @@ export const ArtistsPage: React.FC = () => {
                 No artists found for &apos;{searchQuery.trim()}&apos;.
               </p>
               <p className="text-xs text-[#8E8E8E]">
-                {youtubeConfigured
-                  ? 'Try another artist name, film industry filter, or clear your search.'
-                  : 'Configure YOUTUBE_API_KEY in environment Secrets to search additional artists live via YouTube Data API v3.'}
+                Try another artist name, film industry filter, or clear your search.
               </p>
             </div>
           )}
@@ -684,24 +679,13 @@ export const ArtistsPage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                {artistTracksError && (
+                {artistTracksNotice && (
                   <div
-                    role="alert"
-                    className="mb-3 rounded-2xl bg-[#1A1111] border border-red-400/35 p-4 flex items-start gap-3 text-xs"
+                    role="status"
+                    className="mb-3 rounded-2xl bg-[#141416] border border-white/15 px-4 py-3 flex items-center gap-2.5 text-xs text-[#D4D4DC]"
                   >
-                    <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <p className="font-medium text-[#F5F5F5]">
-                        YouTube Data API v3 Error
-                        {artistTracksError.status
-                          ? ` (HTTP ${artistTracksError.status}${artistTracksError.reason ? ` · ${artistTracksError.reason}` : ''})`
-                          : ''}
-                        : {artistTracksError.message}
-                      </p>
-                      <p className="text-[#A0A0A0]">
-                        Enable YouTube Data API v3 on your Google Cloud key in Settings &gt; Secrets to load {activeArtist.name}&apos;s full-length YouTube tracks.
-                      </p>
-                    </div>
+                    <AlertCircle className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+                    <span>{artistTracksNotice}</span>
                   </div>
                 )}
                 <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
@@ -721,9 +705,7 @@ export const ArtistsPage: React.FC = () => {
                     ))
                   ) : !loadingArtistTracks ? (
                     <p className="p-4 text-xs text-[#8E8E8E]">
-                      {artistTracksError
-                        ? `Unable to load ${activeArtist.name}'s tracks until the YouTube Data API v3 error above is resolved.`
-                        : `No full-length tracks available for ${activeArtist.name} right now.`}
+                      No full-length tracks available for {activeArtist.name} right now.
                     </p>
                   ) : null}
                 </div>

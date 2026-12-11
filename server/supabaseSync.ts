@@ -15,6 +15,11 @@ import type {
   UserProfile,
 } from '../src/types/aurix.ts';
 import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
+import type {
+  CachedSearchPayload,
+  PersistedSearchCacheEntry,
+  PersistedYouTubeQuotaState,
+} from './youtubeQuota.ts';
 
 export interface SupabaseSyncResult {
   configured: boolean;
@@ -293,6 +298,8 @@ export interface PersistedDatabaseSnapshot {
   adminAuditLogs: AdminAuditLog[];
   adminPasscodeHash: string | null;
   matchedVideoCache?: Record<string, Track>;
+  searchQueryCache?: Record<string, PersistedSearchCacheEntry>;
+  youtubeDailyQuota?: PersistedYouTubeQuotaState | null;
 }
 
 export interface PersistedSessionRow {
@@ -904,6 +911,190 @@ export async function deleteUserSessionsFromSupabase(userId: string): Promise<vo
     }),
   ]);
 }
+
+// ---------------------------------------------------------------------------
+// SHARED YOUTUBE VIDEO-ID CACHE, 24H SEARCH CACHE & DAILY QUOTA PERSISTENCE
+// Uses tables from supabase/migrations/0007_youtube_quota_and_cache.sql
+// ---------------------------------------------------------------------------
+
+export async function loadTrackVideoCacheFromSupabase(
+  limit = 2000
+): Promise<Record<string, Track>> {
+  if (!isSupabaseConfigured()) return {};
+  const resp = await supabaseRestRequest(
+    `/rest/v1/track_video_cache?select=cache_key,track_json&order=updated_at.desc&limit=${Math.min(limit, 5000)}`,
+    { timeoutMs: 5000 }
+  );
+  if (!resp || !resp.ok) return {};
+  try {
+    const rows = (await resp.json()) as Array<{ cache_key?: string; track_json?: Track }>;
+    const out: Record<string, Track> = {};
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row.cache_key && row.track_json && isPlayableYouTubeTrack(row.track_json)) {
+        out[row.cache_key] = row.track_json;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function loadSingleTrackVideoCacheFromSupabase(
+  cacheKey: string
+): Promise<Track | null> {
+  if (!isSupabaseConfigured() || !cacheKey) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/track_video_cache?cache_key=eq.${encodeURIComponent(cacheKey)}&select=track_json&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{ track_json?: Track }>;
+    const track = Array.isArray(rows) ? rows[0]?.track_json : undefined;
+    if (track && isPlayableYouTubeTrack(track)) {
+      return track;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertTrackVideoCacheToSupabase(
+  cacheKey: string,
+  track: Track
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !cacheKey || !track.youtubeVideoId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/track_video_cache?on_conflict=cache_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4500,
+    body: [
+      {
+        cache_key: cacheKey,
+        youtube_video_id: track.youtubeVideoId,
+        title: track.title,
+        artist_name: track.artistName,
+        track_json: track,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadSearchQueryCacheFromSupabase(
+  queryKey: string
+): Promise<PersistedSearchCacheEntry | null> {
+  if (!isSupabaseConfigured() || !queryKey) return null;
+  const nowIso = encodeURIComponent(new Date().toISOString());
+  const resp = await supabaseRestRequest(
+    `/rest/v1/search_query_cache?query_key=eq.${encodeURIComponent(queryKey)}&expires_at=gt.${nowIso}&select=query_key,payload,expires_at,updated_at&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{
+      query_key?: string;
+      payload?: CachedSearchPayload;
+      expires_at?: string;
+      updated_at?: string;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row?.query_key || !row.payload || !row.expires_at) return null;
+    const expiresAt = Date.parse(row.expires_at);
+    const updatedAt = row.updated_at ? Date.parse(row.updated_at) : Date.now();
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+    return {
+      queryKey: row.query_key,
+      payload: row.payload,
+      expiresAt,
+      updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertSearchQueryCacheToSupabase(
+  entry: PersistedSearchCacheEntry
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !entry?.queryKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/search_query_cache?on_conflict=query_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4500,
+    body: [
+      {
+        query_key: entry.queryKey,
+        payload: entry.payload,
+        expires_at: new Date(entry.expiresAt).toISOString(),
+        updated_at: new Date(entry.updatedAt).toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadYouTubeDailyQuotaFromSupabase(
+  dateKey: string
+): Promise<PersistedYouTubeQuotaState | null> {
+  if (!isSupabaseConfigured() || !dateKey) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/youtube_daily_quota?quota_date=eq.${encodeURIComponent(dateKey)}&select=*&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{
+      quota_date?: string;
+      units_used?: number;
+      search_calls?: number;
+      videos_calls?: number;
+      playlist_calls?: number;
+      exhausted_by_api?: boolean;
+      updated_at?: string;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row?.quota_date) return null;
+    return {
+      dateKey: row.quota_date,
+      unitsUsed: Number(row.units_used) || 0,
+      searchCalls: Number(row.search_calls) || 0,
+      videosCalls: Number(row.videos_calls) || 0,
+      playlistCalls: Number(row.playlist_calls) || 0,
+      exhaustedByApi: Boolean(row.exhausted_by_api),
+      updatedAt: row.updated_at || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertYouTubeDailyQuotaToSupabase(
+  state: PersistedYouTubeQuotaState
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !state?.dateKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/youtube_daily_quota?on_conflict=quota_date', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4000,
+    body: [
+      {
+        quota_date: state.dateKey,
+        units_used: state.unitsUsed,
+        search_calls: state.searchCalls,
+        videos_calls: state.videosCalls,
+        playlist_calls: state.playlistCalls,
+        exhausted_by_api: state.exhaustedByApi,
+        updated_at: state.updatedAt || new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
 
 
 

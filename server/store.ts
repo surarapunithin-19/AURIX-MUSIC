@@ -34,11 +34,26 @@ import {
   deleteUserFromSupabase,
   isSupabaseConfigured,
   loadAppStateFromSupabase,
+  loadSearchQueryCacheFromSupabase,
+  loadSingleTrackVideoCacheFromSupabase,
+  loadTrackVideoCacheFromSupabase,
   loadUserByIdFromSupabase,
   loadUsersFromSupabase,
+  loadYouTubeDailyQuotaFromSupabase,
   saveAppStateToSupabase,
+  upsertSearchQueryCacheToSupabase,
+  upsertTrackVideoCacheToSupabase,
   upsertUserToSupabase,
+  upsertYouTubeDailyQuotaToSupabase,
 } from './supabaseSync.ts';
+import {
+  getYouTubeQuotaDateKey,
+  sharedSearchCache,
+  youtubeQuota,
+  type CachedSearchPayload,
+  type PersistedSearchCacheEntry,
+  type PersistedYouTubeQuotaState,
+} from './youtubeQuota.ts';
 
 export interface PersistenceStatus {
   mode: 'supabase' | 'local-dev' | 'memory-ephemeral';
@@ -105,6 +120,8 @@ export interface DatabaseSchema {
   adminAuditLogs: AdminAuditLog[];
   adminPasscodeHash: string | null;
   matchedVideoCache: Record<string, Track>;
+  searchQueryCache: Record<string, PersistedSearchCacheEntry>;
+  youtubeDailyQuota: PersistedYouTubeQuotaState | null;
 }
 
 let activeDataDir = process.env.AURIX_DATA_DIR
@@ -186,6 +203,8 @@ export function createEmptyDatabase(): DatabaseSchema {
     adminAuditLogs: [],
     adminPasscodeHash: null,
     matchedVideoCache: {},
+    searchQueryCache: {},
+    youtubeDailyQuota: null,
   };
 }
 
@@ -450,11 +469,11 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
           durationSeconds: cachedTrack.durationSeconds,
           youtubeVideoId: cachedTrack.youtubeVideoId,
           genre: cachedTrack.genre,
-          allowVideoFallback: false,
+          allowVideoFallback: Boolean(cachedTrack.isAudioFallback),
         })
       : { excluded: true };
 
-    if (cachedTrack && isPlayableYouTubeTrack(cachedTrack) && !check.excluded && !cachedTrack.isAudioFallback) {
+    if (cachedTrack && isPlayableYouTubeTrack(cachedTrack) && !check.excluded) {
       const raw = cachedTrack as unknown as Record<string, unknown>;
       if ('language' in raw) {
         delete raw.language;
@@ -486,6 +505,8 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
       adminAuditLogs: schema.adminAuditLogs ?? [],
       adminPasscodeHash: schema.adminPasscodeHash ?? null,
       matchedVideoCache,
+      searchQueryCache: schema.searchQueryCache ?? {},
+      youtubeDailyQuota: schema.youtubeDailyQuota ?? null,
     },
     changed,
   };
@@ -500,6 +521,20 @@ class AurixDatabase {
     this.data = this.load();
     const { cleaned, changed } = sanitizePersistedCatalog(this.data);
     this.data = cleaned;
+    // Hydrate shared daily quota counter & 24h normalized search cache from local store
+    if (this.data.youtubeDailyQuota) {
+      youtubeQuota.hydrate(this.data.youtubeDailyQuota);
+    }
+    if (this.data.searchQueryCache) {
+      sharedSearchCache.hydrate(this.data.searchQueryCache);
+    }
+    youtubeQuota.setOnChange((quotaState) => {
+      this.data.youtubeDailyQuota = quotaState;
+      this.save();
+      if (isSupabaseConfigured()) {
+        void upsertYouTubeDailyQuotaToSupabase(quotaState).catch(() => {});
+      }
+    });
     if (changed) {
       this.save();
     }
@@ -515,15 +550,24 @@ class AurixDatabase {
   public async hydrateFromSupabase(): Promise<boolean> {
     if (!isSupabaseConfigured()) return false;
     try {
-      const [remoteUsers, remoteState] = await Promise.all([
+      const todayKey = getYouTubeQuotaDateKey();
+      const [remoteUsers, remoteState, remoteVideoCache, remoteQuota] = await Promise.all([
         loadUsersFromSupabase(),
         loadAppStateFromSupabase(),
+        loadTrackVideoCacheFromSupabase(),
+        loadYouTubeDailyQuotaFromSupabase(todayKey),
       ]);
 
       const merged: DatabaseSchema = {
         ...createEmptyDatabase(),
         ...(IS_PRODUCTION_STORE ? {} : this.data),
         ...(remoteState ?? {}),
+        matchedVideoCache: {
+          ...(remoteState?.matchedVideoCache ?? {}),
+          ...remoteVideoCache,
+        },
+        searchQueryCache: remoteState?.searchQueryCache ?? {},
+        youtubeDailyQuota: remoteQuota ?? remoteState?.youtubeDailyQuota ?? null,
         likedPlaylists: remoteState?.likedPlaylists ?? {},
         favourites: remoteState?.favourites ?? {},
         follows: remoteState?.follows ?? {},
@@ -554,6 +598,8 @@ class AurixDatabase {
 
       const { cleaned, changed } = sanitizePersistedCatalog(merged);
       this.data = cleaned;
+      youtubeQuota.hydrate(cleaned.youtubeDailyQuota);
+      sharedSearchCache.hydrate(cleaned.searchQueryCache);
       this.supabaseHydrated = true;
       if (changed || !remoteState) {
         await saveAppStateToSupabase(this.data);
@@ -624,6 +670,19 @@ class AurixDatabase {
     return found ?? null;
   }
 
+  public async getCachedVideoMatchAsync(title: string, artist: string): Promise<Track | null> {
+    const localHit = this.getCachedVideoMatch(title, artist);
+    if (localHit) return localHit;
+    const key = normalizeSongCacheKey(title, artist);
+    if (!key || key === '::' || !isSupabaseConfigured()) return null;
+    const remoteHit = await loadSingleTrackVideoCacheFromSupabase(key);
+    if (remoteHit && isPlayableYouTubeTrack(remoteHit)) {
+      this.data.matchedVideoCache[key] = remoteHit;
+      return remoteHit;
+    }
+    return null;
+  }
+
   public saveCachedVideoMatch(title: string, artist: string, track: Track): boolean {
     if (!isPlayableYouTubeTrack(track)) return false;
     const key = normalizeSongCacheKey(title, artist);
@@ -637,13 +696,42 @@ class AurixDatabase {
       return false;
     }
     this.data.matchedVideoCache[key] = track;
+    // Keep track -> YouTube video ID mappings permanently (high safety ceiling of 10,000 entries)
     const keys = Object.keys(this.data.matchedVideoCache);
-    if (keys.length > 600) {
-      for (const oldKey of keys.slice(0, keys.length - 500)) {
+    if (keys.length > 10000) {
+      for (const oldKey of keys.slice(0, keys.length - 9500)) {
         delete this.data.matchedVideoCache[oldKey];
       }
     }
+    if (isSupabaseConfigured()) {
+      void upsertTrackVideoCacheToSupabase(key, track).catch(() => {});
+    }
     return true;
+  }
+
+  public async getSharedSearchCache(queryKey: string): Promise<CachedSearchPayload | null> {
+    if (!queryKey) return null;
+    const localHit = sharedSearchCache.get(queryKey);
+    if (localHit) return localHit;
+    if (isSupabaseConfigured()) {
+      const remoteHit = await loadSearchQueryCacheFromSupabase(queryKey);
+      if (remoteHit) {
+        sharedSearchCache.hydrate([remoteHit]);
+        return remoteHit.payload;
+      }
+    }
+    return null;
+  }
+
+  public saveSharedSearchCache(queryKey: string, payload: CachedSearchPayload): void {
+    if (!queryKey) return;
+    const entry = sharedSearchCache.set(queryKey, payload);
+    if (!entry) return;
+    this.data.searchQueryCache = sharedSearchCache.exportPersisted();
+    this.save();
+    if (isSupabaseConfigured()) {
+      void upsertSearchQueryCacheToSupabase(entry).catch(() => {});
+    }
   }
 
   public ensureTracksCached(candidates: Track[], maxCacheSize = 240): number {

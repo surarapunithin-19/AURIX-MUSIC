@@ -17,7 +17,11 @@ import {
 import { usePlayer } from '../context/PlayerContext';
 import { useAurixStore } from '../store/useAurixStore';
 import type { FilmIndustry, Track } from '../types/aurix';
-import { formatDuration, isPlayableYouTubeTrack } from '../utils/audioSync';
+import {
+  formatDuration,
+  isPlayableYouTubeTrack,
+  isResolvableCatalogTrack,
+} from '../utils/audioSync';
 import { INDUSTRY_OPTIONS } from '../utils/industryTrending';
 import {
   buildTasteProfile,
@@ -84,14 +88,14 @@ export const HomePage: React.FC = () => {
   const trackMap = useMemo(() => {
     const map = new Map<string, Track>();
     for (const t of tracks) {
-      if (isPlayableYouTubeTrack(t)) map.set(t.id, t);
+      if (isResolvableCatalogTrack(t)) map.set(t.id, t);
     }
     if (homeFeed) {
       for (const item of homeFeed.madeForYou) {
-        if (isPlayableYouTubeTrack(item.track)) map.set(item.track.id, item.track);
+        if (isResolvableCatalogTrack(item.track)) map.set(item.track.id, item.track);
       }
       for (const t of homeFeed.trendingIndia) {
-        if (isPlayableYouTubeTrack(t)) map.set(t.id, t);
+        if (isResolvableCatalogTrack(t)) map.set(t.id, t);
       }
     }
     return map;
@@ -132,7 +136,7 @@ export const HomePage: React.FC = () => {
   const upcomingQueue = useMemo(() => {
     if (!currentTrack || queue.length === 0) return [] as Track[];
     const idx = currentIndex >= 0 ? currentIndex : 0;
-    return queue.slice(idx + 1).filter(isPlayableYouTubeTrack).slice(0, 5);
+    return queue.slice(idx + 1).filter(isResolvableCatalogTrack).slice(0, 5);
   }, [currentTrack, queue, currentIndex]);
 
   const resumeTrack = useMemo(() => {
@@ -656,7 +660,7 @@ export const HomePage: React.FC = () => {
       )}
 
       {/* Four-Industry Trending Section (Tollywood, Bollywood, Kollywood, Sandalwood) */}
-      {(trendingIndia.length > 0 || homeFeedLoading || homeFeed?.youtubeError) && (
+      {(trendingIndia.length > 0 || homeFeedLoading || homeFeed?.quotaLimited) && (
         <motion.section
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -707,6 +711,17 @@ export const HomePage: React.FC = () => {
             })}
           </div>
 
+          {homeFeed?.quotaLimited && homeFeed.notice && (
+            <div
+              role="status"
+              data-testid="home-quota-notice"
+              className="liquid-glass rounded-2xl px-4 py-3 flex items-center gap-2.5 text-xs text-[#C8C8D2]"
+            >
+              <AlertCircle className="w-4 h-4 text-[#A8A8B2] shrink-0" />
+              <span>{homeFeed.notice}</span>
+            </div>
+          )}
+
           {homeFeedLoading && trendingIndia.length === 0 ? (
             <div className="liquid-glass rounded-[24px] p-3 space-y-2.5">
               {[1, 2, 3, 4].map((n) => (
@@ -724,22 +739,6 @@ export const HomePage: React.FC = () => {
                   subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
                 />
               ))}
-            </div>
-          ) : homeFeed?.youtubeError ? (
-            <div
-              role="alert"
-              className="liquid-glass rounded-[24px] p-5 flex items-start gap-3 text-left"
-            >
-              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#F5F5F7]">
-                  Unable to reach {activeIndustryOption.sectionTitle} feed (
-                  {homeFeed.youtubeError.message})
-                </p>
-                <p className="text-xs text-[#A8A8B2]">
-                  Use Search or Discover AI to browse playable streams once YOUTUBE_API_KEY quota is available.
-                </p>
-              </div>
             </div>
           ) : null}
         </motion.section>

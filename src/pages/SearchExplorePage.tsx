@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
-import { aurixApi, type YouTubeApiError } from '../services/api';
+import { aurixApi } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
 import type { Album, Artist, FilmIndustry, Track } from '../types/aurix';
 import { isExcludedRegionText } from '../utils/industryTrending';
@@ -77,14 +77,8 @@ interface CachedGlobalSearch {
   albums: Album[];
   youtubeConfigured: boolean;
   supabaseConfigured: boolean;
-  youtubeError?: YouTubeApiError | null;
-}
-
-function formatApiErrorBanner(err: YouTubeApiError): string {
-  const codePart = [err.status ? `HTTP ${err.status}` : null, err.reason || null]
-    .filter(Boolean)
-    .join(' · ');
-  return codePart ? `YouTube Data API v3 Error (${codePart}): ${err.message}` : err.message;
+  quotaLimited?: boolean;
+  notice?: string | null;
 }
 
 export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mode }) => {
@@ -113,30 +107,25 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
   const suppressSuggestionsRef = useRef(false);
 
-  // Live merged global search state (YouTube Data API v3 + Supabase tracks + AURIX catalog)
+  // Live merged global search state (iTunes + shared 24h cache + AURIX catalog)
   const [globalSearchResult, setGlobalSearchResult] = useState<CachedGlobalSearch | null>(null);
   const [searchingGlobal, setSearchingGlobal] = useState(false);
   const [loadingAlbumId, setLoadingAlbumId] = useState<string | null>(null);
-  const [youtubeReady, setYoutubeReady] = useState(youtubeConfigured);
   const globalSearchCacheRef = useRef<Map<string, CachedGlobalSearch>>(new Map());
 
-  // Explore: Regional: India live YouTube Music discovery state
+  // Explore: Regional: India discovery state (zero YouTube search.list)
   const [regionalTag, setRegionalTag] = useState<string>('indian');
   const [regionalTracks, setRegionalTracks] = useState<Track[]>([]);
   const [loadingRegional, setLoadingRegional] = useState(false);
-  const [regionalError, setRegionalError] = useState<YouTubeApiError | null>(null);
-  const regionalCacheRef = useRef<Map<string, Track[]>>(new Map());
+  const [regionalNotice, setRegionalNotice] = useState<string | null>(null);
+  const regionalCacheRef = useRef<Map<string, { tracks: Track[]; notice: string | null }>>(new Map());
 
-  // Explore: YouTube Music Discovery state (Trending + Indian & Genre tabs)
+  // Explore: Music Discovery state (Trending + Indian & Genre tabs)
   const [discoverTab, setDiscoverTab] = useState<string>('trending');
   const [discoverTracks, setDiscoverTracks] = useState<Track[]>([]);
   const [loadingDiscover, setLoadingDiscover] = useState(false);
-  const [discoverError, setDiscoverError] = useState<YouTubeApiError | null>(null);
-  const discoverCacheRef = useRef<Map<string, Track[]>>(new Map());
-
-  useEffect(() => {
-    setYoutubeReady(youtubeConfigured);
-  }, [youtubeConfigured]);
+  const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
+  const discoverCacheRef = useRef<Map<string, { tracks: Track[]; notice: string | null }>>(new Map());
 
   useEffect(() => {
     const handlePointerDown = (event: PointerEvent) => {
@@ -161,7 +150,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     [tracks]
   );
 
-  // Live debounced global search across YouTube Data API v3 + Supabase tracks
+  // Live debounced global search across iTunes + shared 24h cache + catalog (0 YouTube search.list calls)
   useEffect(() => {
     const clean = query.trim();
     if (mode !== 'search' || !clean) {
@@ -172,9 +161,8 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
 
     const cacheKey = clean.toLowerCase();
     const cached = globalSearchCacheRef.current.get(cacheKey);
-    if (cached && !cached.youtubeError) {
+    if (cached) {
       setGlobalSearchResult(cached);
-      setYoutubeReady(cached.youtubeConfigured);
       setSearchingGlobal(false);
       return;
     }
@@ -193,27 +181,24 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
           albums: Array.isArray(res?.albums) ? res.albums : [],
           youtubeConfigured: Boolean(res?.youtubeConfigured),
           supabaseConfigured: Boolean(res?.supabaseConfigured),
-          youtubeError: res?.youtubeError ?? null,
+          quotaLimited: Boolean(res?.quotaLimited),
+          notice: res?.notice ?? null,
         };
-        setYoutubeReady(Boolean(res.youtubeConfigured));
         setGlobalSearchResult(payload);
-        if (!res.youtubeError) {
+        if (!res.quotaLimited) {
           globalSearchCacheRef.current.set(cacheKey, payload);
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
-        const message = err instanceof Error ? err.message : 'Search request failed.';
         setGlobalSearchResult({
           query: clean,
           songs: [],
           artists: [],
           albums: [],
-          youtubeConfigured: youtubeReady,
+          youtubeConfigured,
           supabaseConfigured: false,
-          youtubeError: {
-            reason: 'requestFailed',
-            message,
-          },
+          quotaLimited: true,
+          notice: 'Search is limited right now, showing saved results.',
         });
       } finally {
         if (!controller.signal.aborted) {
@@ -228,42 +213,39 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     };
   }, [query, mode, youtubeConfigured]);
 
-  // Explore tab: load live "Regional: India" full-length YouTube Music audio tracks
+  // Explore tab: load Regional India tracks (iTunes + cached video IDs)
   useEffect(() => {
     if (mode !== 'explore') return;
 
     const cacheKey = regionalTag;
     const cached = regionalCacheRef.current.get(cacheKey);
     if (cached) {
-      setRegionalTracks(cached);
-      setRegionalError(null);
+      setRegionalTracks(cached.tracks);
+      setRegionalNotice(cached.notice);
       setLoadingRegional(false);
       return;
     }
 
     const controller = new AbortController();
     setLoadingRegional(true);
-    setRegionalError(null);
+    setRegionalNotice(null);
 
     void aurixApi
       .fetchRegionalIndia({ tag: regionalTag, limit: 16 }, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
         const nextTracks = Array.isArray(res?.tracks) ? res.tracks : [];
-        setYoutubeReady(Boolean(res?.youtubeConfigured));
+        const nextNotice = res?.quotaLimited ? res.notice || 'Search is limited right now, showing saved results.' : null;
         setRegionalTracks(nextTracks);
-        setRegionalError(res?.youtubeError ?? null);
-        if (res?.youtubeConfigured && !res?.youtubeError) {
-          regionalCacheRef.current.set(cacheKey, nextTracks);
+        setRegionalNotice(nextNotice);
+        if (nextTracks.length > 0) {
+          regionalCacheRef.current.set(cacheKey, { tracks: nextTracks, notice: nextNotice });
         }
       })
       .catch((err) => {
         if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
         setRegionalTracks([]);
-        setRegionalError({
-          reason: 'requestFailed',
-          message: err instanceof Error ? err.message : 'Failed to load Regional: India feed.',
-        });
+        setRegionalNotice('Search is limited right now, showing saved results.');
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -274,21 +256,21 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     return () => controller.abort();
   }, [mode, regionalTag]);
 
-  // Explore tab: load full-length YouTube Music tracks by Trending or Genre
+  // Explore tab: load discovery tracks by Trending or Genre (iTunes + cached video IDs)
   useEffect(() => {
     if (mode !== 'explore') return;
 
     const cached = discoverCacheRef.current.get(discoverTab);
     if (cached) {
-      setDiscoverTracks(cached);
-      setDiscoverError(null);
+      setDiscoverTracks(cached.tracks);
+      setDiscoverNotice(cached.notice);
       setLoadingDiscover(false);
       return;
     }
 
     const controller = new AbortController();
     setLoadingDiscover(true);
-    setDiscoverError(null);
+    setDiscoverNotice(null);
 
     void aurixApi
       .fetchExploreDiscover(
@@ -300,20 +282,17 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       .then((res) => {
         if (controller.signal.aborted) return;
         const nextTracks = Array.isArray(res?.tracks) ? res.tracks : [];
-        setYoutubeReady(Boolean(res?.youtubeConfigured));
+        const nextNotice = res?.quotaLimited ? res.notice || 'Search is limited right now, showing saved results.' : null;
         setDiscoverTracks(nextTracks);
-        setDiscoverError(res?.youtubeError ?? null);
-        if (res?.youtubeConfigured && !res?.youtubeError) {
-          discoverCacheRef.current.set(discoverTab, nextTracks);
+        setDiscoverNotice(nextNotice);
+        if (nextTracks.length > 0) {
+          discoverCacheRef.current.set(discoverTab, { tracks: nextTracks, notice: nextNotice });
         }
       })
       .catch((err) => {
         if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
         setDiscoverTracks([]);
-        setDiscoverError({
-          reason: 'requestFailed',
-          message: err instanceof Error ? err.message : 'Failed to load YouTube Music discovery.',
-        });
+        setDiscoverNotice('Search is limited right now, showing saved results.');
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -434,7 +413,10 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
 
     setLoadingAlbumId(album.id);
     try {
-      const res = await aurixApi.fetchAlbumTracks(album.id);
+      const res = await aurixApi.fetchAlbumTracks(album.id, undefined, {
+        title: album.title,
+        artist: album.artistName,
+      });
       const queue = res.tracks.length > 0 ? res.tracks : dedupedLocal;
       if (queue.length > 0) {
         playTrack(queue[0], queue);
@@ -461,7 +443,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Explore</h1>
           <p className="text-sm text-[#A0A0A0] mt-1">
-            Audio-first Indian playback across Tollywood, Bollywood, Kollywood, and Sandalwood powered by YouTube Data API v3.
+            Audio-first Indian playback across Tollywood, Bollywood, Kollywood, and Sandalwood.
           </p>
         </div>
 
@@ -516,25 +498,20 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
             ))}
           </div>
 
+          {regionalNotice && (
+            <div
+              role="status"
+              className="px-4 py-3 rounded-2xl bg-[#111111]/85 border border-white/10 flex items-center gap-2.5 text-xs text-[#C8C8D2]"
+            >
+              <AlertCircle className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+              <span>{regionalNotice}</span>
+            </div>
+          )}
+
           {loadingRegional ? (
             <div className="p-6 rounded-2xl bg-[#111111]/85 border border-white/10 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
               <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
-              <span>Fetching audio-only {activeTagLabel} tracks from YouTube Data API v3…</span>
-            </div>
-          ) : regionalError ? (
-            <div
-              role="alert"
-              className="p-5 rounded-2xl bg-[#171111] border border-red-400/30 flex items-start gap-3 text-left"
-            >
-              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#F5F5F5]">
-                  {formatApiErrorBanner(regionalError)}
-                </p>
-                <p className="text-xs text-[#A0A0A0]">
-                  Verify that <span className="font-mono text-[#F5F5F5]">YOUTUBE_API_KEY</span> in Settings &gt; Secrets has YouTube Data API v3 enabled and allows server requests.
-                </p>
-              </div>
+              <span>Loading {activeTagLabel} tracks…</span>
             </div>
           ) : regionalTracks.length > 0 ? (
             <div className="bg-[#0E0E0E]/85 border border-white/10 rounded-2xl p-2 divide-y divide-white/[0.06]">
@@ -600,20 +577,20 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
             ))}
           </div>
 
+          {discoverNotice && (
+            <div
+              role="status"
+              className="px-4 py-3 rounded-2xl bg-[#111111] border border-white/10 flex items-center gap-2.5 text-xs text-[#C8C8D2]"
+            >
+              <AlertCircle className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+              <span>{discoverNotice}</span>
+            </div>
+          )}
+
           {loadingDiscover ? (
             <div className="p-6 rounded-2xl bg-[#111111] border border-white/10 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
               <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
-              <span>Loading YouTube Music tracks…</span>
-            </div>
-          ) : discoverError ? (
-            <div
-              role="alert"
-              className="p-5 rounded-2xl bg-[#171111] border border-red-400/30 flex items-start gap-3 text-left"
-            >
-              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
-              <p className="text-xs font-medium text-[#F5F5F5]">
-                {formatApiErrorBanner(discoverError)}
-              </p>
+              <span>Loading discovery tracks…</span>
             </div>
           ) : discoverTracks.length > 0 ? (
             <div className="bg-[#111111] border border-white/10 rounded-2xl p-2 divide-y divide-white/[0.06]">
@@ -781,9 +758,9 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     globalSearchResult !== null &&
     globalSearchResult.query.trim().toLowerCase() === q;
 
-  const activeYouTubeError =
-    serverSettledForQuery && globalSearchResult?.youtubeError
-      ? globalSearchResult.youtubeError
+  const activeSearchNotice =
+    serverSettledForQuery && globalSearchResult?.quotaLimited
+      ? globalSearchResult.notice || 'Search is limited right now, showing saved results.'
       : null;
 
   const visibleFilterEmpty =
@@ -799,7 +776,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       <div>
         <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Search</h1>
         <p className="text-sm text-[#A0A0A0] mt-1">
-          Live search powered by YouTube Data API v3 (India) merged with Supabase tracks — grouped into Songs, Artists, and Albums with YouTube IFrame playback.
+          Find songs, artists, and albums instantly — tap any song to stream full-length audio.
         </p>
       </div>
 
@@ -820,7 +797,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         >
           <SearchIcon className="w-5 h-5 text-[#A0A0A0] shrink-0" />
           <label htmlFor="global-search-input" className="sr-only">
-            Search Indian and global songs, artists, or albums via YouTube Data API v3
+            Search songs, artists, or albums
           </label>
           <input
             id="global-search-input"
@@ -866,7 +843,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                 );
               }
             }}
-            placeholder="Search songs, Indian artists, or albums via YouTube Music…"
+            placeholder="Search songs, artists, or albums…"
             className="flex-1 bg-transparent text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none min-w-0"
           />
           {searchingGlobal && (
@@ -1019,37 +996,29 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
           {searchingGlobal && !hasAnyResults && (
             <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
               <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
-              <span>Searching YouTube Data API v3 (India) and Supabase tracks…</span>
+              <span>Searching songs, artists, and albums…</span>
             </div>
           )}
 
-          {/* Actual YouTube API Error Banner */}
-          {activeYouTubeError && (
+          {/* Friendly Quota / Saved-Results Notice */}
+          {activeSearchNotice && (
             <div
-              role="alert"
-              className="rounded-2xl bg-[#1A1111] border border-red-400/35 p-5 flex items-start gap-3"
+              role="status"
+              data-testid="search-quota-notice"
+              className="rounded-2xl bg-[#141416] border border-white/15 px-4 py-3 flex items-center gap-2.5 text-xs text-[#D4D4DC]"
             >
-              <AlertCircle className="w-5 h-5 text-red-300 shrink-0 mt-0.5" />
-              <div className="space-y-1 min-w-0">
-                <p className="text-sm font-semibold text-[#F5F5F5]">
-                  {formatApiErrorBanner(activeYouTubeError)}
-                </p>
-                <p className="text-xs text-[#B5B5B5]">
-                  {!youtubeReady
-                    ? 'Add a valid YOUTUBE_API_KEY in Settings > Secrets with YouTube Data API v3 enabled.'
-                    : 'Check your YOUTUBE_API_KEY in Settings > Secrets and ensure YouTube Data API v3 is enabled in Google Cloud Console without browser-only referrer restrictions.'}
-                </p>
-              </div>
+              <AlertCircle className="w-4 h-4 text-[#A0A0A0] shrink-0" />
+              <span>{activeSearchNotice}</span>
             </div>
           )}
 
-          {serverSettledForQuery && !hasAnyResults && !activeYouTubeError && (
+          {serverSettledForQuery && !hasAnyResults && (
             <div
               role="status"
               className="liquid-glass rounded-2xl p-8 text-center space-y-2"
             >
               <p className="text-sm font-medium text-[#F5F5F5]">
-                No results for &apos;{trimmedQuery}&apos; across YouTube Music and Supabase tracks.
+                No results for &apos;{trimmedQuery}&apos;.
               </p>
               <p className="text-xs text-[#A0A0A0]">
                 Try another song title, Indian artist name (e.g. Anirudh Ravichander, A.R. Rahman, Arijit Singh), or album name.

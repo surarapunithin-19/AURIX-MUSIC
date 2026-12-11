@@ -75,8 +75,11 @@ export type AudioMatchTier = 'topic' | 'official-audio' | 'label-audio' | 'video
 export interface Track {
   id: string;
   externalId?: string;
-  source?: 'aurix' | 'youtube';
+  source?: 'aurix' | 'youtube' | 'itunes';
   youtubeVideoId?: string;
+  needsVideoResolution?: boolean;
+  itunesTrackId?: string;
+  itunesCollectionId?: string;
   audioMatchTier?: AudioMatchTier;
   isAudioFallback?: boolean;
   albumId: string;
@@ -333,6 +336,20 @@ export interface MadeForYouSuggestion {
   reason: string;
 }
 
+export interface YouTubeQuotaStatusSummary {
+  dateKey: string;
+  unitsUsed: number;
+  softLimit: number;
+  dailyLimit: number;
+  remainingSearchUnits: number;
+  searchCalls: number;
+  videosCalls: number;
+  playlistCalls: number;
+  quotaLimited: boolean;
+  exhaustedByApi: boolean;
+  message: string | null;
+}
+
 export interface HomeFeedResponse {
   madeForYou: MadeForYouSuggestion[];
   trendingIndia: Track[];
@@ -342,6 +359,8 @@ export interface HomeFeedResponse {
   tasteProfile: TasteProfile;
   hasHistory: boolean;
   youtubeConfigured: boolean;
-  youtubeError?: { status?: number; reason?: string; message: string } | null;
+  quotaLimited?: boolean;
+  notice?: string | null;
 }
+
 

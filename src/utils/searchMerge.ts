@@ -1,15 +1,23 @@
 import type { Album, Artist, Track } from '../types/aurix.ts';
-import { isFullLengthAudioTrack, rankTrackSearchMatches } from './audioSync.ts';
+import {
+  isFullLengthAudioTrack,
+  isPlayableYouTubeTrack,
+  isResolvableCatalogTrack,
+  rankTrackSearchMatches,
+} from './audioSync.ts';
 
 export interface GlobalSearchInput {
   query: string;
   localTracks: Track[];
   supabaseTracks?: Track[];
   youtubeTracks?: Track[];
+  itunesTracks?: Track[];
   localArtists: Artist[];
   youtubeArtists?: Artist[];
+  itunesArtists?: Artist[];
   localAlbums: Album[];
   youtubeAlbums?: Album[];
+  itunesAlbums?: Album[];
 }
 
 export interface GlobalSearchResult {
@@ -72,9 +80,10 @@ function matchesAlbumPartial(album: Album, qLower: string): boolean {
 }
 
 /**
- * Merges and de-duplicates live YouTube Data API v3, Supabase tracks, and local catalog matches
- * into case-insensitive partial-match Songs, Artists, and Albums groups.
- * Never invents or falls back to unrelated tracks.
+ * Merges and de-duplicates iTunes Search API catalog hits, cached YouTube matches,
+ * Supabase tracks, and local catalog matches into case-insensitive Songs, Artists,
+ * and Albums groups. When a song exists both as an unresolved iTunes hit and a cached
+ * YouTube video match, the cached playable YouTube match always wins (with iTunes cover art).
  */
 export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSearchResult {
   const qLower = input.query.trim().toLowerCase();
@@ -82,17 +91,22 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
     return { songs: [], artists: [], albums: [] };
   }
 
-  // 1. Merge & de-duplicate full-length Songs
-  // YouTube tracks are retrieved live from YouTube Data API v3 for this query
+  // 1. Merge & de-duplicate Songs (preferring already-cached playable YouTube matches)
   const verifiedYouTubeTracks = (input.youtubeTracks ?? []).filter((t) =>
     isFullLengthAudioTrack(t)
+  );
+  const validItunesTracks = (input.itunesTracks ?? []).filter((t) =>
+    isResolvableCatalogTrack(t)
   );
   const trackCandidates: Track[] = [
     ...verifiedYouTubeTracks,
     ...(input.supabaseTracks ?? []).filter(
       (t) => isFullLengthAudioTrack(t) && matchesTrackPartial(t, qLower)
     ),
-    ...input.localTracks.filter((t) => isFullLengthAudioTrack(t) && matchesTrackPartial(t, qLower)),
+    ...input.localTracks.filter(
+      (t) => isFullLengthAudioTrack(t) && matchesTrackPartial(t, qLower)
+    ),
+    ...validItunesTracks,
   ];
 
   const seenTrackIds = new Set<string>();
@@ -108,7 +122,25 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
 
     const existing = seenTitleArtist.get(sigKey);
     if (existing) {
-      if (track.playCount > existing.playCount) {
+      const existingPlayable = isPlayableYouTubeTrack(existing);
+      const nextPlayable = isPlayableYouTubeTrack(track);
+
+      if (!existingPlayable && nextPlayable) {
+        // Upgrade unresolved iTunes hit to cached playable YouTube track while keeping crisp iTunes art
+        seenTitleArtist.set(sigKey, {
+          ...track,
+          coverUrl: existing.coverUrl || track.coverUrl,
+          albumTitle: existing.albumTitle || track.albumTitle,
+        });
+      } else if (existingPlayable && !nextPlayable) {
+        // Keep cached playable YouTube track, enrich square art from iTunes if needed
+        if (
+          track.coverUrl &&
+          (!existing.coverUrl || /i\.ytimg\.com/i.test(existing.coverUrl))
+        ) {
+          seenTitleArtist.set(sigKey, { ...existing, coverUrl: track.coverUrl });
+        }
+      } else if (track.playCount > existing.playCount) {
         seenTitleArtist.set(sigKey, track);
       }
       continue;
@@ -122,26 +154,29 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
   const allUniqueSongs = Array.from(seenTitleArtist.values());
   const rankedMatched = rankTrackSearchMatches(allUniqueSongs, qLower);
   const rankedIds = new Set(rankedMatched.map((t) => t.id));
-  // Preserve verified YouTube API results even when artist/film name lives in YouTube metadata
-  const remainingYouTube = allUniqueSongs.filter(
-    (t) => t.source === 'youtube' && !rankedIds.has(t.id)
+  // Preserve direct API results even when film/composer name differs slightly from track title
+  const remainingExternal = allUniqueSongs.filter(
+    (t) => (t.source === 'youtube' || t.source === 'itunes') && !rankedIds.has(t.id)
   );
-  const dedupedSongs = [...rankedMatched, ...remainingYouTube];
+  const dedupedSongs = [...rankedMatched, ...remainingExternal];
 
   // 2. Merge & de-duplicate Artists
   const derivedArtistsFromSongs: Artist[] = dedupedSongs
-    .filter((t) => t.source === 'youtube' || t.artistName.toLowerCase().includes(qLower))
+    .filter(
+      (t) =>
+        t.source === 'youtube' ||
+        t.source === 'itunes' ||
+        t.artistName.toLowerCase().includes(qLower)
+    )
     .map((t) => ({
       id: t.artistId,
       name: t.artistName,
       slug: normalizeKey(t.artistName).replace(/\s+/g, '-') || t.artistId,
       avatarUrl: t.coverUrl,
-      bio:
-        t.source === 'youtube'
-          ? 'Official full-length music streaming on AURIX via YouTube IFrame Player.'
-          : `Artist streaming full-length ${t.rights.licenseType} music on AURIX.`,
+      bio: `Official releases by ${t.artistName} streaming on AURIX.`,
       verified: true,
       region: t.region || 'India',
+      industries: t.industry ? [t.industry] : undefined,
       genres: [t.genre],
       followerCount: Math.max(240, Math.round(t.playCount / 4)),
       monthlyListeners: Math.max(1200, t.playCount),
@@ -149,6 +184,7 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
 
   const artistCandidates: Artist[] = [
     ...input.localArtists.filter((a) => matchesArtistPartial(a, qLower)),
+    ...(input.itunesArtists ?? []),
     ...(input.youtubeArtists ?? []),
     ...derivedArtistsFromSongs,
   ];
@@ -175,6 +211,7 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
     .filter(
       (t) =>
         t.source === 'youtube' ||
+        t.source === 'itunes' ||
         t.albumTitle.toLowerCase().includes(qLower) ||
         t.artistName.toLowerCase().includes(qLower)
     )
@@ -184,13 +221,14 @@ export function mergeAndDedupeGlobalSearch(input: GlobalSearchInput): GlobalSear
       artistName: t.artistName,
       title: t.albumTitle,
       coverUrl: t.coverUrl,
-      releaseYear: Number.parseInt(t.createdAt.slice(0, 4), 10) || new Date().getFullYear(),
+      releaseYear: Number.parseInt((t.createdAt || '').slice(0, 4), 10) || new Date().getFullYear(),
       releaseType: 'album',
       genre: t.genre,
     }));
 
   const albumCandidates: Album[] = [
     ...input.localAlbums.filter((a) => matchesAlbumPartial(a, qLower)),
+    ...(input.itunesAlbums ?? []),
     ...(input.youtubeAlbums ?? []),
     ...derivedAlbumsFromSongs,
   ];

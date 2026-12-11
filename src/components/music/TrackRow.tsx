@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Heart, ListPlus, Pause, Play, Radio } from 'lucide-react';
+import { Heart, ListPlus, Loader2, Pause, Play, Radio } from 'lucide-react';
 import { usePlayer } from '../../context/PlayerContext';
 import { useAurixStore } from '../../store/useAurixStore';
 import type { Track } from '../../types/aurix';
-import { formatDuration } from '../../utils/audioSync';
+import { formatDuration, isPlayableYouTubeTrack } from '../../utils/audioSync';
 import { Artwork } from '../common/Artwork';
 import { NotInterestedSheet } from './NotInterestedSheet';
 
@@ -31,7 +31,7 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
   actionBadgeLabel,
   enableNotInterested = true,
 }) => {
-  const { currentTrack, isPlaying, playTrack, togglePlay, addToQueue } = usePlayer();
+  const { currentTrack, isPlaying, resolvingTrackId, playTrack, togglePlay, addToQueue } = usePlayer();
   const {
     favourites,
     toggleFavourite,
@@ -56,11 +56,14 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
   useEffect(() => clearHoldTimer, []);
 
   const isActive = currentTrack?.id === track.id;
+  const isResolving = resolvingTrackId === track.id;
   const isLiked = favourites.includes(track.id);
   const secondaryMeta = (subtitleExtra ?? track.albumTitle ?? '').trim();
 
   const handlePlay = () => {
-    mergeCatalogTracks([track]);
+    if (isPlayableYouTubeTrack(track)) {
+      mergeCatalogTracks([track]);
+    }
     if (isActive) {
       togglePlay();
     } else {
@@ -127,10 +130,12 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
           <Artwork src={track.coverUrl} alt={`${track.title} artwork`} className="w-11 h-11" rounded="lg" />
           <span
             className={`absolute inset-0 flex items-center justify-center bg-black/55 transition-opacity ${
-              isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+              isActive || isResolving ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
             }`}
           >
-            {isActive && isPlaying ? (
+            {isResolving ? (
+              <Loader2 className="w-4 h-4 text-[#F5F5F5] animate-spin" />
+            ) : isActive && isPlaying ? (
               <Pause className="w-4 h-4 text-[#F5F5F5] fill-[#F5F5F5]" />
             ) : (
               <Play className="w-4 h-4 text-[#F5F5F5] fill-[#F5F5F5] ml-0.5" />

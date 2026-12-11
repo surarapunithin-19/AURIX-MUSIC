@@ -6,7 +6,7 @@ import type {
   TopArtistSummary,
   Track,
 } from '../types/aurix.ts';
-import { isPlayableYouTubeTrack } from './audioSync.ts';
+import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from './audioSync.ts';
 import {
   classifyTrackIndustry,
   isFourIndustryTrack,
@@ -344,7 +344,7 @@ export function selectMadeForYouTracks(params: {
   const seenVideoIds = new Set<string>();
 
   for (const track of params.candidatePool) {
-    if (track.approvalStatus !== 'approved' || !isPlayableYouTubeTrack(track)) continue;
+    if (track.approvalStatus !== 'approved' || !isResolvableCatalogTrack(track)) continue;
     if (!isFourIndustryTrack(track)) continue;
     if (matchesNotInterested(track, excludedTrackIds, notInterestedArtists)) continue;
 

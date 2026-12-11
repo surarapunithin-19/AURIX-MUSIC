@@ -7,7 +7,8 @@ import {
 } from '../src/utils/audioMatching.ts';
 import { isFullLengthAudioTrack } from '../src/utils/audioSync.ts';
 import { normalizeSongMatchKey } from '../src/utils/playerHelpers.ts';
-import { isYouTubeConfigured, searchYouTubeMusic } from './youtube.ts';
+import { isYouTubeConfigured } from './youtube.ts';
+import { youtubeQuota } from './youtubeQuota.ts';
 
 export interface SuggestedSongSpec {
   title: string;
@@ -280,24 +281,7 @@ export async function generateAiPlaylistFromPrompt(params: {
   const askGemini = params.deps?.askGemini ?? defaultAskGemini;
   const lookupItunes = params.deps?.lookupItunes ?? ((t, a) => searchItunesMetadata(t, a));
   const isYtReady = params.deps?.isYouTubeAvailable ?? isYouTubeConfigured;
-  const lookupYouTube =
-    params.deps?.lookupYouTube ??
-    (async (
-      q: string,
-      opts?: { targetTitle?: string; targetArtist?: string; targetDurationSeconds?: number }
-    ) => {
-      const res = await searchYouTubeMusic(q, {
-        regionCode: 'IN',
-        regionLabel: 'India',
-        limit: 8,
-        targetDurationSeconds: opts?.targetDurationSeconds,
-      });
-      const ranked = rankAndFilterAudioFirstTracks(
-        res.tracks.filter((t) => isFullLengthAudioTrack(t)),
-        { targetDurationSeconds: opts?.targetDurationSeconds }
-      );
-      return ranked[0] ?? null;
-    });
+  const hasExplicitYouTubeLookup = Boolean(params.deps?.lookupYouTube);
 
   const draft = await askGemini(cleanPrompt);
 
@@ -305,7 +289,9 @@ export async function generateAiPlaylistFromPrompt(params: {
   const playableTracks: Track[] = [];
   const seenTrackIds = new Set<string>();
   let youtubeCallsUsed = 0;
-  const MAX_YOUTUBE_SEARCHES_PER_PLAYLIST = 8;
+  // In production, do NOT burn YouTube search.list quota eagerly when building an AI playlist:
+  // return cached tracks + resolvable iTunes tracks that resolve lazily when the user taps play.
+  const MAX_YOUTUBE_SEARCHES_PER_PLAYLIST = hasExplicitYouTubeLookup ? 4 : 0;
 
   // First pass: check local catalog + iTunes metadata concurrently (zero YouTube quota)
   const preMatched = await Promise.all(
@@ -361,10 +347,16 @@ export async function generateAiPlaylistFromPrompt(params: {
     const searchArtist = itunes?.artistName || suggestion.artist;
 
     let ytTrack: Track | null = null;
-    if (isYtReady() && youtubeCallsUsed < MAX_YOUTUBE_SEARCHES_PER_PLAYLIST) {
+    if (
+      hasExplicitYouTubeLookup &&
+      params.deps?.lookupYouTube &&
+      isYtReady() &&
+      youtubeQuota.canCallSearch() &&
+      youtubeCallsUsed < MAX_YOUTUBE_SEARCHES_PER_PLAYLIST
+    ) {
       youtubeCallsUsed += 1;
       try {
-        ytTrack = await lookupYouTube(`${searchTitle} ${searchArtist} official audio`, {
+        ytTrack = await params.deps.lookupYouTube(`${searchTitle} ${searchArtist} official audio`, {
           targetTitle: searchTitle,
           targetArtist: searchArtist,
           targetDurationSeconds: itunes?.durationSeconds,
@@ -401,16 +393,48 @@ export async function generateAiPlaylistFromPrompt(params: {
     }
 
     if (itunes) {
+      const slug = `${normalizeSongMatchKey(itunes.trackName)}-${normalizeSongMatchKey(itunes.artistName)}`
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 48);
+      const lazyTrack: Track = {
+        id: `it-ai-${slug || crypto.randomUUID().slice(0, 8)}`,
+        source: 'itunes',
+        youtubeVideoId: undefined,
+        needsVideoResolution: true,
+        albumId: `it-alb-${slug || 'single'}`,
+        albumTitle: itunes.collectionName,
+        artistId: `yt-art-${normalizeSongMatchKey(itunes.artistName).replace(/[^a-z0-9]+/g, '-') || 'artist'}`,
+        artistName: itunes.artistName,
+        title: itunes.trackName,
+        durationSeconds: itunes.durationSeconds,
+        audioUrl: '',
+        coverUrl: itunes.artworkUrl,
+        genre: itunes.primaryGenreName,
+        moods: ['full-length'],
+        region: 'India',
+        playCount: 15000,
+        approvalStatus: 'approved',
+        isExternal: true,
+        externalSource: 'iTunes Catalog',
+        rights: {
+          licenseType: 'Official Music Catalog',
+          rightsHolder: itunes.artistName,
+          territories: ['WORLDWIDE'],
+          verified: true,
+        },
+        createdAt: new Date().toISOString(),
+      };
       items.push({
         id: `ai-item-${crypto.randomUUID().slice(0, 8)}`,
         suggestedTitle: itunes.trackName,
         suggestedArtist: itunes.artistName,
-        track: null,
+        track: lazyTrack,
         coverUrl: itunes.artworkUrl,
         albumTitle: itunes.collectionName,
         durationSeconds: itunes.durationSeconds,
         matchSource: 'itunes-metadata',
-        playable: false,
+        playable: true,
       });
     }
   }

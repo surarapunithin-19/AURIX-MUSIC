@@ -13,7 +13,14 @@ import {
 } from 'lucide-react';
 import { aurixApi, type PersistenceStatusInfo } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
-import type { AdminAuditLog, JamRoom, ModerationReport, Track, UserProfile } from '../types/aurix';
+import type {
+  AdminAuditLog,
+  JamRoom,
+  ModerationReport,
+  Track,
+  UserProfile,
+  YouTubeQuotaStatusSummary,
+} from '../types/aurix';
 import { validatePassword } from '../utils/authValidation';
 
 export const AdminPage: React.FC = () => {
@@ -58,6 +65,7 @@ export const AdminPage: React.FC = () => {
       reason?: string;
       message?: string;
     };
+    youtubeQuota?: YouTubeQuotaStatusSummary;
     supabaseConfigured?: boolean;
     persistenceStatus?: PersistenceStatusInfo;
   } | null>(null);
@@ -284,31 +292,55 @@ export const AdminPage: React.FC = () => {
             ))}
           </div>
 
-          {/* YouTube Data API v3 & Supabase Integration Status */}
+          {/* YouTube Daily Quota & Supabase Integration Status */}
           <section className="bg-[#111111] border border-white/10 rounded-2xl p-6 space-y-3">
             <h2 className="text-sm font-semibold text-[#F5F5F5] flex items-center gap-2">
               <Radio className="w-4 h-4 text-[#A0A0A0]" />
-              <span>Catalog Integrations</span>
+              <span>Catalog Integrations &amp; Quota Guard</span>
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3.5 rounded-xl bg-[#171717] border border-white/10 space-y-1">
-                <p className="font-medium text-[#F5F5F5]">YouTube Data API v3 (regionCode=IN)</p>
-                <p className="text-[#A0A0A0]">
-                  {overview.youtubeConfigured
-                    ? overview.youtubeStatus?.ok === false
-                      ? `API Error (${overview.youtubeStatus.status ?? 'err'} ${overview.youtubeStatus.reason ?? ''}): ${overview.youtubeStatus.message ?? 'Request failed'}`
-                      : 'YOUTUBE_API_KEY configured in Secrets for live search & YouTube IFrame playback.'
-                    : 'Set YOUTUBE_API_KEY in Settings > Secrets to enable live YouTube Music search.'}
-                </p>
+              <div className="p-3.5 rounded-xl bg-[#171717] border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-medium text-[#F5F5F5]">YouTube Daily Quota ({overview.youtubeQuota?.dateKey || 'Today'})</p>
+                  {overview.youtubeQuota?.quotaLimited && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 text-[10px] font-medium">
+                      Saved-Results Mode
+                    </span>
+                  )}
+                </div>
+                {overview.youtubeQuota ? (
+                  <>
+                    <p className="font-mono-tabular text-[#F5F5F5]">
+                      {overview.youtubeQuota.unitsUsed.toLocaleString()} / {overview.youtubeQuota.softLimit.toLocaleString()} search cap{' '}
+                      <span className="text-[#8E8E8E]">
+                        ({overview.youtubeQuota.dailyLimit.toLocaleString()} daily limit)
+                      </span>
+                    </p>
+                    <p className="text-[#A0A0A0]">
+                      Calls today: {overview.youtubeQuota.searchCalls} search.list (100u) · {overview.youtubeQuota.videosCalls} videos.list (1u) · {overview.youtubeQuota.playlistCalls} playlistItems.list (1u)
+                    </p>
+                    {overview.youtubeQuota.quotaLimited && (
+                      <p className="text-amber-200/90">
+                        {overview.youtubeQuota.message}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-[#A0A0A0]">
+                    {overview.youtubeConfigured
+                      ? 'Playback resolver active with iTunes-first search and permanent video ID caching.'
+                      : 'Serving iTunes catalog & saved results (configure YOUTUBE_API_KEY for on-demand playback resolution).'}
+                  </p>
+                )}
               </div>
               <div className="p-3.5 rounded-xl bg-[#171717] border border-white/10 space-y-1">
                 <p className="font-medium text-[#F5F5F5]">Account &amp; Session Storage (Supabase)</p>
                 <p className="text-[#A0A0A0]">
                   {overview.supabaseConfigured
-                    ? 'Connected to Supabase (public.users & public.sessions) — accounts and 30-day sessions persist across deploys.'
+                    ? 'Connected to Supabase (users, sessions, permanent video cache & 24h search cache).'
                     : activePersistenceStatus?.warning
                       ? 'Warning: Supabase is not configured in production. Accounts and sessions will not persist across restarts.'
-                      : 'Development local store (.aurix-data). Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in production so accounts and sessions persist.'}
+                      : 'Development local store (.aurix-data). Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in production so accounts, sessions, and caches persist.'}
                 </p>
               </div>
             </div>

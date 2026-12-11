@@ -25,7 +25,7 @@ import type {
   Track,
   UserProfile,
 } from '../types/aurix';
-import { isPlayableYouTubeTrack } from '../utils/audioSync';
+import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from '../utils/audioSync';
 import { matchesNotInterested } from '../utils/industryTrending';
 import {
   buildTasteProfile,
@@ -517,12 +517,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
         const latestNotArtists = get().notInterestedArtists;
         const filteredTrending = feed.trendingIndia.filter(
           (t) =>
-            isPlayableYouTubeTrack(t) &&
+            isResolvableCatalogTrack(t) &&
             !matchesNotInterested(t, latestNotTracks, latestNotArtists)
         );
         const filteredMadeForYou = feed.madeForYou.filter(
           (m) =>
-            isPlayableYouTubeTrack(m.track) &&
+            isResolvableCatalogTrack(m.track) &&
             !matchesNotInterested(m.track, latestNotTracks, latestNotArtists)
         );
 

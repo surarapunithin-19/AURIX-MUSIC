@@ -305,6 +305,38 @@ export function isFullLengthAudioTrack(
 }
 
 /**
+ * Checks whether a track can be displayed in search/discovery/trending lists:
+ * either already backed by a verified full-length YouTube video ID, or a clean
+ * iTunes catalog metadata track (with no 30s preview URL) that resolves to full-length
+ * YouTube audio on demand when the user taps play.
+ */
+export function isResolvableCatalogTrack(
+  track:
+    | (Pick<Track, 'durationSeconds' | 'isExternal' | 'externalSource'> & {
+        title?: string;
+        artistName?: string;
+        youtubeVideoId?: string | null;
+        source?: Track['source'] | string;
+        audioUrl?: string;
+        needsVideoResolution?: boolean;
+        rights?: { licenseType?: string };
+      })
+    | null
+    | undefined
+): boolean {
+  if (!track) return false;
+  if (isPlayableYouTubeTrack(track)) return true;
+  if (track.source !== 'itunes') return false;
+  if (!track.title?.trim() || !track.artistName?.trim()) return false;
+  const url = (track.audioUrl || '').trim();
+  if (url && /itunes\.apple\.com|preview/i.test(url)) return false;
+  if (!Number.isFinite(track.durationSeconds) || track.durationSeconds < 45 || track.durationSeconds > 2400) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Fast, deterministic relevance ranking for track search results:
  * exact title > title prefix > artist prefix > title/artist token match > album/genre/mood > playCount.
  */
@@ -320,7 +352,7 @@ export function rankTrackSearchMatches(tracks: Track[], query: string): Track[] 
     const artist = track.artistName.toLowerCase();
     const album = track.albumTitle.toLowerCase();
     const genre = track.genre.toLowerCase();
-    const moods = track.moods.join(' ').toLowerCase();
+    const moods = (track.moods ?? []).join(' ').toLowerCase();
 
     let score = 0;
     if (title === q) score += 120;

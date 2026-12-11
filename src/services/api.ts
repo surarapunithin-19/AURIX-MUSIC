@@ -16,6 +16,7 @@ import type {
   TrackLyrics,
   UserPreferences,
   UserProfile,
+  YouTubeQuotaStatusSummary,
 } from '../types/aurix';
 import {
   clearEmbeddedSessionToken,
@@ -226,12 +227,6 @@ export interface FriendSummary {
   currentTrackId?: string | null;
 }
 
-export interface YouTubeApiError {
-  status?: number;
-  reason?: string;
-  message: string;
-}
-
 export interface CatalogPayload {
   currentUser?: UserProfile | null;
   tracks: Track[];
@@ -383,7 +378,9 @@ export const aurixApi = {
       tracks: Track[];
       youtubeConfigured?: boolean;
       source?: string;
-      youtubeError?: YouTubeApiError | null;
+      fromCache?: boolean;
+      quotaLimited?: boolean;
+      notice?: string | null;
     }>(`/api/external/search?q=${encodeURIComponent(query)}`, { signal });
   },
 
@@ -395,13 +392,40 @@ export const aurixApi = {
       albums: Album[];
       supabaseConfigured: boolean;
       youtubeConfigured: boolean;
-      youtubeError?: YouTubeApiError | null;
+      fromCache?: boolean;
+      quotaLimited?: boolean;
+      notice?: string | null;
     }>(`/api/search/global?q=${encodeURIComponent(query)}`, { signal });
   },
 
-  fetchAlbumTracks(albumId: string, signal?: AbortSignal) {
+  resolveTrackPlayback(track: Pick<Track, 'title' | 'artistName' | 'albumTitle' | 'durationSeconds' | 'coverUrl' | 'genre' | 'industry' | 'youtubeVideoId'>) {
+    return request<{
+      track: Track | null;
+      fromCache: boolean;
+      quotaLimited: boolean;
+      notice: string | null;
+    }>('/api/tracks/resolve', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: track.title,
+        artistName: track.artistName,
+        albumTitle: track.albumTitle,
+        durationSeconds: track.durationSeconds,
+        coverUrl: track.coverUrl,
+        genre: track.genre,
+        industry: track.industry,
+        youtubeVideoId: track.youtubeVideoId,
+      }),
+    });
+  },
+
+  fetchAlbumTracks(albumId: string, signal?: AbortSignal, meta?: { title?: string; artist?: string }) {
+    const qs = new URLSearchParams();
+    if (meta?.title) qs.set('title', meta.title);
+    if (meta?.artist) qs.set('artist', meta.artist);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ tracks: Track[] }>(
-      `/api/albums/${encodeURIComponent(albumId)}/tracks`,
+      `/api/albums/${encodeURIComponent(albumId)}/tracks${suffix}`,
       { signal }
     );
   },
@@ -418,7 +442,8 @@ export const aurixApi = {
       tag: string;
       tags: Array<{ id: string; label: string }>;
       youtubeConfigured: boolean;
-      youtubeError?: YouTubeApiError | null;
+      quotaLimited?: boolean;
+      notice?: string | null;
     }>(`/api/explore/regional-india?${qs.toString()}`, { signal });
   },
 
@@ -433,7 +458,8 @@ export const aurixApi = {
     return request<{
       artists: Artist[];
       youtubeConfigured: boolean;
-      youtubeError?: YouTubeApiError | null;
+      quotaLimited?: boolean;
+      notice?: string | null;
       query: string;
       region: string;
     }>(`/api/artists/world?${qs.toString()}`, { signal });
@@ -441,10 +467,11 @@ export const aurixApi = {
 
   fetchArtistTracks(artistId: string, signal?: AbortSignal, artistName?: string) {
     const qs = artistName ? `?name=${encodeURIComponent(artistName)}` : '';
-    return request<{ tracks: Track[]; youtubeError?: YouTubeApiError | null }>(
-      `/api/artists/${encodeURIComponent(artistId)}/tracks${qs}`,
-      { signal }
-    );
+    return request<{
+      tracks: Track[];
+      quotaLimited?: boolean;
+      notice?: string | null;
+    }>(`/api/artists/${encodeURIComponent(artistId)}/tracks${qs}`, { signal });
   },
 
   fetchExploreDiscover(
@@ -458,7 +485,8 @@ export const aurixApi = {
     return request<{
       tracks: Track[];
       youtubeConfigured: boolean;
-      youtubeError?: YouTubeApiError | null;
+      quotaLimited?: boolean;
+      notice?: string | null;
       mode: 'trending' | 'genre';
       genre?: string;
       genres: string[];
@@ -762,6 +790,7 @@ export const aurixApi = {
         reason?: string;
         message?: string;
       };
+      youtubeQuota?: YouTubeQuotaStatusSummary;
       supabaseConfigured?: boolean;
       persistenceStatus?: PersistenceStatusInfo;
     }>('/api/admin/overview');

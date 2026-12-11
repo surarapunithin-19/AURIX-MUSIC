@@ -15,15 +15,18 @@ import {
 import {
   classifyYouTubeAudioCandidate,
   scoreDurationMatch,
-  selectBestYouTubeAudioCandidate,
 } from '../src/utils/audioMatching.ts';
 import {
   decodeYouTubeEntities,
   isSafeYouTubeThumbnail,
-  parseIso8601Duration,
 } from '../src/utils/youtubeParsing.ts';
 import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
-import type { YouTubeApiError } from './youtube.ts';
+import {
+  fetchYouTubePlaylistVideos,
+  OFFICIAL_LABEL_UPLOAD_PLAYLISTS,
+  type YouTubeVideoItemDetails,
+} from './youtube.ts';
+import { QUOTA_LIMITED_USER_MESSAGE, youtubeQuota } from './youtubeQuota.ts';
 
 export const INDUSTRY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
@@ -39,22 +42,14 @@ export interface ItunesChartCandidate {
   industry: FilmIndustry;
 }
 
-export interface YouTubeVideoCandidate {
-  id: string;
-  title: string;
-  channelTitle: string;
-  publishedAt?: string;
-  durationSeconds: number;
-  thumbnailUrl?: string;
-  viewCount: number;
-  embeddable: boolean;
-}
+export type YouTubeVideoCandidate = YouTubeVideoItemDetails;
 
 interface CachedIndustryEntry {
   tracks: Track[];
   fetchedAtMs: number;
   expiresAtMs: number;
-  error?: YouTubeApiError | null;
+  quotaLimited?: boolean;
+  notice?: string | null;
 }
 
 const industryCache = new Map<IndustryFilter, CachedIndustryEntry>();
@@ -79,7 +74,24 @@ function upscaleItunesArt(url?: string): string {
     .replace(/^http:\/\//i, 'https://');
 }
 
-function isCleanItunesCandidate(title: string, artistName: string, genre: string, durationSeconds: number): boolean {
+function slugifyId(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 48) || 'track'
+  );
+}
+
+function isCleanItunesCandidate(
+  title: string,
+  artistName: string,
+  genre: string,
+  durationSeconds: number
+): boolean {
   if (!title.trim() || !artistName.trim()) return false;
   if (durationSeconds > 0 && (durationSeconds < 90 || durationSeconds > 480)) return false;
   const combined = `${title} ${artistName} ${genre}`;
@@ -105,7 +117,6 @@ export async function fetchAppleMusicIndiaRssCandidates(
   const timer = setTimeout(() => controller.abort(), 5000);
 
   try {
-    // Primary Apple Marketing Tools RSS v2
     const resp = await fetchFn(
       'https://rss.applemarketingtools.com/api/v2/in/music/most-played/50/songs.json',
       { signal: controller.signal, headers: { Accept: 'application/json' } }
@@ -151,7 +162,6 @@ export async function fetchAppleMusicIndiaRssCandidates(
       if (results.length > 0) return results;
     }
 
-    // Fallback to classic iTunes India Top Songs RSS feed
     const fallbackResp = await fetchFn(
       'https://itunes.apple.com/in/rss/topsongs/limit=50/json',
       { signal: controller.signal, headers: { Accept: 'application/json' } }
@@ -226,6 +236,7 @@ const INDUSTRY_ITUNES_QUERIES: Record<FilmIndustry, readonly string[]> = {
 
 /**
  * Fetches rich original-artist candidates from iTunes Search API (country=IN) for one industry.
+ * Zero YouTube API quota used.
  */
 export async function fetchItunesIndustryCandidates(
   industry: FilmIndustry,
@@ -308,7 +319,6 @@ export async function fetchItunesIndustryCandidates(
     })
   );
 
-  // Rank iTunes candidates: chart items first, then curated artists, then newer releases
   const curated = CURATED_INDUSTRY_ARTISTS[industry];
   return Array.from(deduped.values()).sort((a, b) => {
     const aChart = a.chartRank ? 100 - a.chartRank : 0;
@@ -360,139 +370,11 @@ function findCachedTrackForCandidate(
         coverUrl: candidate.artworkUrl || track.coverUrl,
         industry: candidate.industry,
         isTrending: true,
+        needsVideoResolution: false,
       };
     }
   }
   return bestMatch;
-}
-
-const INDUSTRY_YT_BATCH_QUERIES: Record<FilmIndustry, readonly string[]> = {
-  tollywood: [
-    'Telugu latest hit songs Topic Official Audio Aditya Music Lahari',
-    'Anirudh Devi Sri Prasad S Thaman Telugu Official Audio Lyrical',
-  ],
-  bollywood: [
-    'Bollywood latest hit songs Topic Official Audio T-Series Zee Music Arijit Singh',
-    'Pritam Shreya Ghoshal Vishal Shekhar Hindi Full Audio',
-  ],
-  kollywood: [
-    'Tamil latest hit songs Topic Official Audio Sony Music South Think Music Anirudh',
-    'A R Rahman Yuvan Shankar Raja Tamil Full Audio Lyrical',
-  ],
-  sandalwood: [
-    'Kannada latest hit songs Topic Official Audio Anand Audio PRK Audio Lahari',
-    'Arjun Janya Ravi Basrur Vijay Prakash Kannada Full Audio Lyrical',
-  ],
-};
-
-async function fetchYouTubeSearchBatch(
-  query: string,
-  apiKey: string,
-  fetchFn: typeof fetch = fetch
-): Promise<{ videos: YouTubeVideoCandidate[]; error?: YouTubeApiError }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
-  try {
-    const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
-    searchUrl.searchParams.set('key', apiKey);
-    searchUrl.searchParams.set('part', 'snippet');
-    searchUrl.searchParams.set('type', 'video');
-    searchUrl.searchParams.set('videoCategoryId', '10');
-    searchUrl.searchParams.set('videoEmbeddable', 'true');
-    searchUrl.searchParams.set('regionCode', 'IN');
-    searchUrl.searchParams.set('maxResults', '25');
-    searchUrl.searchParams.set('q', query);
-
-    const searchResp = await fetchFn(searchUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!searchResp.ok) {
-      let message = `YouTube API HTTP ${searchResp.status}`;
-      let reason: string | undefined;
-      try {
-        const j = (await searchResp.json()) as {
-          error?: { message?: string; errors?: Array<{ reason?: string }> };
-        };
-        message = j?.error?.message || message;
-        reason = j?.error?.errors?.[0]?.reason;
-      } catch {
-        // Ignore parse error
-      }
-      return { videos: [], error: { status: searchResp.status, reason, message } };
-    }
-
-    const searchJson = (await searchResp.json()) as {
-      items?: Array<{ id?: { videoId?: string } }>;
-    };
-    const ids = (searchJson.items ?? [])
-      .map((i) => i.id?.videoId)
-      .filter((id): id is string => Boolean(id));
-    if (ids.length === 0) return { videos: [] };
-
-    const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
-    videosUrl.searchParams.set('key', apiKey);
-    videosUrl.searchParams.set('part', 'contentDetails,snippet,statistics,status');
-    videosUrl.searchParams.set('id', ids.join(','));
-
-    const videosResp = await fetchFn(videosUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!videosResp.ok) {
-      return { videos: [] };
-    }
-
-    const videosJson = (await videosResp.json()) as {
-      items?: Array<{
-        id?: string;
-        snippet?: {
-          title?: string;
-          channelTitle?: string;
-          publishedAt?: string;
-          thumbnails?: {
-            maxres?: { url?: string };
-            high?: { url?: string };
-            medium?: { url?: string };
-          };
-        };
-        contentDetails?: { duration?: string };
-        status?: { embeddable?: boolean };
-        statistics?: { viewCount?: string };
-      }>;
-    };
-
-    const videos: YouTubeVideoCandidate[] = [];
-    for (const item of videosJson.items ?? []) {
-      const id = String(item.id || '').trim();
-      if (!id) continue;
-      videos.push({
-        id,
-        title: String(item.snippet?.title || ''),
-        channelTitle: String(item.snippet?.channelTitle || ''),
-        publishedAt: item.snippet?.publishedAt,
-        durationSeconds: parseIso8601Duration(item.contentDetails?.duration),
-        thumbnailUrl:
-          item.snippet?.thumbnails?.maxres?.url ||
-          item.snippet?.thumbnails?.high?.url ||
-          item.snippet?.thumbnails?.medium?.url,
-        viewCount: Number(item.statistics?.viewCount || 0),
-        embeddable: item.status?.embeddable !== false,
-      });
-    }
-    return { videos };
-  } catch (err) {
-    return {
-      videos: [],
-      error: {
-        status: 502,
-        reason: 'networkError',
-        message: err instanceof Error ? err.message : 'Unable to reach YouTube Data API v3.',
-      },
-    };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function matchYouTubeVideoToItunesCandidate(
@@ -521,6 +403,60 @@ function matchYouTubeVideoToItunesCandidate(
     if (artistMatched) return cand;
   }
   return null;
+}
+
+function industryDisplayName(industry: FilmIndustry): string {
+  if (industry === 'tollywood') return 'Tollywood';
+  if (industry === 'bollywood') return 'Bollywood';
+  if (industry === 'kollywood') return 'Kollywood';
+  return 'Sandalwood';
+}
+
+function buildItunesResolvableTrendingTrack(cand: ItunesChartCandidate): { track: Track; score: number } {
+  const artistSlug = slugifyId(cand.artistName);
+  const trackSlug = slugifyId(`${cand.title}-${cand.artistName}`);
+  const track: Track = {
+    id: `it-tr-${cand.industry}-${trackSlug}`,
+    externalId: `itunes:${cand.industry}:${trackSlug}`,
+    source: 'itunes',
+    youtubeVideoId: undefined,
+    needsVideoResolution: true,
+    albumId: `it-alb-${slugifyId(cand.albumTitle)}`,
+    albumTitle: cand.albumTitle || `${cand.title} — Single`,
+    artistId: `yt-art-${artistSlug}`,
+    artistName: cand.artistName,
+    title: cand.title,
+    durationSeconds: cand.durationSeconds || 210,
+    audioUrl: '',
+    coverUrl: cand.artworkUrl,
+    genre: industryDisplayName(cand.industry),
+    moods: ['full-length', cand.industry],
+    region: 'India',
+    industry: cand.industry,
+    playCount: cand.chartRank ? Math.max(15000, (60 - cand.chartRank) * 2500) : 25000,
+    isTrending: true,
+    approvalStatus: 'approved',
+    isExternal: true,
+    externalSource: 'iTunes Catalog',
+    rights: {
+      licenseType: 'Official Music Catalog',
+      rightsHolder: cand.artistName,
+      territories: ['WORLDWIDE'],
+      verified: true,
+    },
+    createdAt: cand.publishedAt || new Date().toISOString(),
+  };
+
+  const score =
+    scoreIndustryTrack({
+      chartRank: cand.chartRank,
+      viewCount: track.playCount,
+      publishedAt: cand.publishedAt,
+      artistName: cand.artistName,
+      industry: cand.industry,
+    }) - 15; // Slightly below already-cached YouTube matches so cached tracks float up
+
+  return { track, score };
 }
 
 function buildResolvedIndustryTrack(params: {
@@ -563,13 +499,7 @@ function buildResolvedIndustryTrack(params: {
   if (detectedIndustry !== industry) return null;
 
   const audioClass = classifyYouTubeAudioCandidate(video.title, video.channelTitle);
-
-  const artistSlug =
-    artistName
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 48) || video.id;
+  const artistSlug = slugifyId(artistName);
 
   const coverUrl =
     itunes?.artworkUrl && isSafeYouTubeThumbnail(itunes.artworkUrl)
@@ -578,20 +508,12 @@ function buildResolvedIndustryTrack(params: {
         ? video.thumbnailUrl!
         : `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`;
 
-  const industryLabel =
-    industry === 'tollywood'
-      ? 'Tollywood'
-      : industry === 'bollywood'
-        ? 'Bollywood'
-        : industry === 'kollywood'
-          ? 'Kollywood'
-          : 'Sandalwood';
-
   const track: Track = {
     id: `yt-${video.id}`,
     externalId: `youtube:${video.id}`,
     source: 'youtube',
     youtubeVideoId: video.id,
+    needsVideoResolution: false,
     albumId: `yt-alb-${video.id}`,
     albumTitle: itunes?.albumTitle || `${cleanTitle} — Single`,
     artistId: `yt-art-${artistSlug}`,
@@ -600,7 +522,7 @@ function buildResolvedIndustryTrack(params: {
     durationSeconds: video.durationSeconds,
     audioUrl: `https://www.youtube.com/watch?v=${video.id}`,
     coverUrl,
-    genre: industryLabel,
+    genre: industryDisplayName(industry),
     moods: ['full-length', industry],
     region: 'India',
     industry,
@@ -630,8 +552,6 @@ function buildResolvedIndustryTrack(params: {
     industry,
   });
 
-  // Strictly reward audio tiers (Topic > Official Audio/Lyrical > Label Audio),
-  // match iTunes ±5s duration, and heavily penalize video fallbacks.
   const audioTierScore = audioClass.tierPriority * 0.25;
   const durationScore = itunes?.durationSeconds
     ? scoreDurationMatch(video.durationSeconds, itunes.durationSeconds) * 0.35
@@ -650,9 +570,13 @@ export interface IndustryTrendingDeps {
     industry: FilmIndustry,
     rssCandidates: ItunesChartCandidate[]
   ) => Promise<ItunesChartCandidate[]>;
-  searchYouTubeBatch?: (
-    query: string
-  ) => Promise<{ videos: YouTubeVideoCandidate[]; error?: YouTubeApiError }>;
+  /**
+   * Low-cost label playlist loader (playlistItems.list 1 unit + videos.list 1 unit).
+   * Trending NEVER calls YouTube search.list (100 units).
+   */
+  fetchLabelPlaylist?: (
+    playlistId: string
+  ) => Promise<{ videos: YouTubeVideoCandidate[]; quotaLimited?: boolean }>;
   onResolvedTracks?: (tracks: Track[]) => void;
   nowMs?: number;
 }
@@ -661,11 +585,15 @@ async function refreshSingleIndustryTop20(
   industry: FilmIndustry,
   rssCandidates: ItunesChartCandidate[],
   deps: IndustryTrendingDeps
-): Promise<{ tracks: Track[]; error?: YouTubeApiError | null }> {
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null }> {
   const nowMs = deps.nowMs ?? Date.now();
   const cached = industryCache.get(industry);
   if (cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
-    return { tracks: cached.tracks, error: cached.error ?? null };
+    return {
+      tracks: cached.tracks,
+      quotaLimited: Boolean(cached.quotaLimited),
+      notice: cached.notice ?? null,
+    };
   }
 
   const itunesCandidates = await (deps.fetchItunesIndustry
@@ -673,22 +601,23 @@ async function refreshSingleIndustryTop20(
     : fetchItunesIndustryCandidates(industry, rssCandidates));
 
   const catalog = deps.cachedCatalog ?? [];
-  const scoredByVid = new Map<string, { track: Track; score: number }>();
+  const scoredByKey = new Map<string, { track: Track; score: number }>();
   const seenSongArtist = new Set<string>();
 
   const registerResolved = (resolved: { track: Track; score: number } | null) => {
     if (!resolved) return;
-    const vid = resolved.track.youtubeVideoId || resolved.track.id;
     const songKey = `${normalizeMatchText(resolved.track.title)}::${normalizeMatchText(resolved.track.artistName)}`;
+    if (!songKey || songKey === '::') return;
+    const dedupeKey = resolved.track.youtubeVideoId || songKey;
     if (seenSongArtist.has(songKey)) return;
-    const existing = scoredByVid.get(vid);
+    const existing = scoredByKey.get(dedupeKey);
     if (!existing || resolved.score > existing.score) {
-      scoredByVid.set(vid, resolved);
+      scoredByKey.set(dedupeKey, resolved);
       seenSongArtist.add(songKey);
     }
   };
 
-  // Step 1: Zero-quota persistent match cache & catalog lookup for iTunes chart songs
+  // Step 1: Zero-quota permanent video-ID match cache & catalog lookup for iTunes chart songs
   const unresolvedItunes: ItunesChartCandidate[] = [];
   for (const cand of itunesCandidates) {
     const persistentMatch = deps.getCachedMatch?.(cand.title, cand.artistName) ?? null;
@@ -702,6 +631,7 @@ async function refreshSingleIndustryTop20(
             coverUrl: cand.artworkUrl || persistentMatch.coverUrl,
             industry: cand.industry,
             isTrending: true,
+            needsVideoResolution: false,
           }
         : findCachedTrackForCandidate(cand, catalog) || persistentMatch;
 
@@ -735,7 +665,7 @@ async function refreshSingleIndustryTop20(
     unresolvedItunes.push(cand);
   }
 
-  // Also include pre-cached verified catalog tracks for this industry
+  // Include pre-cached verified catalog tracks for this industry (0 quota)
   for (const t of catalog) {
     if (!isPlayableYouTubeTrack(t)) continue;
     const check = isExcludedTrendingCandidate({
@@ -756,7 +686,7 @@ async function refreshSingleIndustryTop20(
     });
     if (cls === industry) {
       registerResolved({
-        track: { ...t, industry, isTrending: true },
+        track: { ...t, industry, isTrending: true, needsVideoResolution: false },
         score:
           scoreIndustryTrack({
             viewCount: t.playCount,
@@ -769,21 +699,30 @@ async function refreshSingleIndustryTop20(
     }
   }
 
-  // Step 2: Quota-aware YouTube resolution strictly preferring audio-only uploads
+  // Step 2: Low-cost official label uploads via `playlistItems.list` (1 unit) + `videos.list` (1 unit).
+  // ZERO `search.list` calls are ever made for trending!
   const apiKey =
     deps.apiKey !== undefined ? deps.apiKey : process.env.YOUTUBE_API_KEY?.trim() || null;
-  let lastError: YouTubeApiError | null = null;
+  let quotaLimited = youtubeQuota.getStatus(nowMs).quotaLimited;
 
-  if ((apiKey || deps.searchYouTubeBatch) && scoredByVid.size < 20) {
-    const batchFn =
-      deps.searchYouTubeBatch ??
-      ((q: string) => fetchYouTubeSearchBatch(q, apiKey!));
+  if ((apiKey || deps.fetchLabelPlaylist) && scoredByKey.size < 20) {
+    const labelPlaylists = OFFICIAL_LABEL_UPLOAD_PLAYLISTS[industry] ?? [];
+    const fetchPlaylistFn =
+      deps.fetchLabelPlaylist ??
+      ((plId: string) =>
+        fetchYouTubePlaylistVideos(plId, {
+          maxResults: 25,
+          apiKey,
+          nowMs,
+        }));
 
-    // 2a. Up to 2 quota-efficient official audio batch queries (never selects excluded video songs)
-    for (const batchQuery of INDUSTRY_YT_BATCH_QUERIES[industry]) {
-      if (scoredByVid.size >= 24) break;
-      const res = await batchFn(batchQuery);
-      if (res.error) lastError = res.error;
+    for (const label of labelPlaylists) {
+      if (scoredByKey.size >= 24) break;
+      const res = await fetchPlaylistFn(label.uploadsPlaylistId);
+      if (res.quotaLimited) {
+        quotaLimited = true;
+        break;
+      }
       for (const vid of res.videos) {
         const itunesMatch = matchYouTubeVideoToItunesCandidate(vid, itunesCandidates);
         const resolved = buildResolvedIndustryTrack({
@@ -798,100 +737,50 @@ async function refreshSingleIndustryTop20(
         }
       }
     }
-
-    // 2b. Targeted individual audio searches for remaining top iTunes chart songs (capped at 6 per industry)
-    let singleCalls = 0;
-    for (const cand of unresolvedItunes) {
-      if (scoredByVid.size >= 20 || singleCalls >= 6) break;
-      const alreadyFound = seenSongArtist.has(
-        `${normalizeMatchText(cand.title)}::${normalizeMatchText(cand.artistName)}`
-      );
-      if (alreadyFound) continue;
-
-      singleCalls += 1;
-      const cleanQ = `${cand.title.replace(/\(From[^)]+\)/gi, '').trim()} ${cand.artistName} audio`;
-      const res = await batchFn(cleanQ);
-      if (res.error) {
-        lastError = res.error;
-        if (res.error.status === 403 || res.error.status === 429) break;
-      }
-
-      // First try pure non-excluded audio candidates ranked by Topic > Official Audio > Label Audio + ±5s duration
-      const pureAudioMatches = res.videos
-        .map((vid) =>
-          buildResolvedIndustryTrack({
-            video: vid,
-            itunes: cand,
-            industry,
-            allowVideoFallback: false,
-          })
-        )
-        .filter((x): x is { track: Track; score: number } => Boolean(x))
-        .sort((a, b) => b.score - a.score);
-
-      if (pureAudioMatches[0]) {
-        deps.onMatchedVideo?.(cand.title, cand.artistName, pureAudioMatches[0].track);
-        registerResolved(pureAudioMatches[0]);
-        continue;
-      }
-
-      // Fallback ONLY when zero audio versions exist in search results: pick best match flagged isAudioFallback
-      const bestFallback = selectBestYouTubeAudioCandidate(res.videos, {
-        targetTitle: cand.title,
-        targetArtist: cand.artistName,
-        targetDurationSeconds: cand.durationSeconds,
-        minDurationSeconds: 90,
-        maxDurationSeconds: 480,
-      });
-      if (bestFallback) {
-        const resolvedFallback = buildResolvedIndustryTrack({
-          video: bestFallback.candidate,
-          itunes: cand,
-          industry,
-          allowVideoFallback: true,
-        });
-        if (resolvedFallback) {
-          deps.onMatchedVideo?.(cand.title, cand.artistName, resolvedFallback.track);
-          registerResolved(resolvedFallback);
-        }
-      }
-    }
-  } else if (!apiKey && !deps.searchYouTubeBatch && scoredByVid.size === 0) {
-    lastError = {
-      status: 503,
-      reason: 'missingApiKey',
-      message: 'YOUTUBE_API_KEY is not configured in environment Secrets.',
-    };
   }
 
-  const sortedTop20 = Array.from(scoredByVid.values())
+  // Step 3: Fill remaining Top-20 slots from iTunes chart songs (0 YouTube quota; resolves lazily on tap)
+  for (const cand of unresolvedItunes) {
+    if (scoredByKey.size >= 20) break;
+    const songKey = `${normalizeMatchText(cand.title)}::${normalizeMatchText(cand.artistName)}`;
+    if (seenSongArtist.has(songKey)) continue;
+    registerResolved(buildItunesResolvableTrendingTrack(cand));
+  }
+
+  const sortedTop20 = Array.from(scoredByKey.values())
     .sort((a, b) => b.score - a.score || b.track.playCount - a.track.playCount)
     .map((entry) => entry.track)
     .slice(0, 20);
 
+  const playableResolved = sortedTop20.filter((t) => isPlayableYouTubeTrack(t));
+  const notice = quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null;
+
   if (sortedTop20.length > 0) {
-    deps.onResolvedTracks?.(sortedTop20);
+    if (playableResolved.length > 0) {
+      deps.onResolvedTracks?.(playableResolved);
+    }
     industryCache.set(industry, {
       tracks: sortedTop20,
       fetchedAtMs: nowMs,
       expiresAtMs: nowMs + INDUSTRY_CACHE_TTL_MS,
-      error: null,
+      quotaLimited,
+      notice,
     });
-    return { tracks: sortedTop20, error: null };
+    return { tracks: sortedTop20, quotaLimited, notice };
   }
 
-  // Refresh failed or returned nothing -> serve last cached list if available!
+  // Refresh failed or returned nothing -> serve last cached list if available
   if (cached && cached.tracks.length > 0) {
-    return { tracks: cached.tracks, error: lastError };
+    return { tracks: cached.tracks, quotaLimited, notice };
   }
 
-  return { tracks: [], error: lastError };
+  return { tracks: [], quotaLimited, notice };
 }
 
 /**
  * Fetches Top-20 trending songs for a specific film industry or a balanced mix of all four
  * (Tollywood, Bollywood, Kollywood, Sandalwood). Cached server-side for 6 hours per chip with
- * stale-cache fallback if a refresh fails.
+ * stale-cache fallback if a refresh fails. Makes ZERO YouTube `search.list` calls.
  */
 export async function fetchIndustryTrendingFeed(
   industryFilter: IndustryFilter = 'all',
@@ -900,7 +789,8 @@ export async function fetchIndustryTrendingFeed(
   tracks: Track[];
   industry: IndustryFilter;
   cachedAt: string;
-  error?: YouTubeApiError | null;
+  quotaLimited: boolean;
+  notice: string | null;
 }> {
   const nowMs = deps.nowMs ?? Date.now();
   const filter = normalizeIndustryFilter(industryFilter);
@@ -908,19 +798,13 @@ export async function fetchIndustryTrendingFeed(
   const personalizeAndSort = (tracks: Track[]): Track[] => {
     const userTop = deps.userTopArtists ?? [];
     if (userTop.length === 0 || tracks.length <= 1) return tracks;
-    if (filter === 'all') {
-      // Slightly float matching artist tracks within each 4-industry round-robin slot or score boost
-      const boosted = [...tracks];
-      boosted.sort((a, b) => {
-        const aHit = userTop.some((u) => normalizeMatchText(a.artistName).includes(normalizeMatchText(u))) ? 1 : 0;
-        const bHit = userTop.some((u) => normalizeMatchText(b.artistName).includes(normalizeMatchText(u))) ? 1 : 0;
-        return bHit - aHit;
-      });
-      return boosted;
-    }
     return [...tracks].sort((a, b) => {
-      const aHit = userTop.some((u) => normalizeMatchText(a.artistName).includes(normalizeMatchText(u))) ? 1 : 0;
-      const bHit = userTop.some((u) => normalizeMatchText(b.artistName).includes(normalizeMatchText(u))) ? 1 : 0;
+      const aHit = userTop.some((u) => normalizeMatchText(a.artistName).includes(normalizeMatchText(u)))
+        ? 1
+        : 0;
+      const bHit = userTop.some((u) => normalizeMatchText(b.artistName).includes(normalizeMatchText(u)))
+        ? 1
+        : 0;
       return bHit - aHit;
     });
   };
@@ -932,7 +816,8 @@ export async function fetchIndustryTrendingFeed(
         tracks: personalizeAndSort(cached.tracks),
         industry: filter,
         cachedAt: new Date(cached.fetchedAtMs).toISOString(),
-        error: cached.error ?? null,
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
       };
     }
 
@@ -943,28 +828,25 @@ export async function fetchIndustryTrendingFeed(
         tracks: personalizeAndSort(single.tracks),
         industry: filter,
         cachedAt: new Date(industryCache.get(filter)?.fetchedAtMs ?? nowMs).toISOString(),
-        error: single.error ?? null,
+        quotaLimited: single.quotaLimited,
+        notice: single.notice,
       };
-    } catch (err) {
+    } catch {
       if (cached && cached.tracks.length > 0) {
         return {
           tracks: personalizeAndSort(cached.tracks),
           industry: filter,
           cachedAt: new Date(cached.fetchedAtMs).toISOString(),
-          error: {
-            reason: 'refreshFailed',
-            message: err instanceof Error ? err.message : 'Trending refresh failed.',
-          },
+          quotaLimited: Boolean(cached.quotaLimited),
+          notice: cached.notice ?? null,
         };
       }
       return {
         tracks: [],
         industry: filter,
         cachedAt: new Date(nowMs).toISOString(),
-        error: {
-          reason: 'refreshFailed',
-          message: err instanceof Error ? err.message : 'Trending refresh failed.',
-        },
+        quotaLimited: false,
+        notice: null,
       };
     }
   }
@@ -976,7 +858,8 @@ export async function fetchIndustryTrendingFeed(
       tracks: personalizeAndSort(cachedAll.tracks),
       industry: 'all',
       cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
-      error: cachedAll.error ?? null,
+      quotaLimited: Boolean(cachedAll.quotaLimited),
+      notice: cachedAll.notice ?? null,
     };
   }
 
@@ -986,21 +869,17 @@ export async function fetchIndustryTrendingFeed(
   });
 
   let rss: ItunesChartCandidate[] = [];
-  let rssError: YouTubeApiError | null = null;
   if (needsRefresh) {
     try {
       rss = await (deps.fetchAppleRss ? deps.fetchAppleRss() : fetchAppleMusicIndiaRssCandidates());
-    } catch (err) {
-      rssError = {
-        reason: 'refreshFailed',
-        message: err instanceof Error ? err.message : 'Trending refresh failed.',
-      };
+    } catch {
       if (cachedAll && cachedAll.tracks.length > 0) {
         return {
           tracks: personalizeAndSort(cachedAll.tracks),
           industry: 'all',
           cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
-          error: rssError,
+          quotaLimited: Boolean(cachedAll.quotaLimited),
+          notice: cachedAll.notice ?? null,
         };
       }
     }
@@ -1011,16 +890,14 @@ export async function fetchIndustryTrendingFeed(
       try {
         const res = await refreshSingleIndustryTop20(ind, rss, deps);
         return [ind, res] as const;
-      } catch (err) {
+      } catch {
         const prev = industryCache.get(ind);
         return [
           ind,
           {
             tracks: prev?.tracks ?? [],
-            error: {
-              reason: 'refreshFailed',
-              message: err instanceof Error ? err.message : 'Trending refresh failed.',
-            },
+            quotaLimited: Boolean(prev?.quotaLimited),
+            notice: prev?.notice ?? null,
           },
         ] as const;
       }
@@ -1033,10 +910,12 @@ export async function fetchIndustryTrendingFeed(
     kollywood: [] as Track[],
     sandalwood: [] as Track[],
   };
-  let firstError: YouTubeApiError | null = rssError;
+  let anyQuotaLimited = false;
+  let firstNotice: string | null = null;
   for (const [ind, res] of settled) {
     byIndustry[ind] = res.tracks;
-    if (!firstError && res.error) firstError = res.error;
+    if (res.quotaLimited) anyQuotaLimited = true;
+    if (!firstNotice && res.notice) firstNotice = res.notice;
   }
 
   const balanced = buildBalancedAllIndustriesTop20(byIndustry, 20);
@@ -1045,13 +924,15 @@ export async function fetchIndustryTrendingFeed(
       tracks: balanced,
       fetchedAtMs: nowMs,
       expiresAtMs: nowMs + INDUSTRY_CACHE_TTL_MS,
-      error: firstError,
+      quotaLimited: anyQuotaLimited,
+      notice: firstNotice,
     });
     return {
       tracks: personalizeAndSort(balanced),
       industry: 'all',
       cachedAt: new Date(nowMs).toISOString(),
-      error: firstError,
+      quotaLimited: anyQuotaLimited,
+      notice: firstNotice,
     };
   }
 
@@ -1060,7 +941,8 @@ export async function fetchIndustryTrendingFeed(
       tracks: personalizeAndSort(cachedAll.tracks),
       industry: 'all',
       cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
-      error: firstError,
+      quotaLimited: Boolean(cachedAll.quotaLimited),
+      notice: cachedAll.notice ?? null,
     };
   }
 
@@ -1068,6 +950,7 @@ export async function fetchIndustryTrendingFeed(
     tracks: [],
     industry: 'all',
     cachedAt: new Date(nowMs).toISOString(),
-    error: firstError,
+    quotaLimited: anyQuotaLimited,
+    notice: firstNotice,
   };
 }

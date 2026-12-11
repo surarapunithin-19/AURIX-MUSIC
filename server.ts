@@ -37,20 +37,29 @@ import {
 } from './server/industryTrending.ts';
 import {
   DISCOVER_GENRES,
-  enrichTracksWithItunesAlbumArt,
   fetchYouTubeDiscover,
   fetchYouTubeIndiaRegional,
   getYouTubeDiagnostic,
   INDIAN_DIRECTORY_ARTISTS,
   isYouTubeConfigured,
   REGIONAL_INDIA_TAGS,
-  searchYouTubeMusic,
+  resolveSingleTrackYouTubeVideo,
 } from './server/youtube.ts';
+import {
+  fetchItunesAlbumTracks,
+  fetchItunesArtistTracks,
+  searchItunesCatalog,
+} from './server/itunesSearch.ts';
+import {
+  normalizeSearchCacheKey,
+  QUOTA_LIMITED_USER_MESSAGE,
+  youtubeQuota,
+} from './server/youtubeQuota.ts';
 import type { HomeFeedResponse, Track } from './src/types/aurix.ts';
-import { rankAndFilterAudioFirstTracks } from './src/utils/audioMatching.ts';
 import {
   isFullLengthAudioTrack,
   isPlayableYouTubeTrack,
+  isResolvableCatalogTrack,
   parseLrcLyrics,
   rankTrackSearchMatches,
 } from './src/utils/audioSync.ts';
@@ -299,41 +308,75 @@ async function startServer() {
   registerAuthRoutes(app, auth);
 
   // ------------------------------------------------------------------
-  // 3. YOUTUBE DATA API v3 STREAMING & SUPABASE SEARCH + SYNCED LYRICS
+  // 3. ITUNES-FIRST SEARCH, SHARED 24H CACHE, ON-TAP YOUTUBE RESOLVE & LYRICS
   // ------------------------------------------------------------------
-  app.get('/api/external/search', rateLimit(45, 60_000), async (req, res) => {
+  app.get('/api/external/search', rateLimit(60, 60_000), async (req, res) => {
     const term = String(req.query.q || '').trim().slice(0, 80);
     const youtubeConfigured = isYouTubeConfigured();
+    const quotaStatus = youtubeQuota.getStatus();
     if (!term) {
       return res.json({
         tracks: [],
         youtubeConfigured,
-        source: 'youtube',
-        youtubeError: null,
+        source: 'itunes',
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       });
     }
 
-    const ytRes = await searchYouTubeMusic(term, {
-      regionCode: 'IN',
-      regionLabel: 'India',
-      limit: 18,
+    const cacheKey = normalizeSearchCacheKey(term, 'global');
+    const cached = await aurixDb.getSharedSearchCache(cacheKey);
+    if (cached && cached.songs.length > 0) {
+      const hydrated = cached.songs.map((song) => {
+        if (isPlayableYouTubeTrack(song)) return song;
+        const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
+        return match
+          ? {
+              ...match,
+              title: song.title,
+              artistName: song.artistName,
+              albumTitle: song.albumTitle || match.albumTitle,
+              coverUrl: song.coverUrl || match.coverUrl,
+              needsVideoResolution: false,
+            }
+          : song;
+      });
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.json({
+        tracks: hydrated,
+        youtubeConfigured,
+        source: 'itunes',
+        fromCache: true,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+      });
+    }
+
+    // Zero YouTube quota: search iTunes Search API + hydrate any permanently cached YouTube video IDs
+    const itunesRes = await searchItunesCatalog(term, {
+      country: 'in',
+      limit: 20,
+      getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
     });
-    const ranked = rankTrackSearchMatches(ytRes.tracks, term);
-    const audioFirst = rankAndFilterAudioFirstTracks(
-      (ranked.length > 0 ? ranked : ytRes.tracks).filter((t) => isFullLengthAudioTrack(t))
-    );
-    const enriched = await enrichTracksWithItunesAlbumArt(audioFirst, 8);
-    if (enriched.length > 0 && aurixDb.ensureTracksCached(enriched) > 0) {
-      aurixDb.save();
+    const ranked = rankTrackSearchMatches(itunesRes.songs, term);
+    const tracks = ranked.length > 0 ? ranked : itunesRes.songs;
+
+    if (tracks.length > 0) {
+      aurixDb.saveSharedSearchCache(cacheKey, {
+        songs: tracks,
+        artists: itunesRes.artists,
+        albums: itunesRes.albums,
+      });
     }
-    if (!ytRes.error) {
-      res.setHeader('Cache-Control', 'private, max-age=120');
-    }
+
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
-      tracks: enriched,
+      tracks,
       youtubeConfigured,
-      source: 'youtube',
-      youtubeError: ytRes.error ?? null,
+      source: 'itunes',
+      fromCache: false,
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
     });
   });
 
@@ -341,6 +384,7 @@ async function startServer() {
     const term = String(req.query.q || '').trim().slice(0, 80);
     const supabaseConfigured = isSupabaseConfigured();
     const youtubeConfigured = isYouTubeConfigured();
+    const quotaStatus = youtubeQuota.getStatus();
 
     if (!term) {
       return res.json({
@@ -350,49 +394,169 @@ async function startServer() {
         albums: [],
         supabaseConfigured,
         youtubeConfigured,
-        youtubeError: null,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       });
     }
 
     const approvedLocalTracks = aurixDb.state.tracks.filter(
       (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
     );
+    const cacheKey = normalizeSearchCacheKey(term, 'global');
 
-    const [supabaseTracks, youtubeResult] = await Promise.all([
+    // Hydrate cached search results with any newly resolved permanent YouTube video IDs
+    const hydrateSongs = (songs: Track[]): Track[] =>
+      songs.map((song) => {
+        if (isPlayableYouTubeTrack(song)) return song;
+        const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
+        if (!match) return song;
+        return {
+          ...match,
+          title: song.title,
+          artistName: song.artistName,
+          albumTitle: song.albumTitle || match.albumTitle,
+          coverUrl: song.coverUrl || match.coverUrl,
+          needsVideoResolution: false,
+        };
+      });
+
+    const cachedSearch = await aurixDb.getSharedSearchCache(cacheKey);
+    if (cachedSearch) {
+      const mergedCached = mergeAndDedupeGlobalSearch({
+        query: term,
+        localTracks: approvedLocalTracks,
+        itunesTracks: hydrateSongs(cachedSearch.songs),
+        localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS],
+        itunesArtists: cachedSearch.artists,
+        localAlbums: aurixDb.state.albums,
+        itunesAlbums: cachedSearch.albums,
+      });
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.json({
+        query: term,
+        songs: mergedCached.songs,
+        artists: mergedCached.artists,
+        albums: mergedCached.albums,
+        supabaseConfigured,
+        youtubeConfigured,
+        fromCache: true,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+      });
+    }
+
+    // NEVER call YouTube search.list here — query iTunes Search API + Supabase + local catalog (0 YouTube quota)
+    const [supabaseTracks, itunesResult] = await Promise.all([
       supabaseConfigured
         ? searchSupabaseTracks(term, 24).catch(() => [])
         : Promise.resolve<Track[]>([]),
-      searchYouTubeMusic(term, { regionCode: 'IN', regionLabel: 'India', limit: 16 }),
+      searchItunesCatalog(term, {
+        country: 'in',
+        limit: 20,
+        getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      }),
     ]);
 
     const merged = mergeAndDedupeGlobalSearch({
       query: term,
       localTracks: approvedLocalTracks,
       supabaseTracks,
-      youtubeTracks: youtubeResult.tracks,
-      localArtists: aurixDb.state.artists,
-      youtubeArtists: youtubeResult.artists,
+      itunesTracks: itunesResult.songs,
+      localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS],
+      itunesArtists: itunesResult.artists,
       localAlbums: aurixDb.state.albums,
-      youtubeAlbums: youtubeResult.albums,
+      itunesAlbums: itunesResult.albums,
     });
 
-    const audioFirstSongs = rankAndFilterAudioFirstTracks(merged.songs);
-    const enrichedSongs = await enrichTracksWithItunesAlbumArt(audioFirstSongs, 10);
-    if (enrichedSongs.length > 0 && aurixDb.ensureTracksCached(enrichedSongs) > 0) {
-      aurixDb.save();
+    if (merged.songs.length > 0 || merged.artists.length > 0 || merged.albums.length > 0) {
+      aurixDb.saveSharedSearchCache(cacheKey, {
+        songs: merged.songs,
+        artists: merged.artists,
+        albums: merged.albums,
+      });
     }
 
-    if (!youtubeResult.error) {
-      res.setHeader('Cache-Control', 'private, max-age=120');
-    }
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       query: term,
-      songs: enrichedSongs,
+      songs: merged.songs,
       artists: merged.artists,
       albums: merged.albums,
       supabaseConfigured,
       youtubeConfigured,
-      youtubeError: youtubeResult.error ?? null,
+      fromCache: false,
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+    });
+  });
+
+  // On-tap single-track playback resolver: ONLY endpoint that invokes YouTube search.list,
+  // strictly when the user taps a result to play it and no permanent cached video ID exists.
+  app.post('/api/tracks/resolve', rateLimit(40, 60_000), async (req, res) => {
+    const schema = z.object({
+      title: z.string().trim().min(1).max(160),
+      artistName: z.string().trim().min(1).max(120),
+      albumTitle: z.string().trim().max(160).optional(),
+      durationSeconds: z.number().int().min(45).max(2400).optional(),
+      coverUrl: z.string().trim().max(500).optional(),
+      genre: z.string().trim().max(80).optional(),
+      industry: z.enum(['tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional(),
+      youtubeVideoId: z.string().trim().max(24).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid track details.' });
+    }
+
+    const safeCover =
+      parsed.data.coverUrl && /^https:\/\//i.test(parsed.data.coverUrl)
+        ? parsed.data.coverUrl
+        : undefined;
+
+    // Check local + shared Supabase permanent video-ID cache first (0 YouTube quota)
+    const sharedCached = await aurixDb.getCachedVideoMatchAsync(
+      parsed.data.title,
+      parsed.data.artistName
+    );
+    if (sharedCached && sharedCached.youtubeVideoId) {
+      const merged: Track = {
+        ...sharedCached,
+        title: parsed.data.title || sharedCached.title,
+        artistName: parsed.data.artistName || sharedCached.artistName,
+        albumTitle: parsed.data.albumTitle || sharedCached.albumTitle,
+        coverUrl: safeCover || sharedCached.coverUrl,
+        needsVideoResolution: false,
+      };
+      return res.json({
+        track: merged,
+        fromCache: true,
+        quotaLimited: false,
+        notice: null,
+      });
+    }
+
+    const resolved = await resolveSingleTrackYouTubeVideo(
+      {
+        ...parsed.data,
+        coverUrl: safeCover,
+      },
+      {
+        getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        onCacheSave: (title, artist, track) => {
+          const saved = aurixDb.saveCachedVideoMatch(title, artist, track);
+          const added = aurixDb.ensureTracksCached([track]);
+          if (saved || added > 0) {
+            aurixDb.save();
+          }
+        },
+      }
+    );
+
+    return res.json({
+      track: resolved.track,
+      fromCache: resolved.fromCache,
+      quotaLimited: resolved.quotaLimited,
+      notice: resolved.notice,
     });
   });
 
@@ -403,7 +567,21 @@ async function startServer() {
     const localTracks = aurixDb.state.tracks.filter(
       (t) => t.albumId === albumId && t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
     );
-    return res.json({ tracks: localTracks });
+    if (localTracks.length > 0) {
+      return res.json({ tracks: localTracks });
+    }
+
+    const collectionMatch = albumId.match(/^it-alb-(?:it-)?(\d+)$/);
+    const albumTitle = String(req.query.title || '').trim().slice(0, 120);
+    const artistName = String(req.query.artist || '').trim().slice(0, 120);
+
+    const itunesTracks = await fetchItunesAlbumTracks({
+      collectionId: collectionMatch?.[1],
+      albumTitle,
+      artistName,
+      getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+    });
+    return res.json({ tracks: itunesTracks });
   });
 
   app.get('/api/explore/regional-india', rateLimit(45, 60_000), async (req, res) => {
@@ -413,17 +591,74 @@ async function startServer() {
     const tag = validTagIds.has(rawTag) ? rawTag : 'indian';
     const limit = Math.max(4, Math.min(Number(req.query.limit) || 16, 24));
 
-    const ytRes = await fetchYouTubeIndiaRegional({ tag, limit });
-    const tracks = ytRes.tracks.filter((t) => isFullLengthAudioTrack(t)).slice(0, limit);
-    if (!ytRes.error) {
-      res.setHeader('Cache-Control', 'private, max-age=180');
+    const cacheKey = normalizeSearchCacheKey(tag, 'explore-regional');
+    const cached = await aurixDb.getSharedSearchCache(cacheKey);
+    const quotaStatus = youtubeQuota.getStatus();
+
+    if (cached && cached.songs.length > 0) {
+      const hydrated = cached.songs.map((s) => {
+        if (isPlayableYouTubeTrack(s)) return s;
+        const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
+        return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
+      });
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.json({
+        tracks: hydrated.slice(0, limit),
+        tag,
+        tags: REGIONAL_INDIA_TAGS,
+        youtubeConfigured,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+      });
     }
+
+    // Zero search.list calls: use cached industry trending + iTunes catalog
+    let tracks: Track[] = [];
+    if (tag === 'indian' || tag === 'tollywood' || tag === 'bollywood' || tag === 'kollywood' || tag === 'sandalwood') {
+      const indFilter = tag === 'indian' ? 'all' : normalizeIndustryFilter(tag);
+      const trending = await fetchIndustryTrendingFeed(indFilter, {
+        cachedCatalog: aurixDb.state.tracks,
+        getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        onMatchedVideo: (title, artist, track) => {
+          if (aurixDb.saveCachedVideoMatch(title, artist, track)) aurixDb.save();
+        },
+        onResolvedTracks: (resolved) => {
+          if (aurixDb.ensureTracksCached(resolved) > 0) aurixDb.save();
+        },
+      });
+      tracks = trending.tracks.filter((t) => isResolvableCatalogTrack(t)).slice(0, limit);
+    }
+
+    if (tracks.length < limit) {
+      const regionalRes = await fetchYouTubeIndiaRegional({
+        tag,
+        limit,
+        getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      });
+      const seen = new Set(tracks.map((t) => `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`));
+      for (const t of regionalRes.tracks) {
+        if (!isResolvableCatalogTrack(t)) continue;
+        const k = `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          tracks.push(t);
+        }
+      }
+      tracks = tracks.slice(0, limit);
+    }
+
+    if (tracks.length > 0) {
+      aurixDb.saveSharedSearchCache(cacheKey, { songs: tracks, artists: [], albums: [] });
+    }
+
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       tracks,
       tag,
       tags: REGIONAL_INDIA_TAGS,
       youtubeConfigured,
-      youtubeError: ytRes.error ?? null,
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
     });
   });
 
@@ -432,16 +667,78 @@ async function startServer() {
     const mode = req.query.mode === 'genre' ? 'genre' : 'trending';
     const genre = String(req.query.genre || 'trending').trim().toLowerCase().slice(0, 32);
     const limit = Math.max(4, Math.min(Number(req.query.limit) || 12, 24));
+    const quotaStatus = youtubeQuota.getStatus();
 
-    const ytRes = await fetchYouTubeDiscover({ mode, genre, limit });
-    const tracks = ytRes.tracks.filter((t) => isFullLengthAudioTrack(t)).slice(0, limit);
-    if (!ytRes.error) {
-      res.setHeader('Cache-Control', 'private, max-age=180');
+    const cacheKey = normalizeSearchCacheKey(`${mode}:${genre}`, 'explore-discover');
+    const cached = await aurixDb.getSharedSearchCache(cacheKey);
+    if (cached && cached.songs.length > 0) {
+      const hydrated = cached.songs.map((s) => {
+        if (isPlayableYouTubeTrack(s)) return s;
+        const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
+        return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
+      });
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.json({
+        tracks: hydrated.slice(0, limit),
+        youtubeConfigured,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+        mode,
+        genre: mode === 'genre' ? genre : undefined,
+        genres: [...DISCOVER_GENRES],
+      });
     }
+
+    // Zero search.list calls: trending & industry tabs use 6h trending cache; genre tabs use iTunes + cached matches
+    let tracks: Track[] = [];
+    if (
+      mode === 'trending' ||
+      ['trending', 'tollywood', 'bollywood', 'kollywood', 'sandalwood'].includes(genre)
+    ) {
+      const indFilter =
+        mode === 'trending' || genre === 'trending' ? 'all' : normalizeIndustryFilter(genre);
+      const trending = await fetchIndustryTrendingFeed(indFilter, {
+        cachedCatalog: aurixDb.state.tracks,
+        getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        onMatchedVideo: (title, artist, track) => {
+          if (aurixDb.saveCachedVideoMatch(title, artist, track)) aurixDb.save();
+        },
+        onResolvedTracks: (resolved) => {
+          if (aurixDb.ensureTracksCached(resolved) > 0) aurixDb.save();
+        },
+      });
+      tracks = trending.tracks.filter((t) => isResolvableCatalogTrack(t)).slice(0, limit);
+    }
+
+    if (tracks.length < limit) {
+      const discoverRes = await fetchYouTubeDiscover({
+        mode,
+        genre,
+        limit,
+        getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      });
+      const seen = new Set(tracks.map((t) => `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`));
+      for (const t of discoverRes.tracks) {
+        if (!isResolvableCatalogTrack(t)) continue;
+        const k = `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          tracks.push(t);
+        }
+      }
+      tracks = tracks.slice(0, limit);
+    }
+
+    if (tracks.length > 0) {
+      aurixDb.saveSharedSearchCache(cacheKey, { songs: tracks, artists: [], albums: [] });
+    }
+
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       tracks,
       youtubeConfigured,
-      youtubeError: ytRes.error ?? null,
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       mode,
       genre: mode === 'genre' ? genre : undefined,
       genres: [...DISCOVER_GENRES],
@@ -452,6 +749,7 @@ async function startServer() {
     const q = String(req.query.q || '').trim().slice(0, 80);
     const region = String(req.query.region || 'all').trim().toLowerCase().slice(0, 32);
     const limit = Math.max(6, Math.min(Number(req.query.limit) || 32, 48));
+    const quotaStatus = youtubeQuota.getStatus();
 
     const directoryMap = new Map<string, (typeof aurixDb.state.artists)[number]>();
     for (const a of [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS]) {
@@ -487,26 +785,47 @@ async function startServer() {
       );
     });
 
-    const ytRes = q
-      ? await searchYouTubeMusic(q, { regionCode: 'IN', regionLabel: 'India', limit: 12 })
-      : { tracks: [], artists: [], albums: [], error: undefined };
+    // Zero YouTube quota: search iTunes Search API when user types an artist query (24h cached)
+    let itunesArtists: (typeof localMatches) = [];
+    if (q) {
+      const cacheKey = normalizeSearchCacheKey(q, 'artists');
+      const cached = await aurixDb.getSharedSearchCache(cacheKey);
+      if (cached) {
+        itunesArtists = cached.artists;
+      } else {
+        const itunesRes = await searchItunesCatalog(q, {
+          country: 'in',
+          limit: 12,
+          filterExcludedRegions: true,
+          getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        });
+        itunesArtists = itunesRes.artists;
+        if (itunesArtists.length > 0) {
+          aurixDb.saveSharedSearchCache(cacheKey, {
+            songs: itunesRes.songs,
+            artists: itunesArtists,
+            albums: itunesRes.albums,
+          });
+        }
+      }
+    }
 
     const mergedMap = new Map<string, (typeof localMatches)[number]>();
-    for (const a of [...localMatches, ...ytRes.artists]) {
+    for (const a of [...localMatches, ...itunesArtists]) {
       if (isExcludedRegionText(`${a.name} ${a.bio} ${(a.genres || []).join(' ')}`)) continue;
-      if (!mergedMap.has(a.id)) {
-        mergedMap.set(a.id, a);
+      const dedupeKey = a.name.toLowerCase().trim();
+      if (!mergedMap.has(dedupeKey)) {
+        mergedMap.set(dedupeKey, a);
       }
     }
 
     const artists = Array.from(mergedMap.values()).slice(0, limit);
-    if (!ytRes.error) {
-      res.setHeader('Cache-Control', 'private, max-age=120');
-    }
+    res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       artists,
       youtubeConfigured: isYouTubeConfigured(),
-      youtubeError: ytRes.error ?? null,
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       query: q,
       region,
     });
@@ -515,43 +834,83 @@ async function startServer() {
   app.get('/api/artists/:artistId/tracks', rateLimit(45, 60_000), async (req, res) => {
     const artistId = String(req.params.artistId || '').trim().slice(0, 80);
     if (!artistId) return res.status(400).json({ error: 'Invalid artist id.' });
+    const quotaStatus = youtubeQuota.getStatus();
+
+    const matchedArtist =
+      aurixDb.state.artists.find((a) => a.id === artistId) ||
+      INDIAN_DIRECTORY_ARTISTS.find((a) => a.id === artistId);
+    const artistName = String(
+      req.query.name || matchedArtist?.name || artistId.replace(/^yt-art-/, '').replace(/-/g, ' ')
+    ).trim();
 
     const localTracks = aurixDb.state.tracks.filter(
-      (t) => t.artistId === artistId && t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+      (t) =>
+        t.approvalStatus === 'approved' &&
+        isFullLengthAudioTrack(t) &&
+        (t.artistId === artistId ||
+          (artistName && t.artistName.toLowerCase().includes(artistName.toLowerCase())))
     );
 
     if (localTracks.length > 0 && !artistId.startsWith('yt-art-')) {
-      return res.json({ tracks: localTracks, youtubeError: null });
-    }
-
-    if (artistId.startsWith('yt-art-')) {
-      const matchedArtist =
-        aurixDb.state.artists.find((a) => a.id === artistId) ||
-        INDIAN_DIRECTORY_ARTISTS.find((a) => a.id === artistId);
-      const artistName = String(
-        req.query.name || matchedArtist?.name || artistId.replace(/^yt-art-/, '').replace(/-/g, ' ')
-      ).trim();
-      const ytRes = await searchYouTubeMusic(`${artistName} official audio`, {
-        regionCode: 'IN',
-        regionLabel: 'India',
-        industry: matchedArtist?.industries?.[0],
-        genre: matchedArtist?.genres?.[0],
-        limit: 20,
-      });
-      const audioPlayable = rankAndFilterAudioFirstTracks(
-        ytRes.tracks.filter((t) => isFullLengthAudioTrack(t))
-      );
-      const enriched = await enrichTracksWithItunesAlbumArt(audioPlayable, 10);
-      if (enriched.length > 0 && aurixDb.ensureTracksCached(enriched) > 0) {
-        aurixDb.save();
-      }
       return res.json({
-        tracks: enriched,
-        youtubeError: ytRes.error ?? null,
+        tracks: localTracks,
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       });
     }
 
-    return res.json({ tracks: localTracks, youtubeError: null });
+    // Zero YouTube search.list calls: fetch artist's tracks from iTunes (24h cached) and hydrate cached video IDs
+    const cacheKey = normalizeSearchCacheKey(artistName, 'artist-tracks');
+    const cached = await aurixDb.getSharedSearchCache(cacheKey);
+    let externalTracks: Track[] = [];
+    if (cached && cached.songs.length > 0) {
+      externalTracks = cached.songs.map((s) => {
+        if (isPlayableYouTubeTrack(s)) return s;
+        const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
+        return m
+          ? {
+              ...m,
+              title: s.title,
+              artistName: s.artistName,
+              albumTitle: s.albumTitle || m.albumTitle,
+              coverUrl: s.coverUrl || m.coverUrl,
+              needsVideoResolution: false,
+            }
+          : s;
+      });
+    } else if (artistName) {
+      externalTracks = await fetchItunesArtistTracks(artistName, {
+        country: 'in',
+        limit: 20,
+        hintIndustry: matchedArtist?.industries?.[0],
+        filterExcludedRegions: true,
+        getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      });
+      if (externalTracks.length > 0) {
+        aurixDb.saveSharedSearchCache(cacheKey, {
+          songs: externalTracks,
+          artists: [],
+          albums: [],
+        });
+      }
+    }
+
+    const seen = new Set<string>();
+    const combined: Track[] = [];
+    for (const t of [...localTracks, ...externalTracks]) {
+      if (!isResolvableCatalogTrack(t)) continue;
+      const key = `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(t);
+    }
+
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.json({
+      tracks: combined.slice(0, 24),
+      quotaLimited: quotaStatus.quotaLimited,
+      notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+    });
   });
 
   app.get('/api/lyrics/:trackId', rateLimit(60, 60_000), async (req, res) => {
@@ -687,8 +1046,9 @@ async function startServer() {
         }
       }
 
-      // Sparingly enrich from YouTube only if cached 4-industry tracks lack coverage for top artist
-      const topQueries: string[] = [];
+      // NEVER call YouTube search.list for "Made for you":
+      // Enrich missing top-artist coverage exclusively from iTunes Search API (0 YouTube quota)
+      // hydrated with permanently cached video IDs, strictly within the four film industries.
       for (const art of tasteProfile.topArtists.slice(0, 2)) {
         if (isExcludedRegionText(art)) continue;
         const cachedMatches = Array.from(candidateMap.values()).filter(
@@ -697,31 +1057,22 @@ async function startServer() {
             !tasteProfile.recentlyPlayedIds24h.includes(t.id)
         );
         if (cachedMatches.length < 3) {
-          topQueries.push(`${art} official audio`);
-        }
-      }
-
-      if (isYouTubeConfigured() && topQueries.length > 0) {
-        let fetchedAdded = 0;
-        for (const q of topQueries.slice(0, 2)) {
-          const ytRes = await searchYouTubeMusic(q, {
-            regionCode: 'IN',
-            regionLabel: 'India',
-            industry: tasteProfile.topIndustries[0],
+          const itunesTracks = await fetchItunesArtistTracks(art, {
+            country: 'in',
             limit: 8,
+            hintIndustry: tasteProfile.topIndustries[0],
+            filterExcludedRegions: true,
+            getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
           });
-          const valid = ytRes.tracks.filter(
-            (t) =>
+          for (const t of itunesTracks) {
+            if (
               isFourIndustryTrack(t) &&
-              !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists)
-          );
-          for (const t of valid) {
-            if (!candidateMap.has(t.id)) candidateMap.set(t.id, t);
+              !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists) &&
+              !candidateMap.has(t.id)
+            ) {
+              candidateMap.set(t.id, t);
+            }
           }
-          fetchedAdded += aurixDb.ensureTracksCached(valid);
-        }
-        if (fetchedAdded > 0) {
-          aurixDb.save();
         }
       }
 
@@ -740,6 +1091,9 @@ async function startServer() {
       });
     }
 
+    const quotaStatus = youtubeQuota.getStatus();
+    const isQuotaLimited = Boolean(trendingRes.quotaLimited || quotaStatus.quotaLimited);
+
     const payload: HomeFeedResponse = {
       madeForYou,
       trendingIndia,
@@ -749,7 +1103,8 @@ async function startServer() {
       tasteProfile,
       hasHistory: tasteProfile.hasHistory,
       youtubeConfigured: isYouTubeConfigured(),
-      youtubeError: trendingRes.error ?? null,
+      quotaLimited: isQuotaLimited,
+      notice: isQuotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
     };
 
     homeFeedCache.set(cacheKey, {
@@ -1520,6 +1875,7 @@ async function startServer() {
       auditLogs: s.adminAuditLogs.slice(0, 40),
       youtubeConfigured: isYouTubeConfigured(),
       youtubeStatus: getYouTubeDiagnostic(),
+      youtubeQuota: youtubeQuota.getStatus(),
       supabaseConfigured: isSupabaseConfigured(),
       persistenceStatus: aurixDb.getPersistenceStatus(IS_PRODUCTION),
     });

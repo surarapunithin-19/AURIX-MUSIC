@@ -4,7 +4,12 @@ import { audioPlayerService, type AudioEngineSnapshot } from '../services/audioP
 import { jamSyncService } from '../services/jamSyncService';
 import { useAurixStore } from '../store/useAurixStore';
 import type { ListeningHistoryEntry, RepeatMode, SleepTimerMode, Track, TrackLyrics } from '../types/aurix';
-import { getNextQueueIndex, isPlayableYouTubeTrack, reorderList } from '../utils/audioSync';
+import {
+  getNextQueueIndex,
+  isPlayableYouTubeTrack,
+  isResolvableCatalogTrack,
+  reorderList,
+} from '../utils/audioSync';
 import {
   computeSleepTimerFadeFactor,
   SLEEP_TIMER_FADE_SECONDS,
@@ -31,6 +36,7 @@ interface PlayerContextValue extends AudioEngineSnapshot {
   queue: Track[];
   currentIndex: number;
   lastPlayedTrack: Track | null;
+  resolvingTrackId: string | null;
   shuffle: boolean;
   repeatMode: RepeatMode;
   lyrics: TrackLyrics | null;
@@ -97,6 +103,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [engine, setEngine] = useState<AudioEngineSnapshot>(() => audioPlayerService.getSnapshot());
   const [queue, setQueue] = useState<Track[]>(loadInitialQueue);
   const [lastPlayedTrack, setLastPlayedTrack] = useState<Track | null>(loadLastPlayedTrack);
+  const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
@@ -396,43 +403,113 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [emitHistorySignal]
   );
 
-  const playTrack = useCallback(
-    (track: Track, newQueue?: Track[]) => {
-      if (!isPlayableYouTubeTrack(track)) {
-        useAurixStore.getState().pushToast('This track does not have a playable YouTube stream.', 'error');
-        return;
-      }
+  const resolveTrackForPlayback = useCallback(async (track: Track): Promise<Track | null> => {
+    if (isPlayableYouTubeTrack(track)) {
+      return track;
+    }
+    if (!isResolvableCatalogTrack(track)) {
+      useAurixStore
+        .getState()
+        .pushToast("This track isn't available to stream right now.", 'error');
+      return null;
+    }
 
-      useAurixStore.getState().mergeCatalogTracks([track]);
+    setResolvingTrackId(track.id);
+    try {
+      const res = await aurixApi.resolveTrackPlayback(track);
+      if (res.track && isPlayableYouTubeTrack(res.track)) {
+        const resolved = res.track;
+        useAurixStore.getState().mergeCatalogTracks([resolved]);
+        setQueue((prev) => prev.map((item) => (item.id === track.id ? resolved : item)));
+        return resolved;
+      }
+      if (res.quotaLimited || res.notice) {
+        useAurixStore
+          .getState()
+          .pushToast(
+            res.notice || 'Search is limited right now, showing saved results.',
+            'neutral'
+          );
+        return null;
+      }
+      useAurixStore
+        .getState()
+        .pushToast("This track isn't available to stream right now.", 'error');
+      return null;
+    } catch {
+      useAurixStore
+        .getState()
+        .pushToast("Couldn't start playback right now. Please try again.", 'error');
+      return null;
+    } finally {
+      setResolvingTrackId((curr) => (curr === track.id ? null : curr));
+    }
+  }, []);
+
+  const startPlayableTrack = useCallback(
+    (resolvedTrack: Track, newQueue?: Track[], originalId?: string) => {
+      useAurixStore.getState().mergeCatalogTracks([resolvedTrack]);
 
       const jamSnap = jamSyncService.getSnapshot();
       if (jamSnap.room) {
-        jamSyncService.send({ type: 'jam:play', trackId: track.id, positionSeconds: 0, track });
+        jamSyncService.send({
+          type: 'jam:play',
+          trackId: resolvedTrack.id,
+          positionSeconds: 0,
+          track: resolvedTrack,
+        });
       }
 
       if (newQueue && newQueue.length > 0) {
-        const cleanQueue = newQueue.filter((t) => isPlayableYouTubeTrack(t));
-        const idx = cleanQueue.findIndex((t) => t.id === track.id);
-        setQueue(cleanQueue.length > 0 ? cleanQueue : [track]);
+        const cleanQueue = newQueue
+          .filter((t) => isResolvableCatalogTrack(t))
+          .map((t) => (originalId && t.id === originalId ? resolvedTrack : t));
+        const idx = cleanQueue.findIndex((t) => t.id === resolvedTrack.id);
+        setQueue(cleanQueue.length > 0 ? cleanQueue : [resolvedTrack]);
         setCurrentIndex(idx >= 0 ? idx : 0);
       } else {
         setQueue((prev) => {
-          const cleanPrev = prev.filter((t) => isPlayableYouTubeTrack(t));
-          const existingIdx = cleanPrev.findIndex((t) => t.id === track.id);
+          const cleanPrev = prev
+            .filter((t) => isResolvableCatalogTrack(t))
+            .map((t) => (originalId && t.id === originalId ? resolvedTrack : t));
+          const existingIdx = cleanPrev.findIndex((t) => t.id === resolvedTrack.id);
           if (existingIdx >= 0) {
             setCurrentIndex(existingIdx);
             return cleanPrev;
           }
-          const next = [track, ...cleanPrev];
+          const next = [resolvedTrack, ...cleanPrev];
           setCurrentIndex(0);
           return next;
         });
       }
 
-      startSessionForTrack(track);
-      void audioPlayerService.loadAndPlay(track, 0);
+      startSessionForTrack(resolvedTrack);
+      void audioPlayerService.loadAndPlay(resolvedTrack, 0);
     },
     [startSessionForTrack]
+  );
+
+  const playTrack = useCallback(
+    (track: Track, newQueue?: Track[]) => {
+      if (isPlayableYouTubeTrack(track)) {
+        startPlayableTrack(track, newQueue);
+        return;
+      }
+
+      if (!isResolvableCatalogTrack(track)) {
+        useAurixStore
+          .getState()
+          .pushToast("This track isn't available to stream right now.", 'error');
+        return;
+      }
+
+      void resolveTrackForPlayback(track).then((resolved) => {
+        if (resolved) {
+          startPlayableTrack(resolved, newQueue, track.id);
+        }
+      });
+    },
+    [resolveTrackForPlayback, startPlayableTrack]
   );
 
   const nextTrack = useCallback(() => {
@@ -442,7 +519,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
-    const q = queueRef.current.filter((t) => isPlayableYouTubeTrack(t));
+    const q = queueRef.current.filter((t) => isResolvableCatalogTrack(t));
     const nextIdx = getNextQueueIndex(
       indexRef.current,
       q.length,
@@ -459,11 +536,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     if (nextIdx >= 0 && q[nextIdx]) {
+      const target = q[nextIdx];
       setCurrentIndex(nextIdx);
-      startSessionForTrack(q[nextIdx]);
-      void audioPlayerService.loadAndPlay(q[nextIdx], 0);
+      if (isPlayableYouTubeTrack(target)) {
+        startSessionForTrack(target);
+        void audioPlayerService.loadAndPlay(target, 0);
+      } else {
+        void resolveTrackForPlayback(target).then((resolved) => {
+          if (resolved) {
+            startSessionForTrack(resolved);
+            void audioPlayerService.loadAndPlay(resolved, 0);
+          }
+        });
+      }
     }
-  }, [emitHistorySignal, startSessionForTrack]);
+  }, [emitHistorySignal, resolveTrackForPlayback, startSessionForTrack]);
 
   const handleTrackEnded = useCallback(() => {
     const prevSession = activeSessionRef.current;
@@ -500,13 +587,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audioPlayerService.seek(0);
       return;
     }
-    const q = queueRef.current.filter((t) => isPlayableYouTubeTrack(t));
+    const q = queueRef.current.filter((t) => isResolvableCatalogTrack(t));
     if (q.length === 0) return;
     const prevIdx = indexRef.current > 0 ? indexRef.current - 1 : q.length - 1;
+    const target = q[prevIdx];
     setCurrentIndex(prevIdx);
-    startSessionForTrack(q[prevIdx]);
-    void audioPlayerService.loadAndPlay(q[prevIdx], 0);
-  }, [startSessionForTrack]);
+    if (isPlayableYouTubeTrack(target)) {
+      startSessionForTrack(target);
+      void audioPlayerService.loadAndPlay(target, 0);
+    } else {
+      void resolveTrackForPlayback(target).then((resolved) => {
+        if (resolved) {
+          startSessionForTrack(resolved);
+          void audioPlayerService.loadAndPlay(resolved, 0);
+        }
+      });
+    }
+  }, [resolveTrackForPlayback, startSessionForTrack]);
 
   useEffect(() => {
     audioPlayerService.setTransportHandlers({
@@ -553,12 +650,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const addToQueue = useCallback((track: Track) => {
-    if (!isPlayableYouTubeTrack(track)) {
-      useAurixStore.getState().pushToast('Only playable YouTube tracks can be queued.', 'error');
+    if (!isResolvableCatalogTrack(track)) {
+      useAurixStore.getState().pushToast("This track can't be added to the queue.", 'error');
       return;
     }
-    useAurixStore.getState().mergeCatalogTracks([track]);
-    setQueue((prev) => [...prev.filter((t) => isPlayableYouTubeTrack(t)), track]);
+    if (isPlayableYouTubeTrack(track)) {
+      useAurixStore.getState().mergeCatalogTracks([track]);
+    }
+    setQueue((prev) => [...prev.filter((t) => isResolvableCatalogTrack(t)), track]);
   }, []);
 
   const removeFromQueue = useCallback((idx: number) => {
@@ -601,6 +700,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       queue,
       currentIndex,
       lastPlayedTrack,
+      resolvingTrackId,
       shuffle,
       repeatMode,
       lyrics,
@@ -637,6 +737,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       queue,
       currentIndex,
       lastPlayedTrack,
+      resolvingTrackId,
       shuffle,
       repeatMode,
       lyrics,

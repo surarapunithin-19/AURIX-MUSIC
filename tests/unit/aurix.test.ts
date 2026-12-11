@@ -22,7 +22,22 @@ import {
   parseIso8601Duration,
   parseYouTubeTitleAndArtist,
 } from '../../src/utils/youtubeParsing';
-import { sanitizeYouTubeErrorMessage } from '../../server/youtube';
+import {
+  resolveSingleTrackYouTubeVideo,
+  sanitizeYouTubeErrorMessage,
+} from '../../server/youtube';
+import {
+  DAILY_SEARCH_SOFT_LIMIT,
+  getYouTubeQuotaDateKey,
+  normalizeSearchCacheKey,
+  PLAYLIST_ITEMS_LIST_COST,
+  QUOTA_LIMITED_USER_MESSAGE,
+  SEARCH_CACHE_TTL_MS,
+  SEARCH_LIST_COST,
+  SharedSearchQueryCache,
+  VIDEOS_LIST_COST,
+  YouTubeQuotaManager,
+} from '../../server/youtubeQuota';
 import {
   evaluateAdminClaim,
   hashSessionToken,
@@ -2210,6 +2225,8 @@ test('four-industry trending cleaners, 4-industry balancer, 6h cache + stale fal
       if (shouldFailRefresh) throw new Error('Network error');
       return [];
     },
+    fetchItunesIndustry: async () => [],
+    fetchLabelPlaylist: async () => ({ videos: [] }),
   });
   assert.equal(first.tracks.length, 4);
   assert.equal(rssCalls, 1);
@@ -2222,6 +2239,8 @@ test('four-industry trending cleaners, 4-industry balancer, 6h cache + stale fal
       rssCalls += 1;
       return [];
     },
+    fetchItunesIndustry: async () => [],
+    fetchLabelPlaylist: async () => ({ videos: [] }),
   });
   assert.equal(second.tracks.length, 4);
   assert.equal(rssCalls, 1);
@@ -2235,6 +2254,8 @@ test('four-industry trending cleaners, 4-industry balancer, 6h cache + stale fal
       rssCalls += 1;
       throw new Error('Upstream unavailable');
     },
+    fetchItunesIndustry: async () => [],
+    fetchLabelPlaylist: async () => ({ videos: [] }),
   });
   assert.equal(staleFallback.tracks.length, 4);
   clearIndustryTrendingCacheForTest();
@@ -2847,6 +2868,435 @@ test('HTTP login persistence survives server restart, extends sliding 30-day exp
     aurixDb.save();
   }
 });
+
+test('YouTubeQuotaManager tracks endpoint unit costs, stops search.list at 8,000 units, and resets on next Pacific day', () => {
+  const day1 = Date.UTC(2026, 6, 10, 18, 0, 0); // 11:00 PT
+  const day2 = Date.UTC(2026, 6, 11, 18, 0, 0); // Next day PT
+  const manager = new YouTubeQuotaManager({ nowMs: day1 });
+
+  assert.equal(SEARCH_LIST_COST, 100);
+  assert.equal(VIDEOS_LIST_COST, 1);
+  assert.equal(PLAYLIST_ITEMS_LIST_COST, 1);
+  assert.equal(DAILY_SEARCH_SOFT_LIMIT, 8000);
+
+  assert.equal(manager.canCallSearch(day1), true);
+  // 79 search.list calls = 7,900 units + 1 videos.list + 1 playlistItems.list = 7,902 units
+  for (let i = 0; i < 79; i += 1) {
+    manager.recordUsage('search.list', undefined, day1);
+  }
+  manager.recordUsage('videos.list', undefined, day1);
+  manager.recordUsage('playlistItems.list', undefined, day1);
+  assert.equal(manager.getStatus(day1).unitsUsed, 7902);
+  assert.equal(manager.canCallSearch(day1), false, 'Next 100-unit search would exceed 8,000 soft limit');
+
+  // Record 1 more search directly -> crosses 8,000 and sets friendly message
+  manager.recordUsage('search.list', undefined, day1);
+  const limited = manager.getStatus(day1);
+  assert.equal(limited.unitsUsed, 8002);
+  assert.equal(limited.quotaLimited, true);
+  assert.equal(limited.message, QUOTA_LIMITED_USER_MESSAGE);
+  assert.equal(limited.message, 'Search is limited right now, showing saved results.');
+
+  // Low-cost videos.list (1 unit) still allowed under 9,800 hard limit
+  assert.equal(manager.canCallLowCost(VIDEOS_LIST_COST, day1), true);
+
+  // Next Pacific day resets counters cleanly
+  assert.notEqual(getYouTubeQuotaDateKey(day1), getYouTubeQuotaDateKey(day2));
+  const resetStatus = manager.getStatus(day2);
+  assert.equal(resetStatus.unitsUsed, 0);
+  assert.equal(resetStatus.quotaLimited, false);
+  assert.equal(manager.canCallSearch(day2), true);
+
+  // Upstream 403 quotaExhausted immediately blocks search.list
+  manager.markApiQuotaExhausted(day2);
+  assert.equal(manager.canCallSearch(day2), false);
+  assert.equal(manager.getStatus(day2).message, QUOTA_LIMITED_USER_MESSAGE);
+});
+
+test('SharedSearchQueryCache normalizes query keys across users and expires after 24 hours', () => {
+  const cache = new SharedSearchQueryCache();
+  const t0 = Date.UTC(2026, 6, 10, 12, 0, 0);
+
+  const keyA = normalizeSearchCacheKey('  Anirudh   Ravichander! ', 'global');
+  const keyB = normalizeSearchCacheKey('anirudh ravichander', 'global');
+  assert.equal(keyA, keyB);
+
+  const samplePayload = { songs: [], artists: [], albums: [] };
+  cache.set(keyA, samplePayload, t0);
+  assert.deepEqual(cache.get(keyB, t0 + 60_000), samplePayload);
+
+  // Still valid just before 24h
+  assert.ok(cache.get(keyB, t0 + SEARCH_CACHE_TTL_MS - 1000));
+  // Expired after 24h
+  assert.equal(cache.get(keyB, t0 + SEARCH_CACHE_TTL_MS + 1000), null);
+});
+
+test('resolveSingleTrackYouTubeVideo uses permanent cache first, respects 8,000-unit cap, and never leaks raw YouTube errors', async () => {
+  const permanentCache = new Map<string, Awaited<ReturnType<typeof resolveSingleTrackYouTubeVideo>>['track']>();
+  const nowMs = Date.UTC(2026, 6, 12, 18, 0, 0);
+  const quota = new YouTubeQuotaManager({ nowMs });
+  let fetchCount = 0;
+
+  const mockFetch: typeof fetch = async (input) => {
+    fetchCount += 1;
+    const url = String(input);
+    if (url.includes('/search?')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: { videoId: 'AbCdEfGh123' },
+              snippet: {
+                title: 'Butta Bomma - Official Audio | Thaman S | Armaan Malik',
+                channelTitle: 'Aditya Music',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/videos?')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'AbCdEfGh123',
+              snippet: {
+                title: 'Butta Bomma - Official Audio | Thaman S | Armaan Malik',
+                channelTitle: 'Aditya Music',
+                channelId: 'UC_aditya',
+                categoryId: '10',
+                publishedAt: '2024-01-01T00:00:00Z',
+                thumbnails: { high: { url: 'https://i.ytimg.com/vi/AbCdEfGh123/hqdefault.jpg' } },
+              },
+              contentDetails: { duration: 'PT3M18S' },
+              status: { embeddable: true, privacyStatus: 'public' },
+              statistics: { viewCount: '5000000' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  // 1. First tap (cache miss): calls search.list (100u) + videos.list (1u) and saves permanently
+  const first = await resolveSingleTrackYouTubeVideo(
+    {
+      title: 'Butta Bomma',
+      artistName: 'Armaan Malik',
+      albumTitle: 'Ala Vaikunthapurramuloo',
+      durationSeconds: 198,
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/test/600x600bb.jpg',
+    },
+    {
+      apiKey: 'test-key-1234',
+      fetchFn: mockFetch,
+      quotaManager: quota,
+      nowMs,
+      getCachedMatch: (t: string, a: string) => permanentCache.get(`${t}|${a}`) ?? null,
+      onCacheSave: (t: string, a: string, track) => permanentCache.set(`${t}|${a}`, track),
+    }
+  );
+  assert.equal(first.fromCache, false);
+  assert.equal(first.track?.youtubeVideoId, 'AbCdEfGh123');
+  assert.equal(fetchCount, 2);
+  assert.equal(quota.getStatus(nowMs).unitsUsed, 101);
+  assert.equal(permanentCache.get('Butta Bomma|Armaan Malik')?.youtubeVideoId, 'AbCdEfGh123');
+
+  // 2. Second tap (cache hit): 0 fetch calls, 0 quota units!
+  const second = await resolveSingleTrackYouTubeVideo(
+    {
+      title: 'Butta Bomma',
+      artistName: 'Armaan Malik',
+      albumTitle: 'Ala Vaikunthapurramuloo',
+      durationSeconds: 198,
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/test/600x600bb.jpg',
+    },
+    {
+      apiKey: 'test-key-1234',
+      fetchFn: mockFetch,
+      quotaManager: quota,
+      nowMs,
+      getCachedMatch: (t: string, a: string) => permanentCache.get(`${t}|${a}`) ?? null,
+    }
+  );
+  assert.equal(second.fromCache, true);
+  assert.equal(second.track?.youtubeVideoId, 'AbCdEfGh123');
+  assert.equal(fetchCount, 2, 'Cache hit must not call fetch');
+  assert.equal(quota.getStatus(nowMs).unitsUsed, 101, 'Cache hit must consume 0 quota units');
+
+  // 3. When daily quota reaches 8,000, stops search.list and returns friendly message
+  for (let i = 0; i < 80; i += 1) quota.recordUsage('search.list', undefined, nowMs);
+  const blocked = await resolveSingleTrackYouTubeVideo(
+    { title: 'Uncached Song', artistName: 'Arijit Singh' },
+    {
+      apiKey: 'test-key-1234',
+      fetchFn: mockFetch,
+      quotaManager: quota,
+      nowMs,
+      getCachedMatch: () => null,
+    }
+  );
+  assert.equal(blocked.track, null);
+  assert.equal(blocked.quotaLimited, true);
+  assert.equal(blocked.notice, 'Search is limited right now, showing saved results.');
+  assert.equal(fetchCount, 2, 'Blocked search must not call YouTube fetch');
+
+  // 4. Upstream 403 quotaExceeded raw Google error is NEVER returned to callers
+  const freshQuota = new YouTubeQuotaManager({ nowMs });
+  const errorFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          code: 403,
+          message:
+            'The request cannot be completed because you have exceeded your <a href="/youtube/v3/getting-started#quota">quota</a>.',
+          errors: [{ reason: 'quotaExceeded' }],
+        },
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } }
+    );
+  const quotaErrRes = await resolveSingleTrackYouTubeVideo(
+    { title: 'Kesariya', artistName: 'Arijit Singh' },
+    {
+      apiKey: 'test-key-1234',
+      fetchFn: errorFetch,
+      quotaManager: freshQuota,
+      nowMs,
+      getCachedMatch: () => null,
+    }
+  );
+  assert.equal(quotaErrRes.track, null);
+  assert.equal(quotaErrRes.quotaLimited, true);
+  assert.equal(quotaErrRes.notice, 'Search is limited right now, showing saved results.');
+  assert.equal(freshQuota.canCallSearch(nowMs), false);
+});
+
+test('fetchIndustryTrendingFeed uses 1-unit label playlists and iTunes fallback with zero search.list calls', async () => {
+  clearIndustryTrendingCacheForTest();
+  let playlistCalls = 0;
+
+  const feed = await fetchIndustryTrendingFeed('tollywood', {
+    nowMs: Date.UTC(2026, 6, 15, 10, 0, 0),
+    cachedCatalog: [],
+    fetchAppleRss: async () => [
+      {
+        title: 'Devara Title Song',
+        artistName: 'Anirudh Ravichander',
+        albumTitle: 'Devara',
+        artworkUrl: 'https://is1-ssl.mzstatic.com/image/thumb/devara/600x600bb.jpg',
+        durationSeconds: 215,
+        genre: 'Telugu',
+        industry: 'tollywood',
+      },
+    ],
+    fetchItunesIndustry: async (_ind, rss) => rss,
+    fetchLabelPlaylist: async (_playlistId: string) => {
+      playlistCalls += 1;
+      return {
+        videos: [
+          {
+            id: 'tolpl012345',
+            title: 'Telugu Label Hit 1 - Official Audio | Thaman S',
+            channelTitle: 'Aditya Music',
+            publishedAt: '2025-02-01T00:00:00Z',
+            durationSeconds: 220,
+            thumbnailUrl: 'https://i.ytimg.com/vi/tolpl012345/hqdefault.jpg',
+            viewCount: 500000,
+            embeddable: true,
+          },
+          {
+            id: 'tolpl112345',
+            title: 'Telugu Label Hit 2 - Lyrical | Devi Sri Prasad',
+            channelTitle: 'Aditya Music',
+            publishedAt: '2025-02-02T00:00:00Z',
+            durationSeconds: 235,
+            thumbnailUrl: 'https://i.ytimg.com/vi/tolpl112345/hqdefault.jpg',
+            viewCount: 400000,
+            embeddable: true,
+          },
+        ],
+      };
+    },
+  });
+
+  assert.ok(playlistCalls >= 1, 'Expected 1-unit label playlist loader to run');
+  assert.ok(feed.tracks.length >= 3, 'Expected label playlist tracks + iTunes chart song');
+  assert.ok(
+    feed.tracks.some((t) => t.title === 'Devara Title Song' && t.source === 'itunes'),
+    'Uncached Apple RSS song should surface as clean tap-to-resolve iTunes track'
+  );
+  assert.ok(
+    feed.tracks.some((t) => t.source === 'youtube' && t.youtubeVideoId === 'tolpl012345'),
+    'Verified label playlist upload should be ready to stream immediately'
+  );
+  clearIndustryTrendingCacheForTest();
+});
+
+test('mergeAndDedupeGlobalSearch prefers cached playable YouTube track over iTunes duplicate while keeping crisp artwork', () => {
+  const merged = mergeAndDedupeGlobalSearch({
+    query: 'kesariya',
+    localTracks: [
+      {
+        id: 'yt-BddP6PYo2gs',
+        title: 'Kesariya',
+        artistId: 'yt-art-arijit-singh',
+        artistName: 'Arijit Singh',
+        albumId: 'yt-alb-brahmastra',
+        albumTitle: 'Brahmastra',
+        genre: 'Bollywood',
+        region: 'India',
+        industry: 'bollywood',
+        durationSeconds: 268,
+        audioUrl: 'https://www.youtube.com/watch?v=BddP6PYo2gs',
+        youtubeVideoId: 'BddP6PYo2gs',
+        coverUrl: 'https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg',
+        playCount: 999999,
+        createdAt: '2022-07-17',
+        moods: ['Bollywood'],
+        source: 'youtube',
+        approvalStatus: 'approved',
+        rights: {
+          licenseType: 'YouTube Official Stream',
+          rightsHolder: 'Sony Music India',
+          territories: ['Worldwide'],
+          verified: true,
+        },
+      },
+    ],
+    localArtists: [],
+    localAlbums: [],
+    itunesTracks: [
+      {
+        id: 'itunes-123456',
+        title: 'Kesariya',
+        artistId: 'itunes-art-1',
+        artistName: 'Arijit Singh',
+        albumId: 'itunes-alb-1',
+        albumTitle: 'Brahmastra (Original Motion Picture Soundtrack)',
+        genre: 'Bollywood',
+        region: 'India',
+        industry: 'bollywood',
+        durationSeconds: 268,
+        audioUrl: '',
+        coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/kesariya/600x600bb.jpg',
+        playCount: 0,
+        createdAt: '2022-07-17',
+        moods: ['Bollywood'],
+        source: 'itunes',
+        needsVideoResolution: true,
+        approvalStatus: 'approved',
+        rights: {
+          licenseType: 'Official Catalog Metadata',
+          rightsHolder: 'Arijit Singh',
+          territories: ['IN'],
+          verified: true,
+        },
+      },
+    ],
+  });
+
+  assert.equal(merged.songs.length, 1, 'Duplicate iTunes + YouTube song should collapse to 1 row');
+  assert.equal(merged.songs[0].youtubeVideoId, 'BddP6PYo2gs', 'Should keep playable YouTube video ID');
+  assert.equal(
+    merged.songs[0].coverUrl,
+    'https://is1-ssl.mzstatic.com/image/thumb/kesariya/600x600bb.jpg',
+    'Should upgrade to crisp square iTunes artwork'
+  );
+});
+
+test('sanitizePersistedCatalog retains valid cached fallback YouTube video IDs across restarts to save quota', () => {
+  const { cleaned } = sanitizePersistedCatalog({
+    users: [],
+    artists: [],
+    albums: [],
+    tracks: [],
+    lyrics: {},
+    playlists: [],
+    favourites: {},
+    likedPlaylists: {},
+    follows: {},
+    listeningHistory: [],
+    friendRequests: [],
+    friendships: [],
+    jamRooms: [],
+    notifications: [],
+    reports: [],
+    adminAuditLogs: [],
+    adminPasscodeHash: null,
+    matchedVideoCache: {
+      'devara title song::anirudh ravichander': {
+        id: 'yt-Devara12345',
+        title: 'Devara Title Song',
+        artistId: 'yt-art-anirudh',
+        artistName: 'Anirudh Ravichander',
+        albumId: 'yt-alb-devara',
+        albumTitle: 'Devara',
+        genre: 'Tollywood',
+        region: 'India',
+        industry: 'tollywood',
+        durationSeconds: 215,
+        audioUrl: 'https://www.youtube.com/watch?v=Devara12345',
+        youtubeVideoId: 'Devara12345',
+        coverUrl: 'https://i.ytimg.com/vi/Devara12345/hqdefault.jpg',
+        playCount: 120000,
+        createdAt: '2025-02-01',
+        moods: ['Tollywood'],
+        source: 'youtube',
+        isAudioFallback: true,
+        approvalStatus: 'approved',
+        rights: {
+          licenseType: 'YouTube Official Stream',
+          rightsHolder: 'T-Series Telugu',
+          territories: ['Worldwide'],
+          verified: true,
+        },
+      },
+      'excluded bad track::unknown': {
+        id: 'itunes-only-1',
+        title: 'Excluded Non-YouTube Track',
+        artistId: 'it-1',
+        artistName: 'Unknown',
+        albumId: 'it-alb-1',
+        albumTitle: 'None',
+        genre: 'Pop',
+        region: 'India',
+        durationSeconds: 180,
+        audioUrl: '',
+        coverUrl: '',
+        playCount: 0,
+        createdAt: '2025-01-01',
+        moods: ['Pop'],
+        source: 'itunes',
+        approvalStatus: 'approved',
+        rights: {
+          licenseType: 'Official Catalog Metadata',
+          rightsHolder: 'Unknown',
+          territories: ['IN'],
+          verified: true,
+        },
+      },
+    },
+    searchQueryCache: {},
+    youtubeDailyQuota: null,
+  });
+
+  assert.ok(
+    cleaned.matchedVideoCache['devara title song::anirudh ravichander'],
+    'Valid fallback YouTube video match should survive server restart'
+  );
+  assert.equal(
+    cleaned.matchedVideoCache['excluded bad track::unknown'],
+    undefined,
+    'Non-YouTube entry should still be stripped from matchedVideoCache'
+  );
+});
+
+
+
 
 
 

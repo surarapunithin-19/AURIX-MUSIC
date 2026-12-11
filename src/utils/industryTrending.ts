@@ -4,7 +4,7 @@ import {
   isExcludedAudioTitle,
   isTopicChannelTitle,
 } from './audioMatching.ts';
-import { isPlayableYouTubeTrack } from './audioSync.ts';
+import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from './audioSync.ts';
 
 export const INDUSTRY_OPTIONS: ReadonlyArray<{
   id: IndustryFilter;
@@ -525,25 +525,37 @@ export function classifyTrackIndustry(params: {
 }
 
 export function isFourIndustryTrack(track: Track): boolean {
-  if (!isPlayableYouTubeTrack(track)) return false;
-  const check = isExcludedTrendingCandidate({
-    title: track.title,
-    artistName: track.artistName,
-    albumTitle: track.albumTitle,
-    rightsHolder: track.rights?.rightsHolder,
-    durationSeconds: track.durationSeconds,
-    youtubeVideoId: track.youtubeVideoId,
-    genre: track.genre,
-  });
-  if (check.excluded) return false;
-  return classifyTrackIndustry({
-    title: track.title,
-    artistName: track.artistName,
-    albumTitle: track.albumTitle,
-    genre: track.genre,
-    channelTitle: track.rights?.rightsHolder,
-    industry: track.industry,
-  }) !== null;
+  if (!isResolvableCatalogTrack(track)) return false;
+  if (isPlayableYouTubeTrack(track)) {
+    const check = isExcludedTrendingCandidate({
+      title: track.title,
+      artistName: track.artistName,
+      albumTitle: track.albumTitle,
+      rightsHolder: track.rights?.rightsHolder,
+      durationSeconds: track.durationSeconds,
+      youtubeVideoId: track.youtubeVideoId,
+      genre: track.genre,
+    });
+    if (check.excluded) return false;
+  } else {
+    const combined = `${track.title} ${track.artistName} ${track.albumTitle} ${track.genre}`;
+    if (EXCLUDED_REGION_REGEX.test(combined) || EXCLUDED_CONTENT_REGEX.test(combined)) {
+      return false;
+    }
+    if (!track.artistName || isGenericOrLabelName(track.artistName)) {
+      return false;
+    }
+  }
+  return (
+    classifyTrackIndustry({
+      title: track.title,
+      artistName: track.artistName,
+      albumTitle: track.albumTitle,
+      genre: track.genre,
+      channelTitle: track.rights?.rightsHolder,
+      industry: track.industry,
+    }) !== null
+  );
 }
 
 export function scoreIndustryTrack(params: {

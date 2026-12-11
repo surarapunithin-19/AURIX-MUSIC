@@ -23,7 +23,11 @@ import { aurixApi } from '../services/api';
 import { jamSyncService, type JamSyncSnapshot } from '../services/jamSyncService';
 import { useAurixStore } from '../store/useAurixStore';
 import type { JamFloatingReaction, Track } from '../types/aurix';
-import { formatDuration, isFullLengthAudioTrack } from '../utils/audioSync';
+import {
+  formatDuration,
+  isPlayableYouTubeTrack,
+  isResolvableCatalogTrack,
+} from '../utils/audioSync';
 import {
   getJamSkipThreshold,
   JAM_ALLOWED_REACTIONS,
@@ -66,6 +70,7 @@ export const JamPage: React.FC = () => {
   const [requestQuery, setRequestQuery] = useState('');
   const [requestSearching, setRequestSearching] = useState(false);
   const [requestRemoteSongs, setRequestRemoteSongs] = useState<Track[]>([]);
+  const [resolvingRequestId, setResolvingRequestId] = useState<string | null>(null);
 
   const actorId = user?.id || guestId;
   const actorName = user?.displayName || 'Guest Listener';
@@ -109,7 +114,7 @@ export const JamPage: React.FC = () => {
       aurixApi
         .searchGlobal(clean, controller.signal)
         .then((res) => {
-          const playable = (res.songs || []).filter((t) => isFullLengthAudioTrack(t));
+          const playable = (res.songs || []).filter((t) => isResolvableCatalogTrack(t));
           setRequestRemoteSongs(playable);
         })
         .catch(() => {
@@ -140,7 +145,7 @@ export const JamPage: React.FC = () => {
     const seen = new Set<string>();
     const combined: Track[] = [];
     for (const item of [...localFiltered, ...requestRemoteSongs]) {
-      if (!isFullLengthAudioTrack(item) || seen.has(item.id)) continue;
+      if (!isResolvableCatalogTrack(item) || seen.has(item.id)) continue;
       seen.add(item.id);
       combined.push(item);
       if (combined.length >= 16) break;
@@ -204,10 +209,30 @@ export const JamPage: React.FC = () => {
     }, JAM_REACTION_COOLDOWN_MS);
   };
 
-  const handleRequestSong = (track: Track) => {
-    mergeCatalogTracks([track]);
-    jamSyncService.send({ type: 'jam:queue-add', trackId: track.id, track });
-    pushToast(`Requested "${track.title}"`);
+  const handleRequestSong = async (track: Track) => {
+    let targetTrack = track;
+    if (!isPlayableYouTubeTrack(track)) {
+      setResolvingRequestId(track.id);
+      try {
+        const res = await aurixApi.resolveTrackPlayback(track);
+        if (!res.track || !isPlayableYouTubeTrack(res.track)) {
+          pushToast(
+            res.notice || 'Search is limited right now, showing saved results.',
+            'error'
+          );
+          return;
+        }
+        targetTrack = res.track;
+      } catch {
+        pushToast('Unable to load playback for this song right now.', 'error');
+        return;
+      } finally {
+        setResolvingRequestId(null);
+      }
+    }
+    mergeCatalogTracks([targetTrack]);
+    jamSyncService.send({ type: 'jam:queue-add', trackId: targetTrack.id, track: targetTrack });
+    pushToast(`Requested "${targetTrack.title}"`);
   };
 
   const activeRoom = jamSnap.room;
@@ -716,10 +741,11 @@ export const JamPage: React.FC = () => {
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleRequestSong(track)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white shrink-0"
+                          disabled={resolvingRequestId === track.id}
+                          onClick={() => void handleRequestSong(track)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white disabled:opacity-50 shrink-0"
                         >
-                          Add
+                          {resolvingRequestId === track.id ? 'Loading…' : 'Add'}
                         </button>
                       </div>
                     ))
