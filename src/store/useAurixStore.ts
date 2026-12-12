@@ -119,8 +119,10 @@ interface AurixStore {
   youtubeConfigured: boolean;
   recentSearches: string[];
   toasts: ToastMessage[];
+  isSearchInputFocused: boolean;
 
   setNav: (nav: NavSection) => void;
+  setSearchInputFocused: (focused: boolean) => void;
   openArtist: (artistId: string, artistRecord?: Artist) => void;
   openPlaylist: (playlistId: string) => void;
   setAuthModalOpen: (open: boolean) => void;
@@ -370,20 +372,25 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   youtubeConfigured: Boolean(initialCache?.youtubeConfigured),
   recentSearches: loadRecentSearches(),
   toasts: [],
+  isSearchInputFocused: false,
 
-  setNav: (nav) => set({ activeNav: nav }),
+  setNav: (nav) => set({ activeNav: nav, isSearchInputFocused: false }),
+
+  setSearchInputFocused: (focused) => set({ isSearchInputFocused: focused }),
 
   openArtist: (artistId, artistRecord) =>
     set((s) => ({
       activeNav: 'artists',
       selectedArtistId: artistId,
+      isSearchInputFocused: false,
       artists:
         artistRecord && !s.artists.some((a) => a.id === artistRecord.id)
           ? [...s.artists, artistRecord]
           : s.artists,
     })),
 
-  openPlaylist: (playlistId) => set({ activeNav: 'playlists', selectedPlaylistId: playlistId }),
+  openPlaylist: (playlistId) =>
+    set({ activeNav: 'playlists', selectedPlaylistId: playlistId, isSearchInputFocused: false }),
 
   setAuthModalOpen: (open) => set({ authModalOpen: open }),
 

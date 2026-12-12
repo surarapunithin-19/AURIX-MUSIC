@@ -51,19 +51,24 @@ export const PersistentPlayerBar: React.FC = () => {
     sleepTimerRemainingSeconds,
     openSleepTimer,
   } = usePlayer();
-  const { favourites, toggleFavourite, setNav } = useAurixStore();
+  const { favourites, toggleFavourite, setNav, isSearchInputFocused } = useAurixStore();
 
   const isLiked = currentTrack ? favourites.includes(currentTrack.id) : false;
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
   const backdrop = useAdaptiveArtworkColor(currentTrack);
 
+  if (isSearchInputFocused) return null;
+
   return (
     <>
       <div
         aria-hidden="true"
-        className="hidden md:block fixed bottom-0 left-[272px] lg:left-[288px] right-0 h-28 aurix-bottom-scrim pointer-events-none z-20"
+        className="hidden md:block fixed bottom-0 left-[272px] lg:left-[288px] right-0 h-28 aurix-bottom-scrim pointer-events-none z-[15]"
       />
-      <div className="hidden md:flex fixed bottom-4 left-[272px] lg:left-[288px] right-4 z-30 justify-center pointer-events-none px-2">
+      <div
+        data-testid="desktop-player-bar"
+        className="hidden md:flex fixed bottom-4 left-[272px] lg:left-[288px] right-4 z-20 justify-center pointer-events-none px-2"
+      >
         <div
           className="relative overflow-hidden pointer-events-auto w-full max-w-5xl h-[76px] rounded-full liquid-glass-floating px-5 flex items-center justify-between gap-5 transition-[border-color,background-color] duration-[600ms] ease-out motion-reduce:transition-none"
           style={

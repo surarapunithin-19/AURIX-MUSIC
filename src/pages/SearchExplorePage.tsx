@@ -20,7 +20,12 @@ import { useAurixStore } from '../store/useAurixStore';
 import type { Album, Artist, FilmIndustry, Track } from '../types/aurix';
 import { isExcludedRegionText } from '../utils/industryTrending';
 import { mergeAndDedupeGlobalSearch } from '../utils/searchMerge';
-import { buildSearchSuggestions, type SearchSuggestion } from '../utils/searchSuggestions';
+import {
+  buildSearchSuggestions,
+  computeSuggestionsMaxHeight,
+  getSearchViewMode,
+  type SearchSuggestion,
+} from '../utils/searchSuggestions';
 import { Artwork } from '../components/common/Artwork';
 import { TrackRow } from '../components/music/TrackRow';
 
@@ -95,6 +100,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     openPlaylist,
     pushToast,
     setNav,
+    setSearchInputFocused,
   } = useAurixStore();
   const { playTrack } = usePlayer();
 
@@ -102,10 +108,12 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   const [filter, setFilter] = useState<'all' | 'songs' | 'artists' | 'albums' | 'playlists' | 'jam'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
   const [selectedRegion, setSelectedRegion] = useState<string>('All');
-  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
+  const [suggestionsMaxHeight, setSuggestionsMaxHeight] = useState<number>(352);
   const searchBoxContainerRef = useRef<HTMLDivElement | null>(null);
-  const suppressSuggestionsRef = useRef(false);
+  const searchFormRef = useRef<HTMLFormElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Live merged global search state (iTunes + shared 24h cache + AURIX catalog)
   const [globalSearchResult, setGlobalSearchResult] = useState<CachedGlobalSearch | null>(null);
@@ -127,19 +135,70 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
   const discoverCacheRef = useRef<Map<string, { tracks: Track[]; notice: string | null }>>(new Map());
 
+  // Sync Search focus to global store so mini player, bottom nav, and floating controls hide cleanly while typing
   useEffect(() => {
+    setSearchInputFocused(mode === 'search' && isSearchFocused);
+  }, [mode, isSearchFocused, setSearchInputFocused]);
+
+  useEffect(() => {
+    return () => {
+      setSearchInputFocused(false);
+    };
+  }, [setSearchInputFocused]);
+
+  // Measure visualViewport height while focused so the suggestions panel always fits above the on-screen keyboard
+  useEffect(() => {
+    if (mode !== 'search' || !isSearchFocused) return;
+
+    const recalc = () => {
+      const vvHeight =
+        typeof window !== 'undefined'
+          ? window.visualViewport?.height ?? window.innerHeight
+          : 640;
+      const formBottom = searchFormRef.current
+        ? searchFormRef.current.getBoundingClientRect().bottom + 8
+        : 140;
+      setSuggestionsMaxHeight(
+        computeSuggestionsMaxHeight({
+          visualViewportHeight: vvHeight,
+          panelTop: formBottom,
+          bottomMargin: 16,
+        })
+      );
+    };
+
+    recalc();
+    const rafId = window.requestAnimationFrame(recalc);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', recalc);
+    vv?.addEventListener('scroll', recalc);
+    window.addEventListener('resize', recalc);
+    window.addEventListener('scroll', recalc, { passive: true });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      vv?.removeEventListener('resize', recalc);
+      vv?.removeEventListener('scroll', recalc);
+      window.removeEventListener('resize', recalc);
+      window.removeEventListener('scroll', recalc);
+    };
+  }, [mode, isSearchFocused, query]);
+
+  useEffect(() => {
+    if (mode !== 'search' || !isSearchFocused) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (
         searchBoxContainerRef.current &&
         !searchBoxContainerRef.current.contains(event.target as Node)
       ) {
-        setSuggestionsOpen(false);
+        setIsSearchFocused(false);
         setActiveSuggestionIndex(-1);
+        searchInputRef.current?.blur();
       }
     };
     document.addEventListener('pointerdown', handlePointerDown);
     return () => document.removeEventListener('pointerdown', handlePointerDown);
-  }, []);
+  }, [mode, isSearchFocused]);
 
   const genres = useMemo(
     () => ['All', ...Array.from(new Set(tracks.map((t) => t.genre)))],
@@ -353,18 +412,30 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
     setActiveSuggestionIndex(-1);
   }, [trimmedQuery, suggestions.length]);
 
-  const showSuggestions =
-    mode === 'search' &&
-    suggestionsOpen &&
-    trimmedQuery.length >= 2 &&
-    suggestions.length > 0;
+  const searchViewMode = getSearchViewMode({
+    isFocused: mode === 'search' && isSearchFocused,
+    query,
+  });
+  const isTypingMode = mode === 'search' && searchViewMode === 'typing';
+  const isResultsMode = mode === 'search' && searchViewMode === 'results';
+  const isDiscoverMode = mode === 'search' && searchViewMode === 'discover';
+
+  const commitSearch = (nextText?: string) => {
+    const target = (nextText !== undefined ? nextText : query).trim();
+    if (nextText !== undefined) {
+      setQuery(nextText);
+    }
+    if (target) {
+      addRecentSearch(target);
+    }
+    setIsSearchFocused(false);
+    setSearchInputFocused(false);
+    setActiveSuggestionIndex(-1);
+    searchInputRef.current?.blur();
+  };
 
   const handleSelectSuggestion = (item: SearchSuggestion) => {
-    suppressSuggestionsRef.current = true;
-    setQuery(item.queryText);
-    addRecentSearch(item.queryText);
-    setSuggestionsOpen(false);
-    setActiveSuggestionIndex(-1);
+    commitSearch(item.queryText);
   };
 
   const matchedPlaylists = useMemo(() => {
@@ -772,65 +843,76 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
       (filter === 'jam' && matchedRooms.length === 0));
 
   return (
-    <div className="space-y-8 pb-8">
+    <div className="space-y-5 pb-8">
       <div>
         <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Search</h1>
-        <p className="text-sm text-[#A0A0A0] mt-1">
-          Find songs, artists, and albums instantly — tap any song to stream full-length audio.
-        </p>
+        {!isTypingMode && (
+          <p className="text-sm text-[#A0A0A0] mt-1">
+            Find songs, artists, and albums instantly — tap any song to stream full-length audio.
+          </p>
+        )}
       </div>
 
-      {/* Floating Glass Search Bar + Live Autocomplete Dropdown */}
-      <div ref={searchBoxContainerRef} className="relative z-30">
+      {/* Search Box + In-Flow High-Opacity Suggestions Panel (ONLY rendered while typing) */}
+      <div
+        ref={searchBoxContainerRef}
+        className={`relative w-full ${isTypingMode ? 'z-40' : 'z-10'}`}
+      >
         <form
+          ref={searchFormRef}
           onSubmit={(e) => {
             e.preventDefault();
-            if (showSuggestions && activeSuggestionIndex >= 0 && suggestions[activeSuggestionIndex]) {
+            if (isTypingMode && activeSuggestionIndex >= 0 && suggestions[activeSuggestionIndex]) {
               handleSelectSuggestion(suggestions[activeSuggestionIndex]);
               return;
             }
-            setSuggestionsOpen(false);
-            setActiveSuggestionIndex(-1);
-            if (trimmedQuery) addRecentSearch(trimmedQuery);
+            commitSearch();
           }}
-          className="liquid-glass rounded-2xl flex items-center gap-3 px-4 py-3"
+          className="liquid-glass rounded-2xl flex items-center gap-2.5 px-3.5 py-2.5 min-h-[50px]"
         >
           <SearchIcon className="w-5 h-5 text-[#A0A0A0] shrink-0" />
           <label htmlFor="global-search-input" className="sr-only">
             Search songs, artists, or albums
           </label>
           <input
+            ref={searchInputRef}
             id="global-search-input"
-            type="text"
+            type="search"
+            inputMode="search"
+            enterKeyHint="search"
             role="combobox"
             aria-autocomplete="list"
-            aria-expanded={showSuggestions}
+            aria-expanded={isTypingMode}
             aria-controls="search-suggestions-listbox"
             aria-activedescendant={
-              showSuggestions && activeSuggestionIndex >= 0
+              isTypingMode && activeSuggestionIndex >= 0
                 ? `search-suggestion-${activeSuggestionIndex}`
                 : undefined
             }
             autoComplete="off"
             value={query}
             onFocus={() => {
-              if (!suppressSuggestionsRef.current && query.trim().length >= 2) {
-                setSuggestionsOpen(true);
-              }
+              setIsSearchFocused(true);
+            }}
+            onBlur={() => {
+              setIsSearchFocused(false);
+              setActiveSuggestionIndex(-1);
             }}
             onChange={(e) => {
               const next = e.target.value;
-              suppressSuggestionsRef.current = false;
               setQuery(next);
-              setSuggestionsOpen(next.trim().length >= 2);
+              if (!isSearchFocused) {
+                setIsSearchFocused(true);
+              }
             }}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
-                setSuggestionsOpen(false);
+                setIsSearchFocused(false);
                 setActiveSuggestionIndex(-1);
+                searchInputRef.current?.blur();
                 return;
               }
-              if (!showSuggestions) return;
+              if (!isTypingMode || suggestions.length === 0) return;
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setActiveSuggestionIndex((prev) =>
@@ -844,7 +926,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
               }
             }}
             placeholder="Search songs, artists, or albums…"
-            className="flex-1 bg-transparent text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none min-w-0"
+            className="flex-1 bg-transparent text-sm text-[#F5F5F5] placeholder-[#666666] focus:outline-none min-w-0 [&::-webkit-search-cancel-button]:hidden"
           />
           {searchingGlobal && (
             <Loader2 className="w-4 h-4 animate-spin text-[#A0A0A0] shrink-0" aria-label="Searching" />
@@ -852,101 +934,113 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
           {query && (
             <button
               type="button"
+              onMouseDown={(e) => {
+                // Keep focus on input when clearing so user can immediately type a new query
+                e.preventDefault();
+              }}
               onClick={() => {
-                suppressSuggestionsRef.current = false;
                 setQuery('');
-                setSuggestionsOpen(false);
                 setActiveSuggestionIndex(-1);
+                searchInputRef.current?.focus();
               }}
               aria-label="Clear search query"
-              className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5]"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-[#A0A0A0] hover:text-[#F5F5F5] shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
           )}
         </form>
 
-        {showSuggestions && (
+        {/* Suggestions Panel: strictly IN PAGE FLOW directly under the search box, never floating over results */}
+        {isTypingMode && (
           <div
             id="search-suggestions-listbox"
+            data-testid="search-suggestions-panel"
             role="listbox"
             aria-label="Search suggestions"
-            className="liquid-glass-elevated absolute left-0 right-0 top-full mt-2 rounded-2xl overflow-hidden divide-y divide-white/[0.06] max-h-[360px] overflow-y-auto"
+            style={{ maxHeight: `${suggestionsMaxHeight}px` }}
+            className="liquid-glass-suggestions relative z-40 mt-2 w-full rounded-2xl overflow-y-auto overscroll-contain divide-y divide-white/[0.07]"
           >
-            {suggestions.map((item, idx) => {
-              const isHighlighted = idx === activeSuggestionIndex;
-              return (
-                <button
-                  key={item.id}
-                  id={`search-suggestion-${idx}`}
-                  type="button"
-                  role="option"
-                  aria-selected={isHighlighted}
-                  onMouseEnter={() => setActiveSuggestionIndex(idx)}
-                  onMouseDown={(e) => {
-                    // Prevent input blur races before click selection finishes
-                    e.preventDefault();
-                  }}
-                  onClick={() => handleSelectSuggestion(item)}
-                  className={`w-full min-h-[48px] px-4 py-2.5 flex items-center gap-3 text-left transition-colors ${
-                    isHighlighted ? 'bg-white/10' : 'hover:bg-white/[0.06]'
-                  }`}
-                >
-                  <Artwork
-                    src={item.imageUrl}
-                    alt={item.label}
-                    className="w-9 h-9 shrink-0"
-                    rounded={item.kind === 'artist' ? 'full' : 'lg'}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-[#F5F5F5] truncate">{item.label}</p>
-                    <p className="text-xs text-[#A0A0A0] truncate">{item.subtitle}</p>
-                  </div>
-                  <ArrowUpLeft className="w-4 h-4 text-[#666666] shrink-0" />
-                </button>
-              );
-            })}
+            {suggestions.length > 0 ? (
+              suggestions.map((item, idx) => {
+                const isHighlighted = idx === activeSuggestionIndex;
+                return (
+                  <button
+                    key={item.id}
+                    id={`search-suggestion-${idx}`}
+                    data-testid="search-suggestion-row"
+                    type="button"
+                    role="option"
+                    aria-selected={isHighlighted}
+                    onMouseEnter={() => setActiveSuggestionIndex(idx)}
+                    onMouseDown={(e) => {
+                      // Prevent input blur before tap/click completes
+                      e.preventDefault();
+                    }}
+                    onClick={() => handleSelectSuggestion(item)}
+                    className={`w-full h-[56px] min-h-[56px] max-h-[56px] px-3.5 flex items-center gap-3 overflow-hidden text-left transition-colors ${
+                      isHighlighted ? 'bg-white/12' : 'hover:bg-white/[0.07] active:bg-white/12'
+                    }`}
+                  >
+                    <Artwork
+                      src={item.imageUrl}
+                      alt={item.label}
+                      className="w-11 h-11 shrink-0"
+                      rounded={item.kind === 'artist' ? 'full' : 'lg'}
+                    />
+                    <div className="min-w-0 flex-1 overflow-hidden">
+                      <p className="text-sm font-medium text-[#F5F5F5] leading-tight truncate">
+                        {item.label}
+                      </p>
+                      <p className="text-xs text-[#9A9AA6] leading-tight truncate mt-0.5">
+                        {item.subtitle}
+                      </p>
+                    </div>
+                    <ArrowUpLeft className="w-4 h-4 text-[#70707A] shrink-0" aria-hidden="true" />
+                  </button>
+                );
+              })
+            ) : (
+              <button
+                type="button"
+                role="option"
+                aria-selected={false}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => commitSearch(trimmedQuery)}
+                className="w-full h-[56px] min-h-[56px] max-h-[56px] px-3.5 flex items-center gap-3 overflow-hidden text-left hover:bg-white/[0.07] active:bg-white/12 transition-colors"
+              >
+                <span className="w-11 h-11 rounded-lg bg-white/[0.08] border border-white/10 flex items-center justify-center shrink-0 text-[#D4D4DC]">
+                  {searchingGlobal ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <SearchIcon className="w-4 h-4" />
+                  )}
+                </span>
+                <div className="min-w-0 flex-1 overflow-hidden">
+                  <p className="text-sm font-medium text-[#F5F5F5] leading-tight truncate">
+                    Search for &ldquo;{trimmedQuery}&rdquo;
+                  </p>
+                  <p className="text-xs text-[#9A9AA6] leading-tight truncate mt-0.5">
+                    {trimmedQuery.length < 2
+                      ? 'Keep typing for instant suggestions'
+                      : searchingGlobal
+                        ? 'Finding songs & artists…'
+                        : 'Tap to see all matching results'}
+                  </p>
+                </div>
+                <ArrowUpLeft className="w-4 h-4 text-[#70707A] shrink-0" aria-hidden="true" />
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Filter Tabs with live counts */}
-      {q && (
-        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#111111] border border-white/10 overflow-x-auto max-w-full">
-          {(
-            [
-              ['all', 'All', matchedSongs.length + matchedArtists.length + matchedAlbums.length],
-              ['songs', 'Songs', matchedSongs.length],
-              ['artists', 'Artists', matchedArtists.length],
-              ['albums', 'Albums', matchedAlbums.length],
-              ['playlists', 'Playlists', matchedPlaylists.length],
-              ['jam', 'Jam Rooms', matchedRooms.length],
-            ] as const
-          ).map(([id, label, count]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setFilter(id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors flex items-center gap-1.5 ${
-                filter === id ? 'bg-[#F5F5F5] text-[#080808]' : 'text-[#A0A0A0] hover:text-[#F5F5F5]'
-              }`}
-            >
-              <span>{label}</span>
-              <span
-                className={`text-[10px] font-mono-tabular ${
-                  filter === id ? 'text-[#080808]/70' : 'text-[#666666]'
-                }`}
-              >
-                {count}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Initial Discovery State */}
-      {!q && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      {/* Initial Discovery State (NEVER rendered while typing a query) */}
+      {isDiscoverMode && (
+        <div
+          data-testid="search-discover-section"
+          className="relative z-10 grid grid-cols-1 md:grid-cols-2 gap-6"
+        >
           <div className="bg-[#111111] border border-white/10 rounded-2xl p-5">
             <h2 className="text-sm font-semibold text-[#F5F5F5] mb-3">Recent Searches</h2>
             <div className="flex flex-wrap gap-2">
@@ -954,11 +1048,8 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                 <button
                   key={term}
                   type="button"
-                  onClick={() => {
-                    suppressSuggestionsRef.current = true;
-                    setSuggestionsOpen(false);
-                    setQuery(term);
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => commitSearch(term)}
                   className="px-3 py-1.5 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
                 >
                   {term}
@@ -974,12 +1065,8 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
                 <button
                   key={term}
                   type="button"
-                  onClick={() => {
-                    suppressSuggestionsRef.current = true;
-                    setSuggestionsOpen(false);
-                    setQuery(term);
-                    addRecentSearch(term);
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => commitSearch(term)}
                   className="px-3 py-1.5 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5] hover:bg-[#202020]"
                 >
                   {term}
@@ -990,15 +1077,57 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
         </div>
       )}
 
-      {/* Unified Merged & De-Duplicated Search Results */}
-      {q && (
-        <div className="space-y-8">
-          {searchingGlobal && !hasAnyResults && (
-            <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
-              <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
-              <span>Searching songs, artists, and albums…</span>
-            </div>
-          )}
+      {/* Full Search Results + Horizontally Scrollable Fixed-Height Tabs (ONLY rendered when NOT typing) */}
+      {isResultsMode && (
+        <div data-testid="search-results-container" className="relative z-10 space-y-5">
+          {/* Single Horizontally Scrollable Fixed-Height Tab Row */}
+          <div
+            data-testid="search-results-tabs"
+            role="tablist"
+            aria-label="Search result categories"
+            className="h-11 flex items-center gap-1.5 px-1.5 rounded-2xl bg-[#111111] border border-white/10 overflow-x-auto overflow-y-hidden flex-nowrap max-w-full aurix-no-scrollbar"
+          >
+            {(
+              [
+                ['all', 'All', matchedSongs.length + matchedArtists.length + matchedAlbums.length],
+                ['songs', 'Songs', matchedSongs.length],
+                ['artists', 'Artists', matchedArtists.length],
+                ['albums', 'Albums', matchedAlbums.length],
+                ['playlists', 'Playlists', matchedPlaylists.length],
+                ...(matchedRooms.length > 0
+                  ? ([['jam', 'Jam Rooms', matchedRooms.length]] as const)
+                  : ([] as const)),
+              ] as const
+            ).map(([id, label, count]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={filter === id}
+                onClick={() => setFilter(id)}
+                className={`shrink-0 h-8 px-3 rounded-xl text-xs font-medium whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                  filter === id ? 'bg-[#F5F5F5] text-[#080808]' : 'text-[#A0A0A0] hover:text-[#F5F5F5]'
+                }`}
+              >
+                <span>{label}</span>
+                <span
+                  className={`text-[10px] font-mono-tabular ${
+                    filter === id ? 'text-[#080808]/70' : 'text-[#666666]'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-8">
+            {searchingGlobal && !hasAnyResults && (
+              <div className="bg-[#111111] border border-white/10 rounded-2xl p-6 flex items-center gap-2.5 text-xs text-[#A0A0A0]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#F5F5F5]" />
+                <span>Searching songs, artists, and albums…</span>
+              </div>
+            )}
 
           {/* Friendly Quota / Saved-Results Notice */}
           {activeSearchNotice && (
@@ -1211,6 +1340,7 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
               </div>
             </section>
           )}
+          </div>
         </div>
       )}
     </div>

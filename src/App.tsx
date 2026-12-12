@@ -100,6 +100,7 @@ const AurixShell: React.FC = () => {
     setFriendsActivity,
     applySyncedPlaylist,
     pushToast,
+    isSearchInputFocused,
   } = useAurixStore();
   const { currentTrack, isPlaying } = usePlayer();
   const hasTrack = Boolean(currentTrack);
@@ -459,61 +460,69 @@ const AurixShell: React.FC = () => {
               <DynamicIslandPlayer />
 
           {/* Desktop Top-Right Floating Liquid Glass Utility Pills */}
-          <div
-            className={`hidden md:flex fixed top-4 right-5 z-30 items-center gap-2.5 transition-transform duration-200 ${
-              headerCompact ? 'scale-[0.96]' : 'scale-100'
+          {!isSearchInputFocused && (
+            <div
+              className={`hidden md:flex fixed top-4 right-5 z-20 items-center gap-2.5 transition-transform duration-200 ${
+                headerCompact ? 'scale-[0.97]' : 'scale-100'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setNav('notifications')}
+                aria-label="Notifications"
+                className="glass-tap relative w-10 h-10 rounded-full liquid-glass-floating flex items-center justify-center text-[#E5E5E5] hover:text-white"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute top-2 right-2.5 w-1.5 h-1.5 rounded-full bg-white" />
+                )}
+              </button>
+              {user ? (
+                <button
+                  type="button"
+                  onClick={() => setNav('profile')}
+                  aria-label="Open profile"
+                  className="glass-tap flex items-center gap-2 pl-1.5 pr-3.5 py-1 rounded-full liquid-glass-floating hover:border-white/30"
+                >
+                  <UserAvatar
+                    avatarUrl={user.avatarUrl}
+                    avatarId={user.avatarId}
+                    avatarUpdatedAt={user.avatarUpdatedAt}
+                    displayName={user.displayName}
+                    username={user.username}
+                    seed={user.id}
+                    className="w-7 h-7"
+                    textClassName="text-[11px]"
+                  />
+                  <span className="text-xs font-medium text-[#F5F5F5] max-w-[100px] truncate">
+                    {user.displayName}
+                  </span>
+                </button>
+              ) : authStatus === 'checking' ? (
+                <div
+                  aria-label="Restoring session"
+                  className="w-24 h-9 rounded-full aurix-skeleton liquid-glass-floating"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="glass-tap flex items-center gap-2 px-4 py-2 rounded-full liquid-glass-floating text-xs font-medium text-[#F5F5F5] hover:border-white/30"
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <main
+            className={`md:pl-[272px] lg:pl-[288px] pt-3 sm:pt-4 md:pt-[72px] ${
+              isSearchInputFocused
+                ? 'pb-4 md:pb-8'
+                : 'pb-[calc(11.5rem+env(safe-area-inset-bottom))] md:pb-32'
             }`}
           >
-            <button
-              type="button"
-              onClick={() => setNav('notifications')}
-              aria-label="Notifications"
-              className="glass-tap relative w-10 h-10 rounded-full liquid-glass-floating flex items-center justify-center text-[#E5E5E5] hover:text-white"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadCount > 0 && (
-                <span className="absolute top-2 right-2.5 w-1.5 h-1.5 rounded-full bg-white" />
-              )}
-            </button>
-            {user ? (
-              <button
-                type="button"
-                onClick={() => setNav('profile')}
-                aria-label="Open profile"
-                className="glass-tap flex items-center gap-2 pl-1.5 pr-3.5 py-1 rounded-full liquid-glass-floating hover:border-white/30"
-              >
-                <UserAvatar
-                  avatarUrl={user.avatarUrl}
-                  avatarId={user.avatarId}
-                  avatarUpdatedAt={user.avatarUpdatedAt}
-                  displayName={user.displayName}
-                  username={user.username}
-                  seed={user.id}
-                  className="w-7 h-7"
-                  textClassName="text-[11px]"
-                />
-                <span className="text-xs font-medium text-[#F5F5F5] max-w-[100px] truncate">
-                  {user.displayName}
-                </span>
-              </button>
-            ) : authStatus === 'checking' ? (
-              <div
-                aria-label="Restoring session"
-                className="w-24 h-9 rounded-full aurix-skeleton liquid-glass-floating"
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={() => setAuthModalOpen(true)}
-                className="glass-tap flex items-center gap-2 px-4 py-2 rounded-full liquid-glass-floating text-xs font-medium text-[#F5F5F5] hover:border-white/30"
-              >
-                <User className="w-3.5 h-3.5" />
-                <span>Sign In</span>
-              </button>
-            )}
-          </div>
-
-          <main className="md:pl-[272px] lg:pl-[288px] pb-[calc(11.5rem+env(safe-area-inset-bottom))] md:pb-32 pt-3 sm:pt-4 md:pt-[72px]">
             <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-10">
               {/* Minimal floating glass mobile brand capsule (non-sticky to preserve <15% fixed chrome cap) */}
               <div

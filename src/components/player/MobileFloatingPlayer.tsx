@@ -27,17 +27,21 @@ export const MobileFloatingPlayer: React.FC = () => {
     openSleepTimer,
   } = usePlayer();
   const setNav = useAurixStore((s) => s.setNav);
+  const isSearchInputFocused = useAurixStore((s) => s.isSearchInputFocused);
   const backdrop = useAdaptiveArtworkColor(currentTrack);
+
+  if (isSearchInputFocused) return null;
 
   const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   if (!currentTrack) {
     return (
       <motion.div
+        data-testid="mobile-mini-player"
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-        className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-30"
+        className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-20"
       >
         <button
           type="button"
@@ -66,10 +70,11 @@ export const MobileFloatingPlayer: React.FC = () => {
   return (
     <motion.div
       key={currentTrack.id}
+      data-testid="mobile-mini-player"
       initial={{ opacity: 0.88, scale: 0.985 }}
       animate={{ opacity: 1, scale: 1 }}
       transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-      className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-30"
+      className="md:hidden fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 right-3 z-20"
     >
       <div
         className="relative liquid-glass-floating rounded-full pl-2.5 pr-1.5 py-1.5 overflow-hidden transition-[border-color] duration-[600ms] ease-out motion-reduce:transition-none"

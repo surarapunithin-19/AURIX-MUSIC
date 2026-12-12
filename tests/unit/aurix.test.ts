@@ -131,7 +131,14 @@ import {
 } from '../../server/security';
 import { toStableUuid } from '../../server/supabaseSync';
 import { resolveApiUrl, resolveJamWebSocketUrl } from '../../src/utils/endpoints';
-import { buildSearchSuggestions } from '../../src/utils/searchSuggestions';
+import {
+  buildSearchSuggestions,
+  computeSuggestionsMaxHeight,
+  getSearchViewMode,
+  SEARCH_Z_INDEX,
+  SUGGESTION_MAX_ROWS,
+  SUGGESTION_ROW_HEIGHT_PX,
+} from '../../src/utils/searchSuggestions';
 import {
   contrastWithWhite,
   ensureVibrantReadableColor,
@@ -5456,6 +5463,103 @@ test('OFFICIAL_LABEL_UPLOAD_PLAYLISTS contains only verified UU... playlist IDs 
   assert.equal(fetchCalls, 1);
   // API key remains available (404 playlistNotFound must not exhaust keys)
   assert.equal(keyPool.hasAnyAvailableKey(['key-1'], nowMs), true);
+});
+
+test('Search view mode separates typing suggestions from results, computes keyboard-safe visualViewport maxHeight, enforces z-index order, and deduplicates song variants', () => {
+  // 1. Strict state separation: typing vs results vs discover
+  assert.equal(getSearchViewMode({ isFocused: false, query: '' }), 'discover');
+  assert.equal(getSearchViewMode({ isFocused: true, query: '   ' }), 'discover');
+  assert.equal(getSearchViewMode({ isFocused: true, query: 'a' }), 'typing');
+  assert.equal(getSearchViewMode({ isFocused: true, query: 'Anirudh' }), 'typing');
+  assert.equal(getSearchViewMode({ isFocused: false, query: 'Anirudh' }), 'results');
+
+  // 2. Z-index hierarchy: results < miniPlayer < bottomNav < suggestions
+  assert.ok(SEARCH_Z_INDEX.results < SEARCH_Z_INDEX.miniPlayer);
+  assert.ok(SEARCH_Z_INDEX.miniPlayer < SEARCH_Z_INDEX.bottomNav);
+  assert.ok(SEARCH_Z_INDEX.bottomNav < SEARCH_Z_INDEX.suggestions);
+  assert.equal(SUGGESTION_ROW_HEIGHT_PX, 56);
+  assert.equal(SUGGESTION_MAX_ROWS, 6);
+
+  // 3. visualViewport maxHeight fits above on-screen keyboard and caps cleanly
+  const keyboardOpenMax = computeSuggestionsMaxHeight({
+    visualViewportHeight: 440,
+    panelTop: 156,
+    bottomMargin: 16,
+  });
+  assert.equal(keyboardOpenMax, 268);
+  assert.ok(156 + keyboardOpenMax + 16 <= 440);
+
+  const tallViewportMax = computeSuggestionsMaxHeight({
+    visualViewportHeight: 900,
+    panelTop: 160,
+    bottomMargin: 16,
+  });
+  assert.equal(tallViewportMax, 56 * 6 + 16);
+
+  // 4. buildSearchSuggestions puts Artists first ("Artist"), then Songs ("Song · artist"),
+  //    caps at 6 rows, and removes duplicate rows (same title & artist, including suffix variants)
+  const artists: Artist[] = [
+    {
+      id: 'art-anirudh',
+      name: 'Anirudh Ravichander',
+      slug: 'anirudh-ravichander',
+      avatarUrl: '/anirudh.jpg',
+      bio: 'Composer',
+      verified: true,
+      region: 'India',
+      industries: ['kollywood', 'tollywood'],
+      genres: ['Film'],
+      followerCount: 2000000,
+      monthlyListeners: 10000000,
+    },
+  ];
+  const makeTrack = (id: string, title: string, artistName: string, playCount = 100): Track => ({
+    id,
+    albumId: 'alb-1',
+    albumTitle: 'Devara',
+    artistId: 'art-anirudh',
+    artistName,
+    title,
+    durationSeconds: 196,
+    audioUrl: '',
+    coverUrl: '/cover.jpg',
+    genre: 'Tollywood',
+    moods: ['Energetic'],
+    region: 'Telugu',
+    playCount,
+    approvalStatus: 'approved',
+    rights: { licenseType: 'YouTube Embed', rightsHolder: 'T-Series', territories: ['GLOBAL'], verified: true },
+    createdAt: '2026-01-01',
+  });
+
+  const deduped = buildSearchSuggestions({
+    query: 'Fear',
+    artists,
+    tracks: [
+      makeTrack('t1', 'Fear Song', 'Anirudh Ravichander', 5000),
+      makeTrack('t2', 'Fear Song (From "Devara")', 'Anirudh Ravichander', 3000),
+      makeTrack('t3', 'Fear Song (Official Audio)', 'Anirudh Ravichander', 1000),
+      makeTrack('t4', 'Fearless Anthem', 'Anirudh Ravichander', 2000),
+    ],
+    liveTracks: [
+      makeTrack('t5', 'fear song', 'Anirudh Ravichander', 9000),
+    ],
+  });
+
+  // Only 1 "Fear Song" row should remain (plus "Fearless Anthem")
+  const fearSongRows = deduped.filter((s) => s.label.toLowerCase().startsWith('fear song'));
+  assert.equal(fearSongRows.length, 1);
+  assert.equal(fearSongRows[0].subtitle, 'Song · Anirudh Ravichander');
+
+  const artistFirst = buildSearchSuggestions({
+    query: 'Anirudh',
+    artists,
+    tracks: [makeTrack('t1', 'Fear Song', 'Anirudh Ravichander', 5000)],
+  });
+  assert.equal(artistFirst[0].kind, 'artist');
+  assert.equal(artistFirst[0].subtitle, 'Artist');
+  assert.equal(artistFirst[1].kind, 'song');
+  assert.equal(artistFirst[1].subtitle, 'Song · Anirudh Ravichander');
 });
 
 

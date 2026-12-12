@@ -23,6 +23,7 @@ export const DynamicIslandPlayer: React.FC = () => {
     openNowPlaying,
   } = usePlayer();
   const activeNav = useAurixStore((s) => s.activeNav);
+  const isSearchInputFocused = useAurixStore((s) => s.isSearchInputFocused);
   const [expanded, setExpanded] = useState(false);
   const islandRef = useRef<HTMLDivElement | null>(null);
   const backdrop = useAdaptiveArtworkColor(currentTrack);
@@ -51,7 +52,7 @@ export const DynamicIslandPlayer: React.FC = () => {
     };
   }, [expanded]);
 
-  if (!currentTrack) return null;
+  if (!currentTrack || isSearchInputFocused) return null;
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
@@ -61,7 +62,7 @@ export const DynamicIslandPlayer: React.FC = () => {
   };
 
   return (
-    <div className="hidden md:flex fixed top-4 left-[272px] lg:left-[288px] right-0 z-40 pointer-events-none px-3 justify-center">
+    <div className="hidden md:flex fixed top-4 left-[272px] lg:left-[288px] right-0 z-20 pointer-events-none px-3 justify-center">
       <motion.div
         ref={islandRef}
         layout

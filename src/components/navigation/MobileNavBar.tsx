@@ -24,15 +24,18 @@ const DOCK_SPRING = {
 };
 
 export const MobileNavBar: React.FC = () => {
-  const { activeNav, setNav } = useAurixStore();
+  const { activeNav, setNav, isSearchInputFocused } = useAurixStore();
+
+  if (isSearchInputFocused) return null;
 
   return (
     <>
       <div
         aria-hidden="true"
-        className="md:hidden pointer-events-none fixed inset-x-0 bottom-0 h-44 z-20 aurix-bottom-scrim"
+        className="md:hidden pointer-events-none fixed inset-x-0 bottom-0 h-44 z-[15] aurix-bottom-scrim"
       />
       <nav
+        data-testid="mobile-bottom-nav"
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] left-3 right-3 z-30 liquid-glass-floating !bg-[#111114]/90 rounded-full px-1.5 py-1.5"
       >
