@@ -23,6 +23,7 @@ import {
 import { usePlayer } from '../context/PlayerContext';
 import { aurixApi } from '../services/api';
 import { jamSyncService, type JamSyncSnapshot } from '../services/jamSyncService';
+import { buildYouTubeFallbackUrl } from '../utils/audioMatching';
 import { useAurixStore } from '../store/useAurixStore';
 import type { JamFloatingReaction, Track } from '../types/aurix';
 import {
@@ -228,15 +229,40 @@ export const JamPage: React.FC = () => {
       try {
         const res = await aurixApi.resolveTrackPlayback(track);
         if (!res.track || !isPlayableYouTubeTrack(res.track)) {
-          pushToast(
-            res.notice || 'Search is limited right now, showing saved results.',
-            'error'
-          );
+          const isQuota = Boolean(res.quotaLimited || res.reason === 'quota_exceeded');
+          const message = isQuota
+            ? 'Search limit reached for today, try again after 1:30 PM IST'
+            : res.notice || "This song can't be played here";
+          const href =
+            res.youtubeUrl && /^https:\/\//i.test(res.youtubeUrl)
+              ? res.youtubeUrl
+              : buildYouTubeFallbackUrl({
+                  title: track.title,
+                  artistName: track.artistName,
+                  youtubeVideoId: track.youtubeVideoId,
+                  preferSearch: !isQuota,
+                });
+          pushToast(message, 'error', {
+            action: { label: 'Open in YouTube', href, external: true },
+            durationMs: 8500,
+          });
           return;
         }
         targetTrack = res.track;
       } catch {
-        pushToast('Unable to load playback for this song right now.', 'error');
+        pushToast("This song can't be played here", 'error', {
+          action: {
+            label: 'Open in YouTube',
+            href: buildYouTubeFallbackUrl({
+              title: track.title,
+              artistName: track.artistName,
+              youtubeVideoId: track.youtubeVideoId,
+              preferSearch: true,
+            }),
+            external: true,
+          },
+          durationMs: 8500,
+        });
         return;
       } finally {
         setResolvingRequestId(null);

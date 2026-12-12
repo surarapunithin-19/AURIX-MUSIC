@@ -256,6 +256,55 @@ export function scoreYouTubeAudioCandidate<T extends AudioCandidateInput>(
 }
 
 /**
+ * Ranks all valid, embeddable YouTube candidates for a song target, strictly
+ * placing audio/official uploads (`topic` > `official-audio` > `label-audio`)
+ * ahead of video fallbacks. Skips any candidate marked `embeddable === false`
+ * or listed in `excludeVideoIds`.
+ */
+export function rankYouTubeAudioCandidates<T extends AudioCandidateInput>(
+  candidates: T[],
+  opts: {
+    targetTitle?: string;
+    targetArtist?: string;
+    targetDurationSeconds?: number;
+    minDurationSeconds?: number;
+    maxDurationSeconds?: number;
+    excludeVideoIds?: ReadonlySet<string> | readonly string[];
+  } = {}
+): ScoredAudioCandidate<T>[] {
+  const minDur = opts.minDurationSeconds ?? 60;
+  const maxDur = opts.maxDurationSeconds ?? 2400;
+  const excludeSet =
+    opts.excludeVideoIds instanceof Set
+      ? opts.excludeVideoIds
+      : new Set(opts.excludeVideoIds ?? []);
+
+  const seenIds = new Set<string>();
+  const valid: T[] = [];
+  for (const c of candidates) {
+    if (!c?.id || seenIds.has(c.id)) continue;
+    if (excludeSet.has(c.id)) continue;
+    if (c.embeddable === false) continue;
+    if (!Number.isFinite(c.durationSeconds) || c.durationSeconds < minDur || c.durationSeconds > maxDur) {
+      continue;
+    }
+    seenIds.add(c.id);
+    valid.push(c);
+  }
+  if (valid.length === 0) return [];
+
+  const scored = valid.map((c) => scoreYouTubeAudioCandidate(c, opts));
+  const audioOnly = scored
+    .filter((s) => !s.classification.isAudioFallback)
+    .sort((a, b) => b.score - a.score);
+  const fallbackOnly = scored
+    .filter((s) => s.classification.isAudioFallback)
+    .sort((a, b) => b.score - a.score);
+
+  return [...audioOnly, ...fallbackOnly];
+}
+
+/**
  * Picks the single best audio-only match from YouTube candidates.
  * Strictly prefers non-excluded audio candidates (`topic` > `official-audio` > `label-audio`).
  * Only falls back to an excluded/video upload if zero non-excluded audio candidates exist
@@ -269,25 +318,34 @@ export function selectBestYouTubeAudioCandidate<T extends AudioCandidateInput>(
     targetDurationSeconds?: number;
     minDurationSeconds?: number;
     maxDurationSeconds?: number;
+    excludeVideoIds?: ReadonlySet<string> | readonly string[];
   } = {}
 ): ScoredAudioCandidate<T> | null {
-  const minDur = opts.minDurationSeconds ?? 60;
-  const maxDur = opts.maxDurationSeconds ?? 2400;
+  return rankYouTubeAudioCandidates(candidates, opts)[0] ?? null;
+}
 
-  const valid = candidates.filter(
-    (c) =>
-      c.embeddable !== false &&
-      Number.isFinite(c.durationSeconds) &&
-      c.durationSeconds >= minDur &&
-      c.durationSeconds <= maxDur
-  );
-  if (valid.length === 0) return null;
-
-  const scored = valid.map((c) => scoreYouTubeAudioCandidate(c, opts));
-  const audioOnly = scored.filter((s) => !s.classification.isAudioFallback);
-  const pool = audioOnly.length > 0 ? audioOnly : scored;
-
-  return [...pool].sort((a, b) => b.score - a.score)[0] ?? null;
+/**
+ * Builds a safe external YouTube URL ("Open in YouTube" fallback button) for a track.
+ * Uses the direct watch URL when a valid video ID is available and playable on YouTube,
+ * or a YouTube search query URL for the song title and artist.
+ */
+export function buildYouTubeFallbackUrl(params: {
+  title?: string;
+  artistName?: string;
+  youtubeVideoId?: string | null;
+  preferSearch?: boolean;
+}): string {
+  const id = String(params.youtubeVideoId || '').trim();
+  if (!params.preferSearch && /^[A-Za-z0-9_-]{11}$/.test(id)) {
+    return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  }
+  const query = `${String(params.title || '').trim()} ${String(params.artistName || '').trim()}`
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!query) {
+    return 'https://www.youtube.com/';
+  }
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
 }
 
 /**

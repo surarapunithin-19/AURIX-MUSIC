@@ -735,13 +735,18 @@ class AurixDatabase {
     return null;
   }
 
-  public saveCachedVideoMatch(title: string, artist: string, track: Track): boolean {
+  public saveCachedVideoMatch(
+    title: string,
+    artist: string,
+    track: Track,
+    options?: { forceReplace?: boolean }
+  ): boolean {
     if (!isPlayableYouTubeTrack(track)) return false;
     const key = normalizeSongCacheKey(title, artist);
     if (!key || key === '::') return false;
     const existing = this.data.matchedVideoCache[key];
-    // Never replace a verified non-fallback audio match with a fallback video upload
-    if (existing && !existing.isAudioFallback && track.isAudioFallback) {
+    // Never replace a verified non-fallback audio match with a fallback video upload unless explicitly replacing a broken match
+    if (!options?.forceReplace && existing && !existing.isAudioFallback && track.isAudioFallback) {
       return false;
     }
     if (existing && existing.youtubeVideoId === track.youtubeVideoId && existing.coverUrl === track.coverUrl) {

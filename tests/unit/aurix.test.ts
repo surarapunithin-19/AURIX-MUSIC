@@ -83,6 +83,24 @@ import {
   parseYouTubeTitleAndArtist,
 } from '../../src/utils/youtubeParsing';
 import {
+  buildYouTubeFallbackUrl,
+  rankYouTubeAudioCandidates,
+} from '../../src/utils/audioMatching';
+import {
+  classifyYouTubeIframeError,
+  decidePlaybackErrorRecovery,
+  getPlaybackLoadStage,
+  MAX_CONSECUTIVE_AUTO_SKIPS,
+  PLAYBACK_CANT_LOAD_MESSAGE,
+  PLAYBACK_LOAD_SLOW_MS,
+  PLAYBACK_LOAD_TIMEOUT_MS,
+  PLAYBACK_STILL_LOADING_MESSAGE,
+  QUEUE_PREFETCH_COUNT,
+  selectNextQueuePrefetchTargets,
+} from '../../src/utils/playbackLoading';
+import {
+  fetchYouTubePlaylistVideos,
+  OFFICIAL_LABEL_UPLOAD_PLAYLISTS,
   resolveSingleTrackYouTubeVideo,
   sanitizeYouTubeErrorMessage,
 } from '../../server/youtube';
@@ -90,12 +108,16 @@ import {
   DAILY_SEARCH_SOFT_LIMIT,
   getYouTubeQuotaDateKey,
   normalizeSearchCacheKey,
+  parseYouTubeApiKeys,
+  PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+  PLAYBACK_UNEMBEDDABLE_MESSAGE,
   PLAYLIST_ITEMS_LIST_COST,
   QUOTA_LIMITED_USER_MESSAGE,
   SEARCH_CACHE_TTL_MS,
   SEARCH_LIST_COST,
   SharedSearchQueryCache,
   VIDEOS_LIST_COST,
+  YouTubeApiKeyPool,
   YouTubeQuotaManager,
 } from '../../server/youtubeQuota';
 import {
@@ -3148,12 +3170,13 @@ test('resolveSingleTrackYouTubeVideo uses permanent cache first, respects 8,000-
   assert.equal(fetchCount, 2, 'Cache hit must not call fetch');
   assert.equal(quota.getStatus(nowMs).unitsUsed, 101, 'Cache hit must consume 0 quota units');
 
-  // 3. When daily quota reaches 8,000, stops search.list and returns friendly message
+  // 3. When daily quota reaches 8,000, stops search.list and returns specific playback quota message
   for (let i = 0; i < 80; i += 1) quota.recordUsage('search.list', undefined, nowMs);
   const blocked = await resolveSingleTrackYouTubeVideo(
     { title: 'Uncached Song', artistName: 'Arijit Singh' },
     {
       apiKey: 'test-key-1234',
+      keyPool: new YouTubeApiKeyPool(nowMs),
       fetchFn: mockFetch,
       quotaManager: quota,
       nowMs,
@@ -3162,7 +3185,9 @@ test('resolveSingleTrackYouTubeVideo uses permanent cache first, respects 8,000-
   );
   assert.equal(blocked.track, null);
   assert.equal(blocked.quotaLimited, true);
-  assert.equal(blocked.notice, 'Search is limited right now, showing saved results.');
+  assert.equal(blocked.reason, 'quota_exceeded');
+  assert.equal(blocked.notice, PLAYBACK_QUOTA_EXCEEDED_MESSAGE);
+  assert.match(blocked.youtubeUrl, /^https:\/\/www\.youtube\.com\//);
   assert.equal(fetchCount, 2, 'Blocked search must not call YouTube fetch');
 
   // 4. Upstream 403 quotaExceeded raw Google error is NEVER returned to callers
@@ -3183,6 +3208,7 @@ test('resolveSingleTrackYouTubeVideo uses permanent cache first, respects 8,000-
     { title: 'Kesariya', artistName: 'Arijit Singh' },
     {
       apiKey: 'test-key-1234',
+      keyPool: new YouTubeApiKeyPool(nowMs),
       fetchFn: errorFetch,
       quotaManager: freshQuota,
       nowMs,
@@ -3191,7 +3217,9 @@ test('resolveSingleTrackYouTubeVideo uses permanent cache first, respects 8,000-
   );
   assert.equal(quotaErrRes.track, null);
   assert.equal(quotaErrRes.quotaLimited, true);
-  assert.equal(quotaErrRes.notice, 'Search is limited right now, showing saved results.');
+  assert.equal(quotaErrRes.reason, 'quota_exceeded');
+  assert.equal(quotaErrRes.notice, PLAYBACK_QUOTA_EXCEEDED_MESSAGE);
+  assert.ok(!String(quotaErrRes.notice).includes('exceeded your'));
   assert.equal(freshQuota.canCallSearch(nowMs), false);
 });
 
@@ -4826,6 +4854,608 @@ test('Feedback form validation sanitizes input, enforces bounds, and migration 0
       `Migration 0009 must enable RLS on public.${table}`
     );
   }
+});
+
+test('parseYouTubeApiKeys and YouTubeApiKeyPool parse comma-separated YOUTUBE_API_KEYS, rotate on exhaustion, and reset next Pacific day', () => {
+  const keys = parseYouTubeApiKeys({
+    YOUTUBE_API_KEYS: '  key-alpha , "key-beta", key-alpha , key-gamma  ',
+    YOUTUBE_API_KEY: 'key-delta',
+  });
+  assert.deepEqual(keys, ['key-alpha', 'key-beta', 'key-gamma', 'key-delta']);
+
+  const day1 = Date.UTC(2026, 7, 1, 20, 0, 0);
+  const day2 = Date.UTC(2026, 7, 2, 10, 0, 0); // past midnight PT
+  const pool = new YouTubeApiKeyPool(day1);
+
+  assert.deepEqual(pool.getNextAvailableKey(keys, day1), { key: 'key-alpha', index: 0 });
+  pool.markKeyExhausted('key-alpha', day1);
+  assert.deepEqual(pool.getNextAvailableKey(keys, day1), { key: 'key-beta', index: 1 });
+  pool.markKeyExhausted('key-beta', day1);
+  pool.markKeyExhausted('key-gamma', day1);
+  pool.markKeyExhausted('key-delta', day1);
+  assert.equal(pool.getNextAvailableKey(keys, day1), null);
+  assert.equal(pool.hasAnyAvailableKey(keys, day1), false);
+
+  // Automatically resets on the next Pacific day
+  assert.equal(pool.hasAnyAvailableKey(keys, day2), true);
+  assert.deepEqual(pool.getNextAvailableKey(keys, day2), { key: 'key-alpha', index: 0 });
+});
+
+test('resolveSingleTrackYouTubeVideo rotates across YOUTUBE_API_KEYS on quotaExceeded and surfaces IST reset notice only when all keys fail', async () => {
+  const nowMs = Date.UTC(2026, 7, 10, 18, 0, 0);
+  const quota = new YouTubeQuotaManager({ nowMs });
+  const keyPool = new YouTubeApiKeyPool(nowMs);
+  const keysUsed: string[] = [];
+
+  const rotatingFetch: typeof fetch = async (input) => {
+    const u = new URL(String(input));
+    const k = u.searchParams.get('key') || '';
+    keysUsed.push(k);
+
+    // Key 1 hits YouTube quota
+    if (k === 'AIzaKeyOne1111111111') {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Quota exceeded for key AIzaKeyOne1111111111',
+            errors: [{ reason: 'quotaExceeded' }],
+          },
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Key 2 succeeds
+    if (u.pathname.endsWith('/search')) {
+      return new Response(
+        JSON.stringify({ items: [{ id: { videoId: 'RotatVid001' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.pathname.endsWith('/videos')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'RotatVid001',
+              snippet: {
+                title: 'Natu Natu (Official Audio)',
+                channelTitle: 'Lahari Music',
+                publishedAt: '2024-02-01T00:00:00Z',
+                thumbnails: { high: { url: 'https://i.ytimg.com/vi/RotatVid001/hqdefault.jpg' } },
+              },
+              contentDetails: { duration: 'PT3M35S' },
+              status: { embeddable: true },
+              statistics: { viewCount: '9000000' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const res = await resolveSingleTrackYouTubeVideo(
+    { title: 'Natu Natu', artistName: 'M. M. Keeravaani', durationSeconds: 215 },
+    {
+      apiKeys: ['AIzaKeyOne1111111111', 'AIzaKeyTwo2222222222'],
+      keyPool,
+      quotaManager: quota,
+      fetchFn: rotatingFetch,
+      nowMs,
+      getCachedMatch: () => null,
+    }
+  );
+
+  assert.equal(res.reason, 'ok');
+  assert.equal(res.track?.youtubeVideoId, 'RotatVid001');
+  assert.equal(keyPool.isKeyExhausted('AIzaKeyOne1111111111', nowMs), true);
+  assert.equal(keyPool.isKeyExhausted('AIzaKeyTwo2222222222', nowMs), false);
+  // Key 1 tried on search -> rotated to Key 2 on search -> Key 2 reused directly on videos.list
+  assert.deepEqual(keysUsed, [
+    'AIzaKeyOne1111111111',
+    'AIzaKeyTwo2222222222',
+    'AIzaKeyTwo2222222222',
+  ]);
+
+  // Now exhaust Key 2 as well -> returns exact IST message and safe YouTube fallback URL (no raw Google error)
+  const allQuotaFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          code: 403,
+          message: 'RAW GOOGLE QUOTA ERROR AIzaKeyTwo2222222222',
+          errors: [{ reason: 'quotaExceeded' }],
+        },
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  const exhaustedRes = await resolveSingleTrackYouTubeVideo(
+    { title: 'Chuttamalle', artistName: 'Shilpa Rao' },
+    {
+      apiKeys: ['AIzaKeyOne1111111111', 'AIzaKeyTwo2222222222'],
+      keyPool,
+      quotaManager: quota,
+      fetchFn: allQuotaFetch,
+      nowMs,
+      getCachedMatch: () => null,
+    }
+  );
+  assert.equal(exhaustedRes.track, null);
+  assert.equal(exhaustedRes.quotaLimited, true);
+  assert.equal(exhaustedRes.reason, 'quota_exceeded');
+  assert.equal(
+    exhaustedRes.notice,
+    'Search limit reached for today, try again after 1:30 PM IST'
+  );
+  assert.ok(!String(exhaustedRes.notice).includes('RAW GOOGLE'));
+  assert.ok(!String(exhaustedRes.notice).includes('AIza'));
+  assert.match(exhaustedRes.youtubeUrl, /^https:\/\/www\.youtube\.com\/results\?search_query=/);
+});
+
+test('resolveSingleTrackYouTubeVideo skips non-embeddable videos via videos.list, returns up to 3 audio-first candidates, and handles all-blocked gracefully', async () => {
+  const nowMs = Date.UTC(2026, 7, 12, 18, 0, 0);
+  const quota = new YouTubeQuotaManager({ nowMs });
+  const keyPool = new YouTubeApiKeyPool(nowMs);
+  const cachedMap = new Map<string, Awaited<ReturnType<typeof resolveSingleTrackYouTubeVideo>>['track']>();
+
+  const multiCandidateFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/search?')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            { id: { videoId: 'BlockedVid1' } },
+            { id: { videoId: 'AudioCand02' } },
+            { id: { videoId: 'LabelCand03' } },
+            { id: { videoId: 'VideoCand04' } },
+            { id: { videoId: 'ExtraCand05' } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/videos?')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'BlockedVid1',
+              snippet: { title: 'Devara Fear Song', channelTitle: 'Anirudh Ravichander - Topic' },
+              contentDetails: { duration: 'PT3M16S' },
+              status: { embeddable: false },
+              statistics: { viewCount: '50000000' },
+            },
+            {
+              id: 'AudioCand02',
+              snippet: { title: 'Fear Song - Official Audio', channelTitle: 'T-Series Telugu' },
+              contentDetails: { duration: 'PT3M15S' },
+              status: { embeddable: true },
+              statistics: { viewCount: '12000000' },
+            },
+            {
+              id: 'LabelCand03',
+              snippet: { title: 'Fear Song Audio', channelTitle: 'Aditya Music' },
+              contentDetails: { duration: 'PT3M17S' },
+              status: { embeddable: true },
+              statistics: { viewCount: '4000000' },
+            },
+            {
+              id: 'VideoCand04',
+              snippet: { title: 'Fear Song Full Video Song', channelTitle: 'T-Series Telugu' },
+              contentDetails: { duration: 'PT3M20S' },
+              status: { embeddable: true },
+              statistics: { viewCount: '80000000' },
+            },
+            {
+              id: 'ExtraCand05',
+              snippet: { title: 'Fear Song Lyrical', channelTitle: 'Sony Music South' },
+              contentDetails: { duration: 'PT3M18S' },
+              status: { embeddable: true },
+              statistics: { viewCount: '3000000' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const res = await resolveSingleTrackYouTubeVideo(
+    { title: 'Fear Song', artistName: 'Anirudh Ravichander', durationSeconds: 196 },
+    {
+      apiKeys: ['key-primary'],
+      keyPool,
+      quotaManager: quota,
+      fetchFn: multiCandidateFetch,
+      nowMs,
+      getCachedMatch: (t, a) => cachedMap.get(`${t}|${a}`) ?? null,
+      onCacheSave: (t, a, track) => cachedMap.set(`${t}|${a}`, track),
+    }
+  );
+
+  assert.equal(res.reason, 'ok');
+  // Non-embeddable BlockedVid1 was skipped automatically!
+  assert.equal(res.track?.youtubeVideoId, 'AudioCand02');
+  // Returns up to 3 ranked embeddable audio-first candidates (capped at 3, video fallback pushed below audio)
+  assert.equal(res.candidates.length, 3);
+  assert.deepEqual(
+    res.candidates.map((c) => c.youtubeVideoId),
+    ['AudioCand02', 'ExtraCand05', 'LabelCand03']
+  );
+  assert.ok(!res.candidates.some((c) => c.youtubeVideoId === 'BlockedVid1'));
+  // Saved permanently in shared cache
+  assert.equal(cachedMap.get('Fear Song|Anirudh Ravichander')?.youtubeVideoId, 'AudioCand02');
+
+  // If runtime playback rejects AudioCand02 and client passes excludeVideoIds, server skips it and returns next embeddable match
+  const fallbackRes = await resolveSingleTrackYouTubeVideo(
+    {
+      title: 'Fear Song',
+      artistName: 'Anirudh Ravichander',
+      durationSeconds: 196,
+      excludeVideoIds: ['AudioCand02'],
+    },
+    {
+      apiKeys: ['key-primary'],
+      keyPool,
+      quotaManager: quota,
+      fetchFn: multiCandidateFetch,
+      nowMs,
+      getCachedMatch: (t, a) => cachedMap.get(`${t}|${a}`) ?? null,
+      onCacheSave: (t, a, track) => cachedMap.set(`${t}|${a}`, track),
+    }
+  );
+  assert.equal(fallbackRes.reason, 'ok');
+  assert.equal(fallbackRes.track?.youtubeVideoId, 'ExtraCand05');
+
+  // When ALL candidates have status.embeddable === false -> returns exact user message + Open in YouTube link
+  const allBlockedFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/search?')) {
+      return new Response(
+        JSON.stringify({ items: [{ id: { videoId: 'NoEmbed0001' } }, { id: { videoId: 'NoEmbed0002' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        items: [
+          {
+            id: 'NoEmbed0001',
+            snippet: { title: 'Restricted Official Audio', channelTitle: 'Label' },
+            contentDetails: { duration: 'PT3M10S' },
+            status: { embeddable: false },
+          },
+          {
+            id: 'NoEmbed0002',
+            snippet: { title: 'Restricted Lyrical', channelTitle: 'Label' },
+            contentDetails: { duration: 'PT3M12S' },
+            status: { embeddable: false },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const blockedRes = await resolveSingleTrackYouTubeVideo(
+    { title: 'Restricted Song', artistName: 'Blocked Artist' },
+    {
+      apiKeys: ['key-primary'],
+      keyPool,
+      quotaManager: quota,
+      fetchFn: allBlockedFetch,
+      nowMs,
+      getCachedMatch: () => null,
+    }
+  );
+  assert.equal(blockedRes.track, null);
+  assert.deepEqual(blockedRes.candidates, []);
+  assert.equal(blockedRes.reason, 'no_embeddable');
+  assert.equal(blockedRes.notice, PLAYBACK_UNEMBEDDABLE_MESSAGE);
+  assert.equal(blockedRes.notice, "This song can't be played here");
+  assert.equal(blockedRes.youtubeUrl, 'https://www.youtube.com/watch?v=NoEmbed0001');
+
+  // Direct unit check on rankYouTubeAudioCandidates and buildYouTubeFallbackUrl
+  const ranked = rankYouTubeAudioCandidates(
+    [
+      { id: 'v1', title: 'Track Official Video', channelTitle: 'T-Series', durationSeconds: 200, embeddable: true },
+      { id: 'v2', title: 'Track', channelTitle: 'Artist - Topic', durationSeconds: 200, embeddable: false },
+      { id: 'v3', title: 'Track Official Audio', channelTitle: 'T-Series', durationSeconds: 200, embeddable: true },
+    ],
+    { targetTitle: 'Track', targetArtist: 'Artist', targetDurationSeconds: 200 }
+  );
+  assert.deepEqual(ranked.map((r) => r.candidate.id), ['v3', 'v1']);
+  assert.equal(
+    buildYouTubeFallbackUrl({ title: 'Kesariya', artistName: 'Arijit Singh', youtubeVideoId: 'BddP6PYo2gs' }),
+    'https://www.youtube.com/watch?v=BddP6PYo2gs'
+  );
+  assert.equal(
+    buildYouTubeFallbackUrl({ title: 'Kesariya', artistName: 'Arijit Singh' }),
+    'https://www.youtube.com/results?search_query=Kesariya%20Arijit%20Singh'
+  );
+});
+
+test('Playback loading recovery thresholds and messages match 8s slow-wake and 20s timeout requirements', () => {
+  assert.equal(PLAYBACK_LOAD_SLOW_MS, 8_000);
+  assert.equal(PLAYBACK_LOAD_TIMEOUT_MS, 20_000);
+  assert.equal(QUEUE_PREFETCH_COUNT, 2);
+  assert.equal(
+    PLAYBACK_STILL_LOADING_MESSAGE,
+    'Still loading... the server may be waking up'
+  );
+  assert.equal(PLAYBACK_CANT_LOAD_MESSAGE, "Can't load this song");
+
+  assert.equal(getPlaybackLoadStage(-100), 'loading');
+  assert.equal(getPlaybackLoadStage(0), 'loading');
+  assert.equal(getPlaybackLoadStage(7_999), 'loading');
+  assert.equal(getPlaybackLoadStage(8_000), 'slow');
+  assert.equal(getPlaybackLoadStage(19_999), 'slow');
+  assert.equal(getPlaybackLoadStage(20_000), 'timeout');
+  assert.equal(getPlaybackLoadStage(45_000), 'timeout');
+  assert.equal(getPlaybackLoadStage(Number.NaN), 'loading');
+});
+
+test('selectNextQueuePrefetchTargets selects only the next 2 unresolved queue songs, skips playable/prefetched/duplicate tracks, and wraps on repeat all', () => {
+  const makeTrack = (
+    id: string,
+    title: string,
+    artistName: string,
+    youtubeVideoId?: string
+  ) => ({
+    id,
+    title,
+    artistId: `artist-${id}`,
+    artistName,
+    albumId: `album-${id}`,
+    albumTitle: 'Album',
+    coverUrl: '',
+    durationSeconds: 200,
+    genre: 'Film',
+    moods: ['Energetic'],
+    region: 'Telugu',
+    audioUrl: youtubeVideoId ? `https://www.youtube.com/watch?v=${youtubeVideoId}` : '',
+    youtubeVideoId,
+    needsVideoResolution: !youtubeVideoId,
+    source: youtubeVideoId ? ('youtube' as const) : ('itunes' as const),
+    playCount: 0,
+    approvalStatus: 'approved' as const,
+    rights: {
+      licenseType: 'YouTube Embed',
+      rightsHolder: artistName,
+      territories: ['GLOBAL'],
+      verified: true,
+    },
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+
+  const q = [
+    makeTrack('t0', 'Current Song', 'Artist A', 'CurrVid0001'),
+    makeTrack('t1', 'Next Unresolved 1', 'Artist B'),
+    makeTrack('t2', 'Next Unresolved 2', 'Artist C'),
+    makeTrack('t3', 'Third Song Out Of Window', 'Artist D'),
+  ];
+
+  // Picks exactly the next 2 songs after index 0
+  const targets = selectNextQueuePrefetchTargets(q, 0);
+  assert.deepEqual(
+    targets.map((t) => t.id),
+    ['t1', 't2']
+  );
+
+  // Skips already-playable YouTube tracks within the 2-song lookahead
+  const qMixed = [
+    makeTrack('t0', 'Current Song', 'Artist A', 'CurrVid0001'),
+    makeTrack('t1', 'Already Playable', 'Artist B', 'Playable001'),
+    makeTrack('t2', 'Needs Resolve', 'Artist C'),
+    makeTrack('t3', 'Beyond Lookahead', 'Artist D'),
+  ];
+  const mixedTargets = selectNextQueuePrefetchTargets(qMixed, 0);
+  assert.deepEqual(
+    mixedTargets.map((t) => t.id),
+    ['t2']
+  );
+
+  // Respects alreadyPrefetchedKeys and deduplicates identical title+artist
+  const qDup = [
+    makeTrack('t0', 'Current', 'Artist A', 'CurrVid0001'),
+    makeTrack('t1', 'Same Song', 'Artist B'),
+    makeTrack('t2', 'Same Song', 'Artist B'),
+  ];
+  const deduped = selectNextQueuePrefetchTargets(qDup, 0);
+  assert.deepEqual(
+    deduped.map((t) => t.id),
+    ['t1']
+  );
+  const skippedPrefetched = selectNextQueuePrefetchTargets(qDup, 0, {
+    alreadyPrefetchedKeys: new Set(['same song::artist b']),
+  });
+  assert.deepEqual(skippedPrefetched, []);
+
+  // At end of queue: returns empty when repeatMode is 'off', wraps when repeatMode is 'all'
+  const qEnd = [
+    makeTrack('t0', 'Wrap Song 1', 'Artist A'),
+    makeTrack('t1', 'Wrap Song 2', 'Artist B'),
+    makeTrack('t2', 'Last Song', 'Artist C', 'LastVid0001'),
+  ];
+  assert.deepEqual(
+    selectNextQueuePrefetchTargets(qEnd, 2, { repeatMode: 'off' }),
+    []
+  );
+  assert.deepEqual(
+    selectNextQueuePrefetchTargets(qEnd, 2, { repeatMode: 'all' }).map((t) => t.id),
+    ['t0', 't1']
+  );
+});
+
+test('YouTube iframe onError classification and recovery ladder try up to 3 candidates before auto-skipping to the next song', () => {
+  // Classify standard YouTube IFrame API errors
+  assert.equal(classifyYouTubeIframeError(101).kind, 'embed_blocked');
+  assert.equal(classifyYouTubeIframeError(150).kind, 'embed_blocked');
+  assert.equal(classifyYouTubeIframeError(100).kind, 'video_unavailable');
+  assert.equal(classifyYouTubeIframeError(2).kind, 'player_error');
+  assert.equal(classifyYouTubeIframeError(5).kind, 'player_error');
+  assert.equal(classifyYouTubeIframeError(undefined).kind, 'unknown');
+  assert.equal(classifyYouTubeIframeError(150).shouldAutoRecover, true);
+  assert.equal(classifyYouTubeIframeError(100).shouldAutoRecover, true);
+
+  const candidateTrack = (id: string, videoId: string) => ({
+    id,
+    title: 'Fear Song',
+    artistId: 'artist-1',
+    artistName: 'Anirudh Ravichander',
+    albumId: 'album-1',
+    albumTitle: 'Devara',
+    coverUrl: '',
+    durationSeconds: 196,
+    genre: 'Film',
+    moods: ['Energetic'],
+    region: 'Telugu',
+    audioUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    youtubeVideoId: videoId,
+    source: 'youtube' as const,
+    playCount: 0,
+    approvalStatus: 'approved' as const,
+    rights: {
+      licenseType: 'YouTube Embed',
+      rightsHolder: 'Anirudh Ravichander',
+      territories: ['GLOBAL'],
+      verified: true,
+    },
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+
+  const c2 = candidateTrack('c2', 'BackupVid02');
+  const c3 = candidateTrack('c3', 'BackupVid03');
+
+  // 1. First failure with untried local backup candidate -> try local candidate
+  const step1 = decidePlaybackErrorRecovery({
+    triedVideoIds: new Set(['FailedVid01']),
+    localCandidates: [candidateTrack('c1', 'FailedVid01'), c2, c3],
+    serverRetried: false,
+    queueLength: 4,
+    currentIndex: 0,
+    repeatMode: 'off',
+    shuffle: false,
+    consecutiveAutoSkips: 0,
+  });
+  assert.equal(step1.action, 'try_local_candidate');
+  if (step1.action === 'try_local_candidate') {
+    assert.equal(step1.candidate.youtubeVideoId, 'BackupVid02');
+  }
+
+  // 2. No local candidates left, under 3 attempts, server not yet retried -> fetch alternative
+  const step2 = decidePlaybackErrorRecovery({
+    triedVideoIds: new Set(['FailedVid01']),
+    localCandidates: [],
+    serverRetried: false,
+    queueLength: 4,
+    currentIndex: 0,
+    repeatMode: 'off',
+    shuffle: false,
+    consecutiveAutoSkips: 0,
+  });
+  assert.equal(step2.action, 'fetch_alternative');
+
+  // 3. All 3 candidates exhausted -> auto-skip to next song even if repeatMode === 'one'
+  const step3 = decidePlaybackErrorRecovery({
+    triedVideoIds: new Set(['FailedVid01', 'BackupVid02', 'BackupVid03']),
+    localCandidates: [],
+    serverRetried: true,
+    queueLength: 4,
+    currentIndex: 1,
+    repeatMode: 'one',
+    shuffle: false,
+    consecutiveAutoSkips: 0,
+  });
+  assert.deepEqual(step3, { action: 'skip_next_song', nextIndex: 2 });
+
+  // 4. Consecutive auto-skip limit reached -> give up cleanly to avoid infinite loop
+  const step4 = decidePlaybackErrorRecovery({
+    triedVideoIds: new Set(['FailedVid01', 'BackupVid02', 'BackupVid03']),
+    localCandidates: [],
+    serverRetried: true,
+    queueLength: 4,
+    currentIndex: 1,
+    repeatMode: 'all',
+    shuffle: false,
+    consecutiveAutoSkips: MAX_CONSECUTIVE_AUTO_SKIPS,
+  });
+  assert.deepEqual(step4, { action: 'give_up' });
+
+  // 5. Single-track queue with no candidates left -> give up cleanly
+  const step5 = decidePlaybackErrorRecovery({
+    triedVideoIds: new Set(['FailedVid01']),
+    localCandidates: [],
+    serverRetried: true,
+    queueLength: 1,
+    currentIndex: 0,
+    repeatMode: 'all',
+    shuffle: false,
+    consecutiveAutoSkips: 0,
+  });
+  assert.deepEqual(step5, { action: 'give_up' });
+});
+
+test('OFFICIAL_LABEL_UPLOAD_PLAYLISTS contains only verified UU... playlist IDs and fetchYouTubePlaylistVideos handles 404 playlistNotFound gracefully', async () => {
+  const retiredBrokenIds = new Set([
+    'UUn4rEMqKtwBQ6-oEwbd4T-g',
+    'UULbdVNUqF5pS02z2x1V6H0g',
+    'UUe4_3_vD_3tJ9hC3zH1vR2g',
+  ]);
+  for (const [industry, playlists] of Object.entries(OFFICIAL_LABEL_UPLOAD_PLAYLISTS)) {
+    assert.ok(playlists.length >= 2, `${industry} should have at least 2 verified label playlists`);
+    for (const item of playlists) {
+      assert.match(item.uploadsPlaylistId, /^UU[A-Za-z0-9_-]{22}$/);
+      assert.equal(retiredBrokenIds.has(item.uploadsPlaylistId), false);
+    }
+  }
+
+  const keyPool = new YouTubeApiKeyPool();
+  const quota = new YouTubeQuotaManager();
+  const nowMs = Date.parse('2026-12-12T10:00:00Z');
+  let fetchCalls = 0;
+
+  const missingPlaylistFetch: typeof fetch = async () => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        error: {
+          code: 404,
+          message: 'The playlist identified with the request playlistId parameter cannot be found.',
+          errors: [{ reason: 'playlistNotFound', message: 'Playlist not found' }],
+        },
+      }),
+      { status: 404, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const firstRes = await fetchYouTubePlaylistVideos('UU_test_missing_playlist_01', {
+    apiKeys: ['key-1'],
+    keyPool,
+    quotaManager: quota,
+    fetchFn: missingPlaylistFetch,
+    nowMs,
+  });
+  assert.deepEqual(firstRes, { videos: [], quotaLimited: false });
+  assert.equal(fetchCalls, 1);
+
+  // Second call within 6h cache window must hit cache (0 extra API calls)
+  const secondRes = await fetchYouTubePlaylistVideos('UU_test_missing_playlist_01', {
+    apiKeys: ['key-1'],
+    keyPool,
+    quotaManager: quota,
+    fetchFn: missingPlaylistFetch,
+    nowMs: nowMs + 60_000,
+  });
+  assert.deepEqual(secondRes, { videos: [], quotaLimited: false });
+  assert.equal(fetchCalls, 1);
+  // API key remains available (404 playlistNotFound must not exhaust keys)
+  assert.equal(keyPool.hasAnyAvailableKey(['key-1'], nowMs), true);
 });
 
 

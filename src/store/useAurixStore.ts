@@ -44,11 +44,24 @@ import {
   TRENDING_INDUSTRY_STORAGE_KEY,
 } from '../utils/tasteEngine';
 
-interface ToastMessage {
+export interface ToastAction {
+  label: string;
+  href?: string;
+  external?: boolean;
+  onClick?: () => void;
+  variant?: 'primary' | 'secondary';
+  testId?: string;
+}
+
+export interface ToastMessage {
   id: string;
   text: string;
   kind?: 'neutral' | 'error';
+  action?: ToastAction;
+  actions?: ToastAction[];
 }
+
+const toastTimers = new Map<string, number>();
 
 export interface TastePrefsState {
   preferredArtists: string[];
@@ -111,7 +124,16 @@ interface AurixStore {
   openArtist: (artistId: string, artistRecord?: Artist) => void;
   openPlaylist: (playlistId: string) => void;
   setAuthModalOpen: (open: boolean) => void;
-  pushToast: (text: string, kind?: 'neutral' | 'error') => void;
+  pushToast: (
+    text: string,
+    kind?: 'neutral' | 'error',
+    options?: {
+      action?: ToastAction;
+      actions?: ToastAction[];
+      durationMs?: number;
+      replaceId?: string;
+    }
+  ) => void;
   dismissToast: (id: string) => void;
   addRecentSearch: (term: string) => void;
   setReduceEffects: (enabled: boolean) => void;
@@ -365,15 +387,46 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
 
   setAuthModalOpen: (open) => set({ authModalOpen: open }),
 
-  pushToast: (text, kind = 'neutral') => {
-    const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-    set((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, kind }] }));
-    window.setTimeout(() => {
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3600);
+  pushToast: (text, kind = 'neutral', options) => {
+    const id =
+      options?.replaceId?.trim() ||
+      `t-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const action = options?.action;
+    const actions = options?.actions;
+    const hasActions = Boolean(action || (actions && actions.length > 0));
+    const durationMs =
+      options?.durationMs !== undefined ? options.durationMs : hasActions ? 8500 : 3600;
+
+    const existingTimer = toastTimers.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimers.delete(id);
+    }
+
+    set((s) => {
+      const withoutSame = s.toasts.filter((t) => t.id !== id);
+      return {
+        toasts: [...withoutSame.slice(-2), { id, text, kind, action, actions }],
+      };
+    });
+
+    if (durationMs > 0) {
+      const timerId = window.setTimeout(() => {
+        toastTimers.delete(id);
+        set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+      }, durationMs);
+      toastTimers.set(id, timerId);
+    }
   },
 
-  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  dismissToast: (id) => {
+    const existingTimer = toastTimers.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimers.delete(id);
+    }
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+  },
 
   addRecentSearch: (term) => {
     const clean = term.trim();

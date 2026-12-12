@@ -40,6 +40,7 @@ class AudioPlayerService {
   private onEndedCallback: (() => void) | null = null;
   private onNextAction: (() => void) | null = null;
   private onPrevAction: (() => void) | null = null;
+  private onPlaybackErrorCallback: ((track: Track, errorCode?: number) => void) | null = null;
   private rafId: number | null = null;
   private volumeRampRafId: number | null = null;
   private ytAutoplayTimer: number | null = null;
@@ -326,14 +327,19 @@ class AudioPlayerService {
               this.onEndedCallback?.();
             }
           },
-          onError: () => {
+          onError: (event: { data?: number }) => {
             if (!this.ytActive) return;
+            const failedTrack = this.state.currentTrack;
+            const errorCode = typeof event?.data === 'number' ? event.data : undefined;
             this.stopHighRefreshLoop();
             this.patch({
               isPlaying: false,
               isLoading: false,
-              error: 'This YouTube Music embed is unavailable. Try another track.',
+              error: "This song can't be played here",
             });
+            if (failedTrack) {
+              this.onPlaybackErrorCallback?.(failedTrack, errorCode);
+            }
           },
         },
       });
@@ -452,10 +458,12 @@ class AudioPlayerService {
     onEnded?: () => void;
     onNext?: () => void;
     onPrev?: () => void;
+    onPlaybackError?: (track: Track, errorCode?: number) => void;
   }): void {
     this.onEndedCallback = handlers.onEnded ?? null;
     this.onNextAction = handlers.onNext ?? null;
     this.onPrevAction = handlers.onPrev ?? null;
+    this.onPlaybackErrorCallback = handlers.onPlaybackError ?? null;
     this.registerMediaSessionHandlers();
   }
 
@@ -566,13 +574,19 @@ class AudioPlayerService {
       this.ytAutoplayTimer = null;
       if (
         this.ytActive &&
+        this.ytReady &&
         this.state.currentTrack?.id === expectedTrackId &&
         !this.state.isPlaying &&
         !this.state.error
       ) {
-        this.patch({ isLoading: false, autoplayBlocked: true, error: null });
+        const ytState = this.ytPlayer?.getPlayerState?.();
+        // Only treat as browser autoplay-blocked when the iframe actually loaded and sits unstarted/cued (-1 or 5),
+        // not while still buffering (3) over a slow connection.
+        if (ytState === -1 || ytState === 5 || ytState === 2) {
+          this.patch({ isLoading: false, autoplayBlocked: true, error: null });
+        }
       }
-    }, 2200);
+    }, 2800);
   }
 
   public async loadPaused(track: Track, positionSeconds = 0): Promise<void> {

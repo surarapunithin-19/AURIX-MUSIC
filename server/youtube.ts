@@ -1,8 +1,9 @@
 import type { Album, Artist, FilmIndustry, Track } from '../src/types/aurix.ts';
 import {
+  buildYouTubeFallbackUrl,
   normalizeSongCacheKey,
   rankAndFilterAudioFirstTracks,
-  selectBestYouTubeAudioCandidate,
+  rankYouTubeAudioCandidates,
 } from '../src/utils/audioMatching.ts';
 import { isPlayableYouTubeTrack, isValidYouTubeVideoId } from '../src/utils/audioSync.ts';
 import {
@@ -12,13 +13,19 @@ import {
 } from '../src/utils/industryTrending.ts';
 import { mapYouTubeVideoToTrack, parseIso8601Duration } from '../src/utils/youtubeParsing.ts';
 import {
+  PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+  PLAYBACK_UNEMBEDDABLE_MESSAGE,
   PLAYLIST_ITEMS_LIST_COST,
   QUOTA_LIMITED_USER_MESSAGE,
   SEARCH_CACHE_TTL_MS,
   SEARCH_LIST_COST,
   VIDEOS_LIST_COST,
   normalizeSearchCacheKey,
+  parseYouTubeApiKeys,
+  youtubeKeyPool,
   youtubeQuota,
+  type YouTubeApiKeyPool,
+  type YouTubeEndpointType,
   type YouTubeQuotaManager,
 } from './youtubeQuota.ts';
 import { searchItunesCatalog } from './itunesSearch.ts';
@@ -40,10 +47,23 @@ export interface YouTubeSearchResult {
 
 export interface YouTubeDiagnostic {
   configured: boolean;
+  keyCount?: number;
   ok: boolean | null;
   status?: number;
   reason?: string;
   message?: string;
+}
+
+export type TrackResolutionReason = 'ok' | 'quota_exceeded' | 'no_embeddable' | 'error';
+
+export interface ResolveTrackResult {
+  track: Track | null;
+  candidates: Track[];
+  fromCache: boolean;
+  quotaLimited: boolean;
+  reason: TrackResolutionReason;
+  notice: string | null;
+  youtubeUrl: string;
 }
 
 export interface YouTubeVideoItemDetails {
@@ -91,8 +111,8 @@ export const OFFICIAL_LABEL_UPLOAD_PLAYLISTS: Record<
 > = {
   tollywood: [
     { label: 'Aditya Music India', uploadsPlaylistId: 'UUNApqoVYJbYSrni4YsbXzyQ' },
-    { label: 'Lahari Music', uploadsPlaylistId: 'UUnJjcn5FrgrOEp5_N45ZLEQ' },
-    { label: 'T-Series Telugu', uploadsPlaylistId: 'UU3jMepkLKF8y4iiwWmAB3RA' },
+    { label: 'Lahari Music', uploadsPlaylistId: 'UUnSqxrSfo1sK4WZ7nBpYW1Q' },
+    { label: 'T-Series Telugu', uploadsPlaylistId: 'UUnJjcn5FrgrOEp5_N45ZLEQ' },
   ],
   bollywood: [
     { label: 'T-Series', uploadsPlaylistId: 'UUq-Fj5jknLsUf-MWSy4_brA' },
@@ -102,12 +122,14 @@ export const OFFICIAL_LABEL_UPLOAD_PLAYLISTS: Record<
     { label: 'Tips Official', uploadsPlaylistId: 'UUJrDMFOdv1I2k8n9oK_V21w' },
   ],
   kollywood: [
-    { label: 'Sony Music South', uploadsPlaylistId: 'UUn4rEMqKtwBQ6-oEwbd4T-g' },
-    { label: 'Think Music India', uploadsPlaylistId: 'UULbdVNUqF5pS02z2x1V6H0g' },
+    { label: 'Sony Music South', uploadsPlaylistId: 'UUn4rEMqKtwBQ6-oEwbd4PcA' },
+    { label: 'Think Music India', uploadsPlaylistId: 'UULbdVvreihwZRL6kwuEUYsA' },
+    { label: 'T-Series Tamil', uploadsPlaylistId: 'UUAEv0ANkT221wXsTnxFnBsQ' },
   ],
   sandalwood: [
-    { label: 'Lahari Music', uploadsPlaylistId: 'UUnJjcn5FrgrOEp5_N45ZLEQ' },
-    { label: 'Anand Audio', uploadsPlaylistId: 'UUe4_3_vD_3tJ9hC3zH1vR2g' },
+    { label: 'Anand Audio', uploadsPlaylistId: 'UULtCejNl8eAg4PO_9lf2TIg' },
+    { label: 'Lahari Music', uploadsPlaylistId: 'UUnSqxrSfo1sK4WZ7nBpYW1Q' },
+    { label: 'Saregama Kannada', uploadsPlaylistId: 'UUKFnbjBQDzzh002TMJcyuZA' },
   ],
 };
 
@@ -129,19 +151,33 @@ let lastYouTubeDiagnostic: YouTubeDiagnostic = {
   ok: null,
 };
 
-function getYouTubeApiKey(): string | null {
-  const key = process.env.YOUTUBE_API_KEY?.trim();
-  return key && key.length > 0 ? key : null;
+export function getYouTubeApiKeys(): string[] {
+  return parseYouTubeApiKeys(process.env);
+}
+
+function resolveYouTubeKeyList(options: {
+  apiKey?: string | null;
+  apiKeys?: string[];
+}): string[] {
+  if (Array.isArray(options.apiKeys)) {
+    return parseYouTubeApiKeys({ YOUTUBE_API_KEYS: options.apiKeys.join(',') });
+  }
+  if (options.apiKey !== undefined) {
+    return options.apiKey ? parseYouTubeApiKeys({ YOUTUBE_API_KEYS: options.apiKey }) : [];
+  }
+  return getYouTubeApiKeys();
 }
 
 export function isYouTubeConfigured(): boolean {
-  return Boolean(getYouTubeApiKey());
+  return getYouTubeApiKeys().length > 0;
 }
 
 export function getYouTubeDiagnostic(): YouTubeDiagnostic {
+  const keys = getYouTubeApiKeys();
   return {
     ...lastYouTubeDiagnostic,
-    configured: isYouTubeConfigured(),
+    configured: keys.length > 0,
+    keyCount: keys.length,
   };
 }
 
@@ -169,6 +205,165 @@ function isQuotaErrorReason(status?: number, reason?: string, message?: string):
     return true;
   }
   return status === 403 && /quota|daily\s*limit|rate\s*limit/i.test(m);
+}
+
+function isInvalidKeyErrorReason(status?: number, reason?: string): boolean {
+  const r = String(reason || '').toLowerCase();
+  return (
+    (status === 400 || status === 403) &&
+    (r === 'keyinvalid' || r === 'accessnotconfigured' || r === 'iprefererblocked')
+  );
+}
+
+interface YouTubeRotatedFetchSuccess {
+  ok: true;
+  response: Response;
+  keyIndex: number;
+}
+
+interface YouTubeRotatedFetchFailure {
+  ok: false;
+  quotaLimited: boolean;
+  error?: YouTubeApiError;
+  networkError?: boolean;
+}
+
+/**
+ * Executes a YouTube Data API v3 request using the configured key pool.
+ * Whenever a key hits quota (403 quotaExceeded / dailyLimitExceeded / 429), marks that key
+ * exhausted for the current Pacific day, logs the real sanitized error on the server ONLY,
+ * and rotates automatically to the next key in YOUTUBE_API_KEYS.
+ */
+async function fetchYouTubeWithKeyRotation(params: {
+  endpoint: YouTubeEndpointType;
+  unitCost: number;
+  buildUrl: (apiKey: string) => string;
+  keys: string[];
+  keyPool: YouTubeApiKeyPool;
+  quota: YouTubeQuotaManager;
+  fetchFn: typeof fetch;
+  nowMs: number;
+  timeoutMs?: number;
+}): Promise<YouTubeRotatedFetchSuccess | YouTubeRotatedFetchFailure> {
+  const { endpoint, unitCost, buildUrl, keys, keyPool, quota, fetchFn, nowMs } = params;
+  const timeoutMs = params.timeoutMs ?? 6500;
+
+  if (keys.length === 0) {
+    return { ok: false, quotaLimited: false };
+  }
+
+  if (!keyPool.hasAnyAvailableKey(keys, nowMs)) {
+    quota.markApiQuotaExhausted(nowMs);
+    return { ok: false, quotaLimited: true };
+  }
+
+  let attempts = 0;
+  let sawQuotaError = false;
+  let lastError: YouTubeApiError | undefined;
+
+  while (attempts < keys.length) {
+    const active = keyPool.getNextAvailableKey(keys, nowMs);
+    if (!active) {
+      if (sawQuotaError) {
+        quota.markApiQuotaExhausted(nowMs);
+      }
+      return { ok: false, quotaLimited: true, error: lastError };
+    }
+    attempts += 1;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      quota.recordUsage(endpoint, unitCost, nowMs);
+      const resp = await fetchFn(buildUrl(active.key), {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+
+      if (resp.ok) {
+        lastYouTubeDiagnostic = {
+          configured: true,
+          keyCount: keys.length,
+          ok: true,
+          status: 200,
+        };
+        return { ok: true, response: resp, keyIndex: active.index };
+      }
+
+      const error = await extractGoogleApiError(resp);
+      lastError = error;
+      const isQuota = isQuotaErrorReason(error.status, error.reason, error.message);
+      const isBadKey = isInvalidKeyErrorReason(error.status, error.reason);
+      const isPlaylistNotFound =
+        endpoint === 'playlistItems.list' &&
+        (error.status === 404 || String(error.reason || '').toLowerCase() === 'playlistnotfound');
+
+      if (isPlaylistNotFound) {
+        // Non-fatal: a missing/private playlist does not mean the YouTube API key is unhealthy.
+        console.warn(
+          `[AURIX] YouTube playlistItems.list skipped missing playlist: HTTP ${error.status ?? 404} [${error.reason || 'playlistNotFound'}]`
+        );
+        return { ok: false, quotaLimited: false, error };
+      }
+
+      // Log the real sanitized YouTube error on the server only (never expose to clients)
+      console.error(
+        `[AURIX] YouTube ${endpoint} failed (key #${active.index + 1}/${keys.length}): HTTP ${error.status ?? 'unknown'} [${error.reason || 'unknown'}] ${error.message}`
+      );
+
+      if (isQuota || isBadKey) {
+        if (isQuota) sawQuotaError = true;
+        keyPool.markKeyExhausted(active.key, nowMs);
+        const nextAvailable = keyPool.getNextAvailableKey(keys, nowMs);
+        if (nextAvailable) {
+          console.warn(
+            `[AURIX] Rotating YouTube API key from #${active.index + 1} to #${nextAvailable.index + 1} after ${isQuota ? 'quota limit' : 'key error'}`
+          );
+          continue;
+        }
+        if (sawQuotaError) {
+          quota.markApiQuotaExhausted(nowMs);
+        }
+        lastYouTubeDiagnostic = {
+          configured: true,
+          keyCount: keys.length,
+          ok: false,
+          status: error.status,
+          reason: error.reason,
+          message: sawQuotaError
+            ? PLAYBACK_QUOTA_EXCEEDED_MESSAGE
+            : 'YouTube API lookup unavailable.',
+        };
+        return { ok: false, quotaLimited: sawQuotaError, error };
+      }
+
+      lastYouTubeDiagnostic = {
+        configured: true,
+        keyCount: keys.length,
+        ok: false,
+        status: error.status,
+        reason: error.reason,
+        message: 'YouTube API lookup temporarily unavailable.',
+      };
+      return { ok: false, quotaLimited: false, error };
+    } catch (err) {
+      const sanitized = sanitizeYouTubeErrorMessage(
+        err instanceof Error ? err.message : String(err)
+      );
+      console.error(
+        `[AURIX] YouTube ${endpoint} network error (key #${active.index + 1}/${keys.length}):`,
+        sanitized
+      );
+      return { ok: false, quotaLimited: false, networkError: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (sawQuotaError) {
+    quota.markApiQuotaExhausted(nowMs);
+  }
+  return { ok: false, quotaLimited: sawQuotaError, error: lastError };
 }
 
 function expandIndianArtistSpelling(query: string): string {
@@ -311,12 +506,15 @@ export async function enrichTracksWithItunesAlbumArt(
 }
 
 /**
- * Fetches rich video metadata for up to 50 known video IDs using `videos.list` (1 unit per call!).
+ * Fetches rich video metadata (including `status.embeddable`) for up to 50 known video IDs
+ * using `videos.list` (1 unit per call) with automatic YOUTUBE_API_KEYS rotation.
  */
 export async function fetchYouTubeVideosByIds(
   videoIds: string[],
   options: {
     apiKey?: string | null;
+    apiKeys?: string[];
+    keyPool?: YouTubeApiKeyPool;
     fetchFn?: typeof fetch;
     quotaManager?: YouTubeQuotaManager;
     nowMs?: number;
@@ -330,51 +528,44 @@ export async function fetchYouTubeVideosByIds(
     return { videos: [], quotaLimited: false };
   }
 
-  const apiKey = options.apiKey !== undefined ? options.apiKey : getYouTubeApiKey();
+  const keys = resolveYouTubeKeyList(options);
   const quota = options.quotaManager ?? youtubeQuota;
+  const keyPool = options.keyPool ?? youtubeKeyPool;
   const fetchFn = options.fetchFn ?? fetch;
   const nowMs = options.nowMs ?? Date.now();
 
-  if (!apiKey) {
+  if (keys.length === 0) {
     return { videos: [], quotaLimited: false };
   }
 
-  if (!quota.canCallLowCost(VIDEOS_LIST_COST, nowMs)) {
+  if (!keyPool.hasAnyAvailableKey(keys, nowMs) || !quota.canCallLowCost(VIDEOS_LIST_COST, nowMs, keys.length)) {
     return { videos: [], quotaLimited: true };
   }
 
-  const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
-  videosUrl.searchParams.set('key', apiKey);
-  videosUrl.searchParams.set('part', 'contentDetails,snippet,statistics,status');
-  videosUrl.searchParams.set('id', uniqueIds.join(','));
+  const result = await fetchYouTubeWithKeyRotation({
+    endpoint: 'videos.list',
+    unitCost: VIDEOS_LIST_COST,
+    keys,
+    keyPool,
+    quota,
+    fetchFn,
+    nowMs,
+    timeoutMs: 6500,
+    buildUrl: (apiKey) => {
+      const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
+      videosUrl.searchParams.set('key', apiKey);
+      videosUrl.searchParams.set('part', 'contentDetails,snippet,statistics,status');
+      videosUrl.searchParams.set('id', uniqueIds.join(','));
+      return videosUrl.toString();
+    },
+  });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
+  if (!result.ok) {
+    return { videos: [], quotaLimited: result.quotaLimited };
+  }
+
   try {
-    quota.recordUsage('videos.list', VIDEOS_LIST_COST, nowMs);
-    const resp = await fetchFn(videosUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!resp.ok) {
-      const error = await extractGoogleApiError(resp);
-      console.warn('[AURIX] YouTube videos.list failed:', error.status, error.reason);
-      if (isQuotaErrorReason(error.status, error.reason, error.message)) {
-        quota.markApiQuotaExhausted(nowMs);
-        lastYouTubeDiagnostic = {
-          configured: true,
-          ok: false,
-          status: error.status,
-          reason: error.reason,
-          message: QUOTA_LIMITED_USER_MESSAGE,
-        };
-        return { videos: [], quotaLimited: true };
-      }
-      return { videos: [], quotaLimited: false };
-    }
-
-    lastYouTubeDiagnostic = { configured: true, ok: true, status: 200 };
-    const payload = (await resp.json()) as { items?: RawVideoDetailItem[] };
+    const payload = (await result.response.json()) as { items?: RawVideoDetailItem[] };
     const videos: YouTubeVideoItemDetails[] = [];
     for (const item of payload.items ?? []) {
       const id = String(item.id || '').trim();
@@ -396,10 +587,11 @@ export async function fetchYouTubeVideosByIds(
     }
     return { videos, quotaLimited: false };
   } catch (err) {
-    console.warn('[AURIX] YouTube videos.list network error:', err instanceof Error ? err.message : err);
+    console.error(
+      '[AURIX] YouTube videos.list JSON parse error:',
+      sanitizeYouTubeErrorMessage(err instanceof Error ? err.message : String(err))
+    );
     return { videos: [], quotaLimited: false };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -413,6 +605,8 @@ export async function fetchYouTubePlaylistVideos(
   options: {
     maxResults?: number;
     apiKey?: string | null;
+    apiKeys?: string[];
+    keyPool?: YouTubeApiKeyPool;
     fetchFn?: typeof fetch;
     quotaManager?: YouTubeQuotaManager;
     nowMs?: number;
@@ -427,50 +621,54 @@ export async function fetchYouTubePlaylistVideos(
     return { videos: cached.data, quotaLimited: false };
   }
 
-  const apiKey = options.apiKey !== undefined ? options.apiKey : getYouTubeApiKey();
+  const keys = resolveYouTubeKeyList(options);
   const quota = options.quotaManager ?? youtubeQuota;
+  const keyPool = options.keyPool ?? youtubeKeyPool;
   const fetchFn = options.fetchFn ?? fetch;
 
-  if (!apiKey) {
+  if (keys.length === 0) {
     return { videos: [], quotaLimited: false };
   }
 
-  if (!quota.canCallLowCost(PLAYLIST_ITEMS_LIST_COST + VIDEOS_LIST_COST, nowMs)) {
+  if (
+    !keyPool.hasAnyAvailableKey(keys, nowMs) ||
+    !quota.canCallLowCost(PLAYLIST_ITEMS_LIST_COST + VIDEOS_LIST_COST, nowMs, keys.length)
+  ) {
     return { videos: [], quotaLimited: true };
   }
 
   const maxResults = Math.max(5, Math.min(options.maxResults ?? 25, 50));
-  const plUrl = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
-  plUrl.searchParams.set('key', apiKey);
-  plUrl.searchParams.set('part', 'contentDetails,snippet');
-  plUrl.searchParams.set('playlistId', cleanId);
-  plUrl.searchParams.set('maxResults', String(maxResults));
+  const result = await fetchYouTubeWithKeyRotation({
+    endpoint: 'playlistItems.list',
+    unitCost: PLAYLIST_ITEMS_LIST_COST,
+    keys,
+    keyPool,
+    quota,
+    fetchFn,
+    nowMs,
+    timeoutMs: 6500,
+    buildUrl: (apiKey) => {
+      const plUrl = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
+      plUrl.searchParams.set('key', apiKey);
+      plUrl.searchParams.set('part', 'contentDetails,snippet');
+      plUrl.searchParams.set('playlistId', cleanId);
+      plUrl.searchParams.set('maxResults', String(maxResults));
+      return plUrl.toString();
+    },
+  });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
-  try {
-    quota.recordUsage('playlistItems.list', PLAYLIST_ITEMS_LIST_COST, nowMs);
-    const resp = await fetchFn(plUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!resp.ok) {
-      const error = await extractGoogleApiError(resp);
-      if (isQuotaErrorReason(error.status, error.reason, error.message)) {
-        quota.markApiQuotaExhausted(nowMs);
-        return { videos: [], quotaLimited: true };
-      }
-      // Cache empty result briefly for 404/unavailable playlists so we don't retry them
-      if (resp.status === 404) {
-        labelUploadsCache.set(cleanId, {
-          expiresAt: nowMs + LABEL_UPLOADS_CACHE_TTL_MS,
-          data: [],
-        });
-      }
-      return { videos: [], quotaLimited: false };
+  if (!result.ok) {
+    if (result.error?.status === 404) {
+      labelUploadsCache.set(cleanId, {
+        expiresAt: nowMs + LABEL_UPLOADS_CACHE_TTL_MS,
+        data: [],
+      });
     }
+    return { videos: [], quotaLimited: result.quotaLimited };
+  }
 
-    const payload = (await resp.json()) as { items?: RawPlaylistItem[] };
+  try {
+    const payload = (await result.response.json()) as { items?: RawPlaylistItem[] };
     const videoIds = (payload.items ?? [])
       .map((i) => i.contentDetails?.videoId || i.snippet?.resourceId?.videoId || '')
       .filter((id) => isValidYouTubeVideoId(id));
@@ -484,9 +682,11 @@ export async function fetchYouTubePlaylistVideos(
     }
 
     const detailRes = await fetchYouTubeVideosByIds(videoIds, {
-      apiKey,
+      apiKeys: keys,
+      keyPool,
       fetchFn,
       quotaManager: quota,
+      nowMs,
     });
     if (detailRes.videos.length > 0) {
       labelUploadsCache.set(cleanId, {
@@ -496,23 +696,23 @@ export async function fetchYouTubePlaylistVideos(
     }
     return detailRes;
   } catch (err) {
-    console.warn(
-      '[AURIX] YouTube playlistItems.list network error:',
-      err instanceof Error ? err.message : err
+    console.error(
+      '[AURIX] YouTube playlistItems.list JSON parse error:',
+      sanitizeYouTubeErrorMessage(err instanceof Error ? err.message : String(err))
     );
     return { videos: [], quotaLimited: false };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
 /**
- * Resolves a single tapped track to its best audio-first YouTube video ID.
+ * Resolves a single tapped track to up to 3 ranked embeddable YouTube audio candidates.
  * - Checks permanent shared cache FIRST (0 quota).
- * - If already has a valid `youtubeVideoId`, returns immediately (0 quota).
- * - Checks daily quota soft limit (8,000 units) BEFORE calling `search.list` (100 units).
+ * - Verifies `status.embeddable` via `videos.list` (1 unit) and skips non-embeddable videos automatically.
+ * - Prioritizes audio & official uploads (`Topic` > `Official Audio` > label audio) and returns up to 3
+ *   embeddable candidates so runtime IFrame errors can automatically fall through to #2 and #3.
+ * - Rotates across `YOUTUBE_API_KEYS` whenever one key hits quota.
  * - Saves matched video ID permanently via `onCacheSave` so future taps by ANY user cost 0 quota.
- * - Never exposes raw Google/YouTube error text to callers.
+ * - Logs real errors on the server only; returns clear user-friendly notices + an "Open in YouTube" URL.
  */
 export async function resolveSingleTrackYouTubeVideo(
   params: {
@@ -524,30 +724,54 @@ export async function resolveSingleTrackYouTubeVideo(
     genre?: string;
     industry?: FilmIndustry;
     youtubeVideoId?: string;
+    excludeVideoIds?: string[];
   },
   deps: {
     apiKey?: string | null;
+    apiKeys?: string[];
+    keyPool?: YouTubeApiKeyPool;
     fetchFn?: typeof fetch;
     quotaManager?: YouTubeQuotaManager;
     getCachedMatch?: (title: string, artist: string) => Track | null;
     onCacheSave?: (title: string, artist: string, track: Track) => void;
     nowMs?: number;
   } = {}
-): Promise<{
-  track: Track | null;
-  fromCache: boolean;
-  quotaLimited: boolean;
-  notice: string | null;
-}> {
-  const cleanTitle = cleanYouTubeSongTitle(params.title || '').trim() || String(params.title || '').trim();
+): Promise<ResolveTrackResult> {
+  const cleanTitle =
+    cleanYouTubeSongTitle(params.title || '').trim() || String(params.title || '').trim();
   const cleanArtist = String(params.artistName || '').trim();
+  const defaultYoutubeUrl = buildYouTubeFallbackUrl({
+    title: cleanTitle || params.title,
+    artistName: cleanArtist || params.artistName,
+    youtubeVideoId: params.youtubeVideoId,
+    preferSearch: !params.youtubeVideoId,
+  });
+
   if (!cleanTitle || !cleanArtist) {
-    return { track: null, fromCache: false, quotaLimited: false, notice: null };
+    return {
+      track: null,
+      candidates: [],
+      fromCache: false,
+      quotaLimited: false,
+      reason: 'no_embeddable',
+      notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+      youtubeUrl: defaultYoutubeUrl,
+    };
   }
+
+  const excludeSet = new Set(
+    (params.excludeVideoIds ?? [])
+      .map((id) => String(id || '').trim())
+      .filter((id) => isValidYouTubeVideoId(id))
+  );
 
   // 1. Permanent shared cache lookup (0 YouTube quota)
   const cached = deps.getCachedMatch?.(cleanTitle, cleanArtist) ?? null;
-  if (cached && isPlayableYouTubeTrack(cached)) {
+  if (
+    cached &&
+    isPlayableYouTubeTrack(cached) &&
+    (!cached.youtubeVideoId || !excludeSet.has(cached.youtubeVideoId))
+  ) {
     const merged: Track = {
       ...cached,
       title: cleanTitle,
@@ -557,22 +781,57 @@ export async function resolveSingleTrackYouTubeVideo(
       industry: params.industry || cached.industry,
       needsVideoResolution: false,
     };
-    return { track: merged, fromCache: true, quotaLimited: false, notice: null };
+    return {
+      track: merged,
+      candidates: [merged],
+      fromCache: true,
+      quotaLimited: false,
+      reason: 'ok',
+      notice: null,
+      youtubeUrl: buildYouTubeFallbackUrl({
+        title: cleanTitle,
+        artistName: cleanArtist,
+        youtubeVideoId: merged.youtubeVideoId,
+      }),
+    };
   }
 
-  const apiKey = deps.apiKey !== undefined ? deps.apiKey : getYouTubeApiKey();
+  const keys = resolveYouTubeKeyList(deps);
   const quota = deps.quotaManager ?? youtubeQuota;
+  const keyPool = deps.keyPool ?? youtubeKeyPool;
   const fetchFn = deps.fetchFn ?? fetch;
   const nowMs = deps.nowMs ?? Date.now();
 
-  // 2. If video ID is already known, hydrate with `videos.list` (1 unit) instead of `search.list`
-  if (params.youtubeVideoId && isValidYouTubeVideoId(params.youtubeVideoId)) {
+  let unembeddableFallbackVideoId: string | undefined;
+
+  // 2. If video ID is already known (and not excluded), verify embeddability via `videos.list` (1 unit)
+  if (
+    params.youtubeVideoId &&
+    isValidYouTubeVideoId(params.youtubeVideoId) &&
+    !excludeSet.has(params.youtubeVideoId)
+  ) {
     const detail = await fetchYouTubeVideosByIds([params.youtubeVideoId], {
-      apiKey,
+      apiKeys: keys,
+      keyPool,
       fetchFn,
       quotaManager: quota,
       nowMs,
     });
+    if (detail.quotaLimited) {
+      return {
+        track: null,
+        candidates: [],
+        fromCache: false,
+        quotaLimited: true,
+        reason: 'quota_exceeded',
+        notice: PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: cleanTitle,
+          artistName: cleanArtist,
+          youtubeVideoId: params.youtubeVideoId,
+        }),
+      };
+    }
     const vid = detail.videos[0];
     if (vid && vid.embeddable) {
       const mapped = mapYouTubeVideoToTrack(
@@ -590,6 +849,11 @@ export async function resolveSingleTrackYouTubeVideo(
           region: params.industry ? 'India' : 'Global',
           industry: params.industry,
           genre: params.genre,
+          fallbackArtist: cleanArtist,
+          itunesTitle: cleanTitle,
+          itunesArtist: cleanArtist,
+          itunesAlbum: params.albumTitle,
+          itunesArtwork: params.coverUrl,
         }
       );
       if (mapped) {
@@ -602,27 +866,65 @@ export async function resolveSingleTrackYouTubeVideo(
           needsVideoResolution: false,
         };
         deps.onCacheSave?.(cleanTitle, cleanArtist, finalTrack);
-        return { track: finalTrack, fromCache: false, quotaLimited: false, notice: null };
+        return {
+          track: finalTrack,
+          candidates: [finalTrack],
+          fromCache: false,
+          quotaLimited: false,
+          reason: 'ok',
+          notice: null,
+          youtubeUrl: buildYouTubeFallbackUrl({
+            title: cleanTitle,
+            artistName: cleanArtist,
+            youtubeVideoId: finalTrack.youtubeVideoId,
+          }),
+        };
       }
+    } else if (vid && !vid.embeddable) {
+      console.warn(
+        `[AURIX] Known video ${vid.id} for "${cleanTitle}" is not embeddable; searching for embeddable alternatives.`
+      );
+      unembeddableFallbackVideoId = vid.id;
+      excludeSet.add(vid.id);
     }
   }
 
-  // 3. Guard with 8,000-unit daily soft limit BEFORE calling `search.list`
-  if (!apiKey) {
+  // 3. Guard API keys and daily soft limit BEFORE calling `search.list`
+  if (keys.length === 0) {
+    console.warn('[AURIX] Track resolution skipped: no YOUTUBE_API_KEY / YOUTUBE_API_KEYS configured.');
     return {
       track: null,
+      candidates: [],
       fromCache: false,
       quotaLimited: false,
-      notice: 'Playback is temporarily unavailable for this song.',
+      reason: 'no_embeddable',
+      notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+      youtubeUrl: buildYouTubeFallbackUrl({
+        title: cleanTitle,
+        artistName: cleanArtist,
+        youtubeVideoId: unembeddableFallbackVideoId,
+        preferSearch: !unembeddableFallbackVideoId,
+      }),
     };
   }
 
-  if (!quota.canCallSearch(nowMs)) {
+  if (
+    !keyPool.hasAnyAvailableKey(keys, nowMs) ||
+    !quota.canCallSearch(nowMs, keys.length)
+  ) {
     return {
       track: null,
+      candidates: [],
       fromCache: false,
       quotaLimited: true,
-      notice: QUOTA_LIMITED_USER_MESSAGE,
+      reason: 'quota_exceeded',
+      notice: PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+      youtubeUrl: buildYouTubeFallbackUrl({
+        title: cleanTitle,
+        artistName: cleanArtist,
+        youtubeVideoId: unembeddableFallbackVideoId,
+        preferSearch: !unembeddableFallbackVideoId,
+      }),
     };
   }
 
@@ -630,71 +932,92 @@ export async function resolveSingleTrackYouTubeVideo(
     `${cleanTitle.replace(/\(From[^)]+\)/gi, '').trim()} ${cleanArtist} official audio`
   ).slice(0, 90);
 
-  const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
-  searchUrl.searchParams.set('key', apiKey);
-  searchUrl.searchParams.set('part', 'snippet');
-  searchUrl.searchParams.set('type', 'video');
-  searchUrl.searchParams.set('videoCategoryId', '10');
-  searchUrl.searchParams.set('videoEmbeddable', 'true');
-  searchUrl.searchParams.set('safeSearch', 'moderate');
-  searchUrl.searchParams.set('regionCode', 'IN');
-  searchUrl.searchParams.set('maxResults', '8');
-  searchUrl.searchParams.set('q', queryTerm);
+  const searchRes = await fetchYouTubeWithKeyRotation({
+    endpoint: 'search.list',
+    unitCost: SEARCH_LIST_COST,
+    keys,
+    keyPool,
+    quota,
+    fetchFn,
+    nowMs,
+    timeoutMs: 7000,
+    buildUrl: (apiKey) => {
+      const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
+      searchUrl.searchParams.set('key', apiKey);
+      searchUrl.searchParams.set('part', 'snippet');
+      searchUrl.searchParams.set('type', 'video');
+      searchUrl.searchParams.set('videoCategoryId', '10');
+      searchUrl.searchParams.set('videoEmbeddable', 'true');
+      searchUrl.searchParams.set('safeSearch', 'moderate');
+      searchUrl.searchParams.set('regionCode', 'IN');
+      searchUrl.searchParams.set('maxResults', '10');
+      searchUrl.searchParams.set('q', queryTerm);
+      return searchUrl.toString();
+    },
+  });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
-  try {
-    quota.recordUsage('search.list', SEARCH_LIST_COST, nowMs);
-    const searchResp = await fetchFn(searchUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-
-    if (!searchResp.ok) {
-      const error = await extractGoogleApiError(searchResp);
-      console.warn('[AURIX] On-tap YouTube search.list failed:', error.status, error.reason);
-      if (isQuotaErrorReason(error.status, error.reason, error.message)) {
-        quota.markApiQuotaExhausted(nowMs);
-        lastYouTubeDiagnostic = {
-          configured: true,
-          ok: false,
-          status: error.status,
-          reason: error.reason,
-          message: QUOTA_LIMITED_USER_MESSAGE,
-        };
-        return {
-          track: null,
-          fromCache: false,
-          quotaLimited: true,
-          notice: QUOTA_LIMITED_USER_MESSAGE,
-        };
-      }
-      lastYouTubeDiagnostic = {
-        configured: true,
-        ok: false,
-        status: error.status,
-        reason: error.reason,
-        message: 'YouTube playback lookup temporarily unavailable.',
-      };
+  if (!searchRes.ok) {
+    if (searchRes.quotaLimited) {
       return {
         track: null,
+        candidates: [],
+        fromCache: false,
+        quotaLimited: true,
+        reason: 'quota_exceeded',
+        notice: PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: cleanTitle,
+          artistName: cleanArtist,
+          youtubeVideoId: unembeddableFallbackVideoId,
+          preferSearch: !unembeddableFallbackVideoId,
+        }),
+      };
+    }
+    return {
+      track: null,
+      candidates: [],
+      fromCache: false,
+      quotaLimited: false,
+      reason: 'error',
+      notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+      youtubeUrl: buildYouTubeFallbackUrl({
+        title: cleanTitle,
+        artistName: cleanArtist,
+        youtubeVideoId: unembeddableFallbackVideoId,
+        preferSearch: !unembeddableFallbackVideoId,
+      }),
+    };
+  }
+
+  try {
+    const searchPayload = (await searchRes.response.json()) as { items?: RawSearchItem[] };
+    const rawVideoIds = (searchPayload.items ?? [])
+      .map((item) => item.id?.videoId)
+      .filter((id): id is string => Boolean(id && isValidYouTubeVideoId(id)));
+    const videoIds = rawVideoIds.filter((id) => !excludeSet.has(id));
+
+    if (videoIds.length === 0) {
+      const fallbackId = unembeddableFallbackVideoId || rawVideoIds[0];
+      return {
+        track: null,
+        candidates: [],
         fromCache: false,
         quotaLimited: false,
-        notice: 'Unable to start streaming this track right now.',
+        reason: 'no_embeddable',
+        notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: cleanTitle,
+          artistName: cleanArtist,
+          youtubeVideoId: fallbackId,
+          preferSearch: !fallbackId,
+        }),
       };
     }
 
-    const searchPayload = (await searchResp.json()) as { items?: RawSearchItem[] };
-    const videoIds = (searchPayload.items ?? [])
-      .map((item) => item.id?.videoId)
-      .filter((id): id is string => Boolean(id && isValidYouTubeVideoId(id)));
-
-    if (videoIds.length === 0) {
-      return { track: null, fromCache: false, quotaLimited: false, notice: null };
-    }
-
+    // Verify status.embeddable for all returned candidates in a single 1-unit videos.list call
     const detailRes = await fetchYouTubeVideosByIds(videoIds, {
-      apiKey,
+      apiKeys: keys,
+      keyPool,
       fetchFn,
       quotaManager: quota,
       nowMs,
@@ -702,80 +1025,128 @@ export async function resolveSingleTrackYouTubeVideo(
     if (detailRes.quotaLimited) {
       return {
         track: null,
+        candidates: [],
         fromCache: false,
         quotaLimited: true,
-        notice: QUOTA_LIMITED_USER_MESSAGE,
+        reason: 'quota_exceeded',
+        notice: PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: cleanTitle,
+          artistName: cleanArtist,
+          youtubeVideoId: videoIds[0],
+        }),
       };
     }
 
-    const best = selectBestYouTubeAudioCandidate(detailRes.videos, {
+    // Rank embeddable candidates (audio & official uploads first), skipping every embeddable === false video
+    const rankedEmbeddable = rankYouTubeAudioCandidates(detailRes.videos, {
       targetTitle: cleanTitle,
       targetArtist: cleanArtist,
       targetDurationSeconds: params.durationSeconds,
       minDurationSeconds: 45,
       maxDurationSeconds: 1800,
+      excludeVideoIds: excludeSet,
     });
 
-    if (!best) {
-      return { track: null, fromCache: false, quotaLimited: false, notice: null };
+    const topCandidates: Track[] = [];
+    for (const scored of rankedEmbeddable) {
+      if (topCandidates.length >= 3) break;
+      const vid = scored.candidate;
+      const mapped = mapYouTubeVideoToTrack(
+        {
+          id: vid.id,
+          title: vid.title,
+          channelTitle: vid.channelTitle,
+          publishedAt: vid.publishedAt,
+          durationIso: `PT${Math.max(45, vid.durationSeconds)}S`,
+          thumbnailUrl: params.coverUrl || vid.thumbnailUrl,
+          viewCount: vid.viewCount,
+          embeddable: vid.embeddable,
+        },
+        {
+          region: params.industry ? 'India' : 'Global',
+          industry: params.industry,
+          genre: params.genre,
+          fallbackArtist: cleanArtist,
+          itunesTitle: cleanTitle,
+          itunesArtist: cleanArtist,
+          itunesAlbum: params.albumTitle,
+          itunesArtwork: params.coverUrl,
+        }
+      );
+      if (!mapped) continue;
+      topCandidates.push({
+        ...mapped,
+        title: cleanTitle,
+        artistName: cleanArtist,
+        albumTitle: params.albumTitle || mapped.albumTitle,
+        coverUrl: params.coverUrl || mapped.coverUrl,
+        audioMatchTier: scored.classification.tier,
+        isAudioFallback: scored.classification.isAudioFallback,
+        needsVideoResolution: false,
+      });
     }
 
-    const vid = best.candidate;
-    const mapped = mapYouTubeVideoToTrack(
-      {
-        id: vid.id,
-        title: vid.title,
-        channelTitle: vid.channelTitle,
-        publishedAt: vid.publishedAt,
-        durationIso: `PT${Math.max(45, vid.durationSeconds)}S`,
-        thumbnailUrl: params.coverUrl || vid.thumbnailUrl,
-        viewCount: vid.viewCount,
-        embeddable: vid.embeddable,
-      },
-      {
-        region: params.industry ? 'India' : 'Global',
-        industry: params.industry,
-        genre: params.genre,
-      }
-    );
-
-    if (!mapped) {
-      return { track: null, fromCache: false, quotaLimited: false, notice: null };
+    if (topCandidates.length === 0) {
+      const blockedId =
+        unembeddableFallbackVideoId ||
+        detailRes.videos.find((v) => !v.embeddable)?.id ||
+        videoIds[0];
+      console.warn(
+        `[AURIX] No embeddable YouTube audio candidates found for "${cleanTitle}" by "${cleanArtist}" (checked ${detailRes.videos.length} videos).`
+      );
+      return {
+        track: null,
+        candidates: [],
+        fromCache: false,
+        quotaLimited: false,
+        reason: 'no_embeddable',
+        notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: cleanTitle,
+          artistName: cleanArtist,
+          youtubeVideoId: blockedId,
+          preferSearch: !blockedId,
+        }),
+      };
     }
 
-    const finalTrack: Track = {
-      ...mapped,
-      title: cleanTitle,
-      artistName: cleanArtist,
-      albumTitle: params.albumTitle || mapped.albumTitle,
-      coverUrl: params.coverUrl || mapped.coverUrl,
-      audioMatchTier: best.classification.tier,
-      isAudioFallback: best.classification.isAudioFallback,
-      needsVideoResolution: false,
+    const primaryTrack = topCandidates[0];
+    deps.onCacheSave?.(cleanTitle, cleanArtist, primaryTrack);
+    return {
+      track: primaryTrack,
+      candidates: topCandidates,
+      fromCache: false,
+      quotaLimited: false,
+      reason: 'ok',
+      notice: null,
+      youtubeUrl: buildYouTubeFallbackUrl({
+        title: cleanTitle,
+        artistName: cleanArtist,
+        youtubeVideoId: primaryTrack.youtubeVideoId,
+      }),
     };
-
-    deps.onCacheSave?.(cleanTitle, cleanArtist, finalTrack);
-    return { track: finalTrack, fromCache: false, quotaLimited: false, notice: null };
   } catch (err) {
-    console.warn(
-      '[AURIX] On-tap YouTube resolution error:',
-      err instanceof Error ? err.message : err
+    console.error(
+      '[AURIX] On-tap YouTube resolution parse error:',
+      sanitizeYouTubeErrorMessage(err instanceof Error ? err.message : String(err))
     );
     return {
       track: null,
+      candidates: [],
       fromCache: false,
       quotaLimited: false,
-      notice: 'Unable to start streaming this track right now.',
+      reason: 'error',
+      notice: PLAYBACK_UNEMBEDDABLE_MESSAGE,
+      youtubeUrl: defaultYoutubeUrl,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
 /**
  * Quota-guarded YouTube Data API v3 search (`search.list` + `videos.list`).
- * Used only when explicitly invoked under the daily quota cap (8,000 units), with 24h normalized caching.
- * Never returns raw Google API error messages for user display.
+ * Used only when explicitly invoked under the daily quota cap, with 24h normalized caching
+ * and automatic YOUTUBE_API_KEYS rotation. Never returns raw Google API error messages for user display.
  */
 export async function searchYouTubeMusic(
   query: string,
@@ -787,17 +1158,25 @@ export async function searchYouTubeMusic(
     limit?: number;
     targetDurationSeconds?: number;
     quotaManager?: YouTubeQuotaManager;
+    apiKeys?: string[];
+    keyPool?: YouTubeApiKeyPool;
+    fetchFn?: typeof fetch;
+    nowMs?: number;
   } = {}
 ): Promise<YouTubeSearchResult> {
-  const apiKey = getYouTubeApiKey();
+  const keys = resolveYouTubeKeyList(options);
   const quota = options.quotaManager ?? youtubeQuota;
+  const keyPool = options.keyPool ?? youtubeKeyPool;
+  const fetchFn = options.fetchFn ?? fetch;
+  const nowMs = options.nowMs ?? Date.now();
   const cleanRaw = query.trim().slice(0, 90);
   if (!cleanRaw) {
     return { tracks: [], artists: [], albums: [] };
   }
-  if (!apiKey) {
+  if (keys.length === 0) {
     lastYouTubeDiagnostic = {
       configured: false,
+      keyCount: 0,
       ok: false,
       status: 503,
       reason: 'missingApiKey',
@@ -818,11 +1197,11 @@ export async function searchYouTubeMusic(
   const normKey = normalizeSearchCacheKey(effectiveQuery, `yt:${regionCode}:${options.industry || ''}`);
 
   const cached = youtubeSearchCache.get(normKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (cached && cached.expiresAt > nowMs) {
     return cached.data;
   }
 
-  if (!quota.canCallSearch()) {
+  if (!keyPool.hasAnyAvailableKey(keys, nowMs) || !quota.canCallSearch(nowMs, keys.length)) {
     return {
       tracks: [],
       artists: [],
@@ -832,64 +1211,58 @@ export async function searchYouTubeMusic(
     };
   }
 
-  const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
-  searchUrl.searchParams.set('key', apiKey);
-  searchUrl.searchParams.set('part', 'snippet');
-  searchUrl.searchParams.set('type', 'video');
-  searchUrl.searchParams.set('videoCategoryId', '10');
-  searchUrl.searchParams.set('videoEmbeddable', 'true');
-  searchUrl.searchParams.set('safeSearch', 'moderate');
-  searchUrl.searchParams.set('regionCode', regionCode);
-  searchUrl.searchParams.set('maxResults', String(Math.min(25, limit + 10)));
-  searchUrl.searchParams.set('q', effectiveQuery);
+  const searchRes = await fetchYouTubeWithKeyRotation({
+    endpoint: 'search.list',
+    unitCost: SEARCH_LIST_COST,
+    keys,
+    keyPool,
+    quota,
+    fetchFn,
+    nowMs,
+    timeoutMs: 7000,
+    buildUrl: (apiKey) => {
+      const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
+      searchUrl.searchParams.set('key', apiKey);
+      searchUrl.searchParams.set('part', 'snippet');
+      searchUrl.searchParams.set('type', 'video');
+      searchUrl.searchParams.set('videoCategoryId', '10');
+      searchUrl.searchParams.set('videoEmbeddable', 'true');
+      searchUrl.searchParams.set('safeSearch', 'moderate');
+      searchUrl.searchParams.set('regionCode', regionCode);
+      searchUrl.searchParams.set('maxResults', String(Math.min(25, limit + 10)));
+      searchUrl.searchParams.set('q', effectiveQuery);
+      return searchUrl.toString();
+    },
+  });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
+  if (!searchRes.ok) {
+    return {
+      tracks: [],
+      artists: [],
+      albums: [],
+      quotaLimited: searchRes.quotaLimited,
+      notice: searchRes.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+    };
+  }
 
   try {
-    quota.recordUsage('search.list', SEARCH_LIST_COST);
-    const searchResp = await fetch(searchUrl.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!searchResp.ok) {
-      const error = await extractGoogleApiError(searchResp);
-      console.warn('[AURIX] YouTube search.list failed:', error.status, error.reason);
-      const isQuota = isQuotaErrorReason(error.status, error.reason, error.message);
-      if (isQuota) {
-        quota.markApiQuotaExhausted();
-      }
-      lastYouTubeDiagnostic = {
-        configured: true,
-        ok: false,
-        status: error.status,
-        reason: error.reason,
-        message: isQuota ? QUOTA_LIMITED_USER_MESSAGE : 'YouTube search temporarily unavailable.',
-      };
-      return {
-        tracks: [],
-        artists: [],
-        albums: [],
-        quotaLimited: isQuota,
-        notice: isQuota ? QUOTA_LIMITED_USER_MESSAGE : null,
-      };
-    }
-
-    const searchPayload = (await searchResp.json()) as { items?: RawSearchItem[] };
+    const searchPayload = (await searchRes.response.json()) as { items?: RawSearchItem[] };
     const videoIds = (searchPayload.items ?? [])
       .map((item) => item.id?.videoId)
       .filter((id): id is string => Boolean(id));
 
     if (videoIds.length === 0) {
-      lastYouTubeDiagnostic = { configured: true, ok: true, status: 200 };
       const empty = { tracks: [], artists: [], albums: [] };
-      youtubeSearchCache.set(normKey, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, data: empty });
+      youtubeSearchCache.set(normKey, { expiresAt: nowMs + SEARCH_CACHE_TTL_MS, data: empty });
       return empty;
     }
 
     const detailRes = await fetchYouTubeVideosByIds(videoIds, {
-      apiKey,
+      apiKeys: keys,
+      keyPool,
+      fetchFn,
       quotaManager: quota,
+      nowMs,
     });
     if (detailRes.quotaLimited) {
       return {
@@ -988,20 +1361,22 @@ export async function searchYouTubeMusic(
       artists: Array.from(artistMap.values()),
       albums: Array.from(albumMap.values()),
     };
-    youtubeSearchCache.set(normKey, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, data: result });
+    youtubeSearchCache.set(normKey, { expiresAt: nowMs + SEARCH_CACHE_TTL_MS, data: result });
     return result;
   } catch (err) {
-    console.warn('[AURIX] YouTube search network error:', err instanceof Error ? err.message : err);
+    console.error(
+      '[AURIX] YouTube search parse error:',
+      sanitizeYouTubeErrorMessage(err instanceof Error ? err.message : String(err))
+    );
     lastYouTubeDiagnostic = {
       configured: true,
+      keyCount: keys.length,
       ok: false,
       status: 502,
       reason: 'networkError',
       message: 'Unable to reach YouTube right now.',
     };
     return { tracks: [], artists: [], albums: [], quotaLimited: false, notice: null };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

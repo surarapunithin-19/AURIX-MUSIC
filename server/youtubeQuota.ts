@@ -11,6 +11,99 @@ export const DAILY_YOUTUBE_QUOTA_TOTAL = 10000;
 export const SEARCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const QUOTA_LIMITED_USER_MESSAGE =
   'Search is limited right now, showing saved results.';
+export const PLAYBACK_QUOTA_EXCEEDED_MESSAGE =
+  'Search limit reached for today, try again after 1:30 PM IST';
+export const PLAYBACK_UNEMBEDDABLE_MESSAGE = "This song can't be played here";
+
+/**
+ * Parses comma-separated YouTube API keys from YOUTUBE_API_KEYS (and merges
+ * single YOUTUBE_API_KEY if present), deduplicated while preserving order.
+ */
+export function parseYouTubeApiKeys(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushFromRaw = (raw?: string) => {
+    if (!raw) return;
+    for (const part of raw.split(/[,;\n\r]+/)) {
+      const cleaned = part.trim().replace(/^['"]|['"]$/g, '').trim();
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    }
+  };
+  pushFromRaw(env.YOUTUBE_API_KEYS);
+  pushFromRaw(env.YOUTUBE_API_KEY);
+  return out;
+}
+
+/**
+ * Tracks per-key daily quota exhaustion (resetting automatically at midnight Pacific Time)
+ * so AURIX seamlessly rotates to the next configured key in YOUTUBE_API_KEYS whenever one
+ * key hits YouTube quota.
+ */
+export class YouTubeApiKeyPool {
+  private dateKey: string;
+  private exhaustedKeys = new Set<string>();
+
+  constructor(nowMs = Date.now()) {
+    this.dateKey = getYouTubeQuotaDateKey(nowMs);
+  }
+
+  private ensureCurrentDate(nowMs = Date.now()): void {
+    const today = getYouTubeQuotaDateKey(nowMs);
+    if (this.dateKey !== today) {
+      this.dateKey = today;
+      this.exhaustedKeys.clear();
+    }
+  }
+
+  public getNextAvailableKey(
+    keys: readonly string[],
+    nowMs = Date.now()
+  ): { key: string; index: number } | null {
+    this.ensureCurrentDate(nowMs);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (k && !this.exhaustedKeys.has(k)) {
+        return { key: k, index: i };
+      }
+    }
+    return null;
+  }
+
+  public markKeyExhausted(key: string, nowMs = Date.now()): void {
+    this.ensureCurrentDate(nowMs);
+    if (key) {
+      this.exhaustedKeys.add(key);
+    }
+  }
+
+  public isKeyExhausted(key: string, nowMs = Date.now()): boolean {
+    this.ensureCurrentDate(nowMs);
+    return this.exhaustedKeys.has(key);
+  }
+
+  public hasAnyAvailableKey(keys: readonly string[], nowMs = Date.now()): boolean {
+    return this.getNextAvailableKey(keys, nowMs) !== null;
+  }
+
+  public getExhaustedCount(keys: readonly string[], nowMs = Date.now()): number {
+    this.ensureCurrentDate(nowMs);
+    let count = 0;
+    for (const k of keys) {
+      if (this.exhaustedKeys.has(k)) count += 1;
+    }
+    return count;
+  }
+
+  public resetForTest(nowMs = Date.now()): void {
+    this.dateKey = getYouTubeQuotaDateKey(nowMs);
+    this.exhaustedKeys.clear();
+  }
+}
 
 export type YouTubeEndpointType = 'search.list' | 'videos.list' | 'playlistItems.list';
 
@@ -150,16 +243,18 @@ export class YouTubeQuotaManager {
     };
   }
 
-  public canCallSearch(nowMs = Date.now()): boolean {
+  public canCallSearch(nowMs = Date.now(), keyCount = 1): boolean {
     this.ensureCurrentDate(nowMs);
     if (this.state.exhaustedByApi) return false;
-    return this.state.unitsUsed + SEARCH_LIST_COST <= this.softLimit;
+    const effectiveSoftLimit = this.softLimit * Math.max(1, keyCount);
+    return this.state.unitsUsed + SEARCH_LIST_COST <= effectiveSoftLimit;
   }
 
-  public canCallLowCost(cost = VIDEOS_LIST_COST, nowMs = Date.now()): boolean {
+  public canCallLowCost(cost = VIDEOS_LIST_COST, nowMs = Date.now(), keyCount = 1): boolean {
     this.ensureCurrentDate(nowMs);
     if (this.state.exhaustedByApi) return false;
-    return this.state.unitsUsed + cost <= this.hardLimit;
+    const effectiveHardLimit = this.hardLimit * Math.max(1, keyCount);
+    return this.state.unitsUsed + cost <= effectiveHardLimit;
   }
 
   public recordUsage(
@@ -318,4 +413,5 @@ export class SharedSearchQueryCache {
 }
 
 export const youtubeQuota = new YouTubeQuotaManager();
+export const youtubeKeyPool = new YouTubeApiKeyPool();
 export const sharedSearchCache = new SharedSearchQueryCache();

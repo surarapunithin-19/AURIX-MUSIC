@@ -44,6 +44,7 @@ export function resolveSessionSecret(params: {
         env.ADMIN_PASSCODE?.trim() || '',
         env.GEMINI_API_KEY?.trim() || '',
         env.YOUTUBE_API_KEY?.trim() || '',
+        env.YOUTUBE_API_KEYS?.trim() || '',
         env.SUPABASE_URL?.trim() || '',
         env.APP_URL?.trim() || '',
         env.K_SERVICE?.trim() || '',

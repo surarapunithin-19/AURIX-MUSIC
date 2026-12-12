@@ -296,6 +296,9 @@ const AurixShell: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // Ping lightweight /api/health immediately on app open so a sleeping server wakes up right away
+    void aurixApi.pingHealth().catch(() => {});
+
     void bootstrap().then(() => {
       const params = new URLSearchParams(window.location.search);
 
@@ -719,23 +722,88 @@ const AurixShell: React.FC = () => {
           {/* Monochrome Glass Toast Stack */}
           <div
             aria-live="polite"
-            className="fixed bottom-40 md:bottom-28 right-4 z-50 flex flex-col gap-2 pointer-events-none"
+            className="fixed bottom-40 md:bottom-28 right-3 left-3 sm:left-auto sm:right-4 z-50 flex flex-col items-end gap-2 pointer-events-none"
           >
             <AnimatePresence>
-              {toasts.map((t) => (
-                <motion.button
-                  key={t.id}
-                  type="button"
-                  initial={{ opacity: 0, y: 10, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 6, scale: 0.96 }}
-                  transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                  onClick={() => dismissToast(t.id)}
-                  className="pointer-events-auto glass-tap liquid-glass-floating px-4 py-2.5 rounded-full text-xs text-[#F5F5F5] text-left max-w-xs"
-                >
-                  {t.text}
-                </motion.button>
-              ))}
+              {toasts.map((t) => {
+                const rawActions = [
+                  ...(t.actions ?? []),
+                  ...(t.action ? [t.action] : []),
+                ].filter((act) => {
+                  if (act.onClick) return true;
+                  return Boolean(act.href && /^https:\/\//i.test(act.href));
+                });
+                const hasActions = rawActions.length > 0;
+                return (
+                  <motion.div
+                    key={t.id}
+                    role={t.kind === 'error' ? 'alert' : 'status'}
+                    data-testid="aurix-toast"
+                    initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                    className={`pointer-events-auto liquid-glass-floating max-w-[calc(100vw-1.5rem)] sm:max-w-sm text-xs text-[#F5F5F5] text-left ${
+                      hasActions
+                        ? 'rounded-2xl px-4 py-3 flex flex-col gap-2.5'
+                        : 'rounded-full px-4 py-2.5 flex items-center gap-2.5'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <span className="leading-snug">{t.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => dismissToast(t.id)}
+                        aria-label="Dismiss notification"
+                        className="shrink-0 -mr-1 -mt-0.5 p-1 rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {hasActions && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {rawActions.map((act, idx) => {
+                          const isPrimary = act.variant !== 'secondary' && idx === 0;
+                          const btnClass = isPrimary
+                            ? 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white text-black text-[11px] font-semibold tracking-tight hover:bg-white/90 active:scale-[0.98] transition-all'
+                            : 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/14 border border-white/25 text-white text-[11px] font-semibold tracking-tight hover:bg-white/22 active:scale-[0.98] transition-all';
+
+                          if (act.href && /^https:\/\//i.test(act.href)) {
+                            return (
+                              <a
+                                key={`${act.label}-${idx}`}
+                                href={act.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={act.testId || 'toast-open-youtube-btn'}
+                                className={btnClass}
+                              >
+                                <span>{act.label}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            );
+                          }
+
+                          return (
+                            <button
+                              key={`${act.label}-${idx}`}
+                              type="button"
+                              data-testid={act.testId || 'toast-action-btn'}
+                              onClick={() => {
+                                dismissToast(t.id);
+                                act.onClick?.();
+                              }}
+                              className={btnClass}
+                            >
+                              <span>{act.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </motion.div>
+                );
+              })}
             </AnimatePresence>
           </div>
         </div>

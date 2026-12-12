@@ -256,6 +256,19 @@ export interface CatalogPayload {
 }
 
 export const aurixApi = {
+  pingHealth(signal?: AbortSignal) {
+    return request<{ ok?: boolean; status: string; uptimeSeconds?: number; timestamp: number }>(
+      '/api/health',
+      {
+        method: 'GET',
+        cache: 'no-store',
+        skipBearer: true,
+        skipUnauthorizedHandler: true,
+        signal,
+      }
+    );
+  },
+
   fetchMe(options?: { skipBearer?: boolean }) {
     return request<{
       user: UserProfile;
@@ -405,14 +418,31 @@ export const aurixApi = {
     }>(`/api/search/global?q=${encodeURIComponent(query)}`, { signal });
   },
 
-  resolveTrackPlayback(track: Pick<Track, 'title' | 'artistName' | 'albumTitle' | 'durationSeconds' | 'coverUrl' | 'genre' | 'industry' | 'youtubeVideoId'>) {
+  resolveTrackPlayback(
+    track: Pick<
+      Track,
+      | 'title'
+      | 'artistName'
+      | 'albumTitle'
+      | 'durationSeconds'
+      | 'coverUrl'
+      | 'genre'
+      | 'industry'
+      | 'youtubeVideoId'
+    >,
+    options?: { excludeVideoIds?: string[]; signal?: AbortSignal }
+  ) {
     return request<{
       track: Track | null;
+      candidates?: Track[];
       fromCache: boolean;
       quotaLimited: boolean;
+      reason?: 'ok' | 'quota_exceeded' | 'no_embeddable' | 'error';
       notice: string | null;
+      youtubeUrl?: string;
     }>('/api/tracks/resolve', {
       method: 'POST',
+      signal: options?.signal,
       body: JSON.stringify({
         title: track.title,
         artistName: track.artistName,
@@ -422,6 +452,26 @@ export const aurixApi = {
         genre: track.genre,
         industry: track.industry,
         youtubeVideoId: track.youtubeVideoId,
+        excludeVideoIds: options?.excludeVideoIds,
+      }),
+    });
+  },
+
+  confirmTrackVideoMatch(track: Track) {
+    if (!track.youtubeVideoId) return Promise.resolve({ saved: false });
+    return request<{ saved: boolean }>('/api/tracks/cache-match', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: track.title,
+        artistName: track.artistName,
+        albumTitle: track.albumTitle,
+        durationSeconds: Math.max(45, Math.min(2400, Math.round(track.durationSeconds || 210))),
+        coverUrl: track.coverUrl,
+        genre: track.genre,
+        industry: track.industry,
+        youtubeVideoId: track.youtubeVideoId,
+        audioMatchTier: track.audioMatchTier,
+        isAudioFallback: track.isAudioFallback,
       }),
     });
   },

@@ -10,6 +10,18 @@ import {
   isResolvableCatalogTrack,
   reorderList,
 } from '../utils/audioSync';
+import { buildYouTubeFallbackUrl, normalizeSongCacheKey } from '../utils/audioMatching';
+import {
+  classifyYouTubeIframeError,
+  decidePlaybackErrorRecovery,
+  PLAYBACK_CANT_LOAD_MESSAGE,
+  PLAYBACK_LOAD_SLOW_MS,
+  PLAYBACK_LOAD_TIMEOUT_MS,
+  PLAYBACK_STILL_LOADING_MESSAGE,
+  QUEUE_PREFETCH_COUNT,
+  selectNextQueuePrefetchTargets,
+  type PlaybackLoadStage,
+} from '../utils/playbackLoading';
 import {
   computeSleepTimerFadeFactor,
   SLEEP_TIMER_FADE_SECONDS,
@@ -17,6 +29,49 @@ import {
 import { isQualifiedPlay, LAST_PLAYED_STORAGE_KEY } from '../utils/tasteEngine';
 
 const QUEUE_STORAGE_KEY = 'aurix_queue_v1';
+const PLAYBACK_LOADING_TOAST_ID = 'aurix-playback-loading';
+const QUOTA_EXCEEDED_TOAST_MESSAGE =
+  'Search limit reached for today, try again after 1:30 PM IST';
+const UNEMBEDDABLE_TOAST_MESSAGE = "This song can't be played here";
+
+interface FallbackCandidateState {
+  candidates: Track[];
+  triedVideoIds: Set<string>;
+  serverRetried: boolean;
+  pendingCacheConfirmId: string | null;
+}
+
+function pushPlaybackUnavailableToast(
+  track: Pick<Track, 'title' | 'artistName' | 'youtubeVideoId'>,
+  opts?: {
+    quotaLimited?: boolean;
+    reason?: 'ok' | 'quota_exceeded' | 'no_embeddable' | 'error';
+    notice?: string | null;
+    youtubeUrl?: string;
+  }
+): void {
+  const isQuota = Boolean(opts?.quotaLimited || opts?.reason === 'quota_exceeded');
+  const message = isQuota
+    ? QUOTA_EXCEEDED_TOAST_MESSAGE
+    : opts?.notice || UNEMBEDDABLE_TOAST_MESSAGE;
+  const href =
+    opts?.youtubeUrl && /^https:\/\//i.test(opts.youtubeUrl)
+      ? opts.youtubeUrl
+      : buildYouTubeFallbackUrl({
+          title: track.title,
+          artistName: track.artistName,
+          youtubeVideoId: track.youtubeVideoId,
+          preferSearch: !isQuota,
+        });
+  useAurixStore.getState().pushToast(message, 'error', {
+    action: {
+      label: 'Open in YouTube',
+      href,
+      external: true,
+    },
+    durationMs: 8500,
+  });
+}
 
 interface CachedLyricsEntry {
   lyrics: TrackLyrics | null;
@@ -37,6 +92,8 @@ interface PlayerContextValue extends AudioEngineSnapshot {
   currentIndex: number;
   lastPlayedTrack: Track | null;
   resolvingTrackId: string | null;
+  playbackLoadStage: PlaybackLoadStage;
+  retryCurrentTrack: () => void;
   shuffle: boolean;
   repeatMode: RepeatMode;
   lyrics: TrackLyrics | null;
@@ -104,6 +161,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [queue, setQueue] = useState<Track[]>(loadInitialQueue);
   const [lastPlayedTrack, setLastPlayedTrack] = useState<Track | null>(loadLastPlayedTrack);
   const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
+  const [playbackLoadStage, setPlaybackLoadStage] = useState<PlaybackLoadStage>('idle');
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
@@ -126,6 +184,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const sleepEndsAtRef = useRef<number | null>(null);
   const lyricsCacheRef = useRef<Map<string, CachedLyricsEntry>>(new Map());
   const activeSessionRef = useRef<ActivePlaySession | null>(null);
+  const fallbackPoolRef = useRef<Map<string, FallbackCandidateState>>(new Map());
+  const prefetchedSongKeysRef = useRef<Set<string>>(new Set());
+  const consecutiveAutoSkipsRef = useRef<number>(0);
+  const loadAttemptIdRef = useRef<number>(0);
+  const loadWatchdogRef = useRef<{
+    attemptId: number;
+    track: Track | null;
+    slowTimer: number | null;
+    timeoutTimer: number | null;
+    abortController: AbortController | null;
+  }>({
+    attemptId: 0,
+    track: null,
+    slowTimer: null,
+    timeoutTimer: null,
+    abortController: null,
+  });
+  const playTrackRef = useRef<(track: Track, newQueue?: Track[]) => void>(() => {});
 
   queueRef.current = queue;
   indexRef.current = currentIndex;
@@ -133,9 +209,204 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   repeatRef.current = repeatMode;
   sleepModeRef.current = sleepTimerMode;
 
+  const clearPlaybackLoadWatchdog = useCallback((options?: { dismissToast?: boolean }) => {
+    const wd = loadWatchdogRef.current;
+    if (wd.slowTimer !== null) {
+      window.clearTimeout(wd.slowTimer);
+      wd.slowTimer = null;
+    }
+    if (wd.timeoutTimer !== null) {
+      window.clearTimeout(wd.timeoutTimer);
+      wd.timeoutTimer = null;
+    }
+    if (wd.abortController) {
+      wd.abortController.abort();
+      wd.abortController = null;
+    }
+    setPlaybackLoadStage('idle');
+    if (options?.dismissToast !== false) {
+      useAurixStore.getState().dismissToast(PLAYBACK_LOADING_TOAST_ID);
+    }
+  }, []);
+
+  const startPlaybackLoadWatchdog = useCallback(
+    (track: Track) => {
+      clearPlaybackLoadWatchdog({ dismissToast: true });
+      loadAttemptIdRef.current += 1;
+      const attemptId = loadAttemptIdRef.current;
+      const abortController = new AbortController();
+
+      setPlaybackLoadStage('loading');
+
+      const slowTimer = window.setTimeout(() => {
+        if (loadAttemptIdRef.current !== attemptId) return;
+        const snap = audioPlayerService.getSnapshot();
+        if (snap.isPlaying) {
+          clearPlaybackLoadWatchdog({ dismissToast: true });
+          return;
+        }
+        setPlaybackLoadStage('slow');
+        useAurixStore.getState().pushToast(PLAYBACK_STILL_LOADING_MESSAGE, 'neutral', {
+          replaceId: PLAYBACK_LOADING_TOAST_ID,
+          durationMs: 0,
+          actions: [
+            {
+              label: 'Retry',
+              onClick: () => playTrackRef.current(track),
+              variant: 'primary',
+              testId: 'toast-retry-btn',
+            },
+          ],
+        });
+      }, PLAYBACK_LOAD_SLOW_MS);
+
+      const timeoutTimer = window.setTimeout(() => {
+        if (loadAttemptIdRef.current !== attemptId) return;
+        const snap = audioPlayerService.getSnapshot();
+        if (snap.isPlaying) {
+          clearPlaybackLoadWatchdog({ dismissToast: true });
+          return;
+        }
+        if (loadWatchdogRef.current.abortController === abortController) {
+          abortController.abort();
+          loadWatchdogRef.current.abortController = null;
+        }
+        setResolvingTrackId((curr) => (curr === track.id ? null : curr));
+        setPlaybackLoadStage('timeout');
+        const youtubeHref = buildYouTubeFallbackUrl({
+          title: track.title,
+          artistName: track.artistName,
+          youtubeVideoId: track.youtubeVideoId,
+          preferSearch: !track.youtubeVideoId,
+        });
+        useAurixStore.getState().pushToast(PLAYBACK_CANT_LOAD_MESSAGE, 'error', {
+          replaceId: PLAYBACK_LOADING_TOAST_ID,
+          durationMs: 0,
+          actions: [
+            {
+              label: 'Retry',
+              onClick: () => playTrackRef.current(track),
+              variant: 'primary',
+              testId: 'toast-retry-btn',
+            },
+            {
+              label: 'Open in YouTube',
+              href: youtubeHref,
+              external: true,
+              variant: 'secondary',
+              testId: 'toast-open-youtube-btn',
+            },
+          ],
+        });
+      }, PLAYBACK_LOAD_TIMEOUT_MS);
+
+      loadWatchdogRef.current = {
+        attemptId,
+        track,
+        slowTimer,
+        timeoutTimer,
+        abortController,
+      };
+
+      return { attemptId, signal: abortController.signal };
+    },
+    [clearPlaybackLoadWatchdog]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearPlaybackLoadWatchdog({ dismissToast: true });
+    };
+  }, [clearPlaybackLoadWatchdog]);
+
   useEffect(() => {
     return audioPlayerService.subscribe(setEngine);
   }, []);
+
+  // Clear loading timers as soon as playback starts or browser reports autoplay-blocked (loaded & ready)
+  useEffect(() => {
+    if (engine.isPlaying) {
+      consecutiveAutoSkipsRef.current = 0;
+      clearPlaybackLoadWatchdog({ dismissToast: true });
+    } else if (engine.autoplayBlocked) {
+      clearPlaybackLoadWatchdog({ dismissToast: true });
+    }
+  }, [engine.isPlaying, engine.autoplayBlocked, clearPlaybackLoadWatchdog]);
+
+  // If a runtime fallback candidate (#2 or #3) starts playing cleanly, confirm and persist it
+  // in the permanent shared cache so future plays by any user start immediately on the working video.
+  useEffect(() => {
+    if (!engine.isPlaying || !engine.currentTrack?.youtubeVideoId) return;
+    const key = normalizeSongCacheKey(engine.currentTrack.title, engine.currentTrack.artistName);
+    const pool = fallbackPoolRef.current.get(key);
+    if (pool && pool.pendingCacheConfirmId === engine.currentTrack.youtubeVideoId) {
+      pool.pendingCacheConfirmId = null;
+      void aurixApi.confirmTrackVideoMatch(engine.currentTrack).catch(() => {});
+    }
+  }, [engine.isPlaying, engine.currentTrack]);
+
+  // Prefetch and permanently cache YouTube matches for the next 2 songs in the queue
+  useEffect(() => {
+    if (currentIndex < 0 || queue.length <= 1) return;
+    const targets = selectNextQueuePrefetchTargets(queue, currentIndex, {
+      repeatMode,
+      count: QUEUE_PREFETCH_COUNT,
+      alreadyPrefetchedKeys: prefetchedSongKeysRef.current,
+    });
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        for (const target of targets) {
+          if (cancelled) break;
+          const songKey = normalizeSongCacheKey(target.title, target.artistName);
+          if (!songKey || prefetchedSongKeysRef.current.has(songKey)) continue;
+          prefetchedSongKeysRef.current.add(songKey);
+
+          try {
+            const res = await aurixApi.resolveTrackPlayback(target, {
+              signal: controller.signal,
+            });
+            if (cancelled) break;
+            if (res.quotaLimited) {
+              // Stop background prefetching immediately if daily quota is exhausted
+              break;
+            }
+            if (res.track && isPlayableYouTubeTrack(res.track)) {
+              const resolved = res.track;
+              const rankedCandidates = (
+                Array.isArray(res.candidates) && res.candidates.length > 0
+                  ? res.candidates
+                  : [resolved]
+              ).filter((c) => isPlayableYouTubeTrack(c));
+
+              fallbackPoolRef.current.set(songKey, {
+                candidates: rankedCandidates.slice(0, 3),
+                triedVideoIds: new Set<string>(),
+                serverRetried: false,
+                pendingCacheConfirmId: null,
+              });
+
+              useAurixStore.getState().mergeCatalogTracks([resolved]);
+              setQueue((prev) =>
+                prev.map((item) => (item.id === target.id ? resolved : item))
+              );
+            }
+          } catch {
+            // Background prefetch failures are silent and never interrupt playback
+          }
+        }
+      })();
+    }, 600);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [queue, currentIndex, repeatMode]);
 
   useEffect(() => {
     try {
@@ -403,48 +674,77 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [emitHistorySignal]
   );
 
-  const resolveTrackForPlayback = useCallback(async (track: Track): Promise<Track | null> => {
-    if (isPlayableYouTubeTrack(track)) {
-      return track;
-    }
-    if (!isResolvableCatalogTrack(track)) {
-      useAurixStore
-        .getState()
-        .pushToast("This track isn't available to stream right now.", 'error');
-      return null;
-    }
-
-    setResolvingTrackId(track.id);
-    try {
-      const res = await aurixApi.resolveTrackPlayback(track);
-      if (res.track && isPlayableYouTubeTrack(res.track)) {
-        const resolved = res.track;
-        useAurixStore.getState().mergeCatalogTracks([resolved]);
-        setQueue((prev) => prev.map((item) => (item.id === track.id ? resolved : item)));
-        return resolved;
+  const resolveTrackForPlayback = useCallback(
+    async (
+      track: Track,
+      options?: { signal?: AbortSignal; attemptId?: number }
+    ): Promise<Track | null> => {
+      if (isPlayableYouTubeTrack(track)) {
+        return track;
       }
-      if (res.quotaLimited || res.notice) {
-        useAurixStore
-          .getState()
-          .pushToast(
-            res.notice || 'Search is limited right now, showing saved results.',
-            'neutral'
-          );
+      if (!isResolvableCatalogTrack(track)) {
+        clearPlaybackLoadWatchdog({ dismissToast: true });
+        pushPlaybackUnavailableToast(track, { reason: 'no_embeddable' });
         return null;
       }
-      useAurixStore
-        .getState()
-        .pushToast("This track isn't available to stream right now.", 'error');
-      return null;
-    } catch {
-      useAurixStore
-        .getState()
-        .pushToast("Couldn't start playback right now. Please try again.", 'error');
-      return null;
-    } finally {
-      setResolvingTrackId((curr) => (curr === track.id ? null : curr));
-    }
-  }, []);
+
+      setResolvingTrackId(track.id);
+      try {
+        const res = await aurixApi.resolveTrackPlayback(track, {
+          signal: options?.signal,
+        });
+        if (
+          options?.signal?.aborted ||
+          (options?.attemptId !== undefined && loadAttemptIdRef.current !== options.attemptId)
+        ) {
+          return null;
+        }
+        if (res.track && isPlayableYouTubeTrack(res.track)) {
+          const resolved = res.track;
+          const rankedCandidates = (
+            Array.isArray(res.candidates) && res.candidates.length > 0
+              ? res.candidates
+              : [resolved]
+          ).filter((c) => isPlayableYouTubeTrack(c));
+
+          const songKey = normalizeSongCacheKey(resolved.title, resolved.artistName);
+          prefetchedSongKeysRef.current.add(songKey);
+          fallbackPoolRef.current.set(songKey, {
+            candidates: rankedCandidates.slice(0, 3),
+            triedVideoIds: new Set<string>(),
+            serverRetried: false,
+            pendingCacheConfirmId: null,
+          });
+
+          useAurixStore.getState().mergeCatalogTracks([resolved]);
+          setQueue((prev) => prev.map((item) => (item.id === track.id ? resolved : item)));
+          return resolved;
+        }
+        clearPlaybackLoadWatchdog({ dismissToast: true });
+        pushPlaybackUnavailableToast(track, {
+          quotaLimited: res.quotaLimited,
+          reason: res.reason,
+          notice: res.notice,
+          youtubeUrl: res.youtubeUrl,
+        });
+        return null;
+      } catch (err) {
+        if (
+          options?.signal?.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (options?.attemptId !== undefined && loadAttemptIdRef.current !== options.attemptId)
+        ) {
+          return null;
+        }
+        clearPlaybackLoadWatchdog({ dismissToast: true });
+        pushPlaybackUnavailableToast(track, { reason: 'error' });
+        return null;
+      } finally {
+        setResolvingTrackId((curr) => (curr === track.id ? null : curr));
+      }
+    },
+    [clearPlaybackLoadWatchdog]
+  );
 
   const startPlayableTrack = useCallback(
     (resolvedTrack: Track, newQueue?: Track[], originalId?: string) => {
@@ -491,25 +791,67 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const playTrack = useCallback(
     (track: Track, newQueue?: Track[]) => {
+      consecutiveAutoSkipsRef.current = 0;
+
       if (isPlayableYouTubeTrack(track)) {
+        startPlaybackLoadWatchdog(track);
         startPlayableTrack(track, newQueue);
         return;
       }
 
       if (!isResolvableCatalogTrack(track)) {
-        useAurixStore
-          .getState()
-          .pushToast("This track isn't available to stream right now.", 'error');
+        clearPlaybackLoadWatchdog({ dismissToast: true });
+        pushPlaybackUnavailableToast(track, { reason: 'no_embeddable' });
         return;
       }
 
-      void resolveTrackForPlayback(track).then((resolved) => {
-        if (resolved) {
+      const { attemptId, signal } = startPlaybackLoadWatchdog(track);
+      void resolveTrackForPlayback(track, { signal, attemptId }).then((resolved) => {
+        if (resolved && loadAttemptIdRef.current === attemptId) {
           startPlayableTrack(resolved, newQueue, track.id);
         }
       });
     },
-    [resolveTrackForPlayback, startPlayableTrack]
+    [clearPlaybackLoadWatchdog, resolveTrackForPlayback, startPlayableTrack, startPlaybackLoadWatchdog]
+  );
+
+  playTrackRef.current = playTrack;
+
+  const retryCurrentTrack = useCallback(() => {
+    const target =
+      loadWatchdogRef.current.track ||
+      audioPlayerService.getSnapshot().currentTrack ||
+      queueRef.current[indexRef.current] ||
+      null;
+    if (target) {
+      playTrackRef.current(target);
+    }
+  }, []);
+
+  const playQueueIndex = useCallback(
+    (targetIdx: number, options?: { resetSkipCounter?: boolean }) => {
+      const q = queueRef.current.filter((t) => isResolvableCatalogTrack(t));
+      const target = q[targetIdx];
+      if (!target) return;
+      if (options?.resetSkipCounter) {
+        consecutiveAutoSkipsRef.current = 0;
+      }
+      setCurrentIndex(targetIdx);
+      if (isPlayableYouTubeTrack(target)) {
+        startPlaybackLoadWatchdog(target);
+        startSessionForTrack(target);
+        void audioPlayerService.loadAndPlay(target, 0);
+      } else {
+        const { attemptId, signal } = startPlaybackLoadWatchdog(target);
+        void resolveTrackForPlayback(target, { signal, attemptId }).then((resolved) => {
+          if (resolved && loadAttemptIdRef.current === attemptId) {
+            startSessionForTrack(resolved);
+            void audioPlayerService.loadAndPlay(resolved, 0);
+          }
+        });
+      }
+    },
+    [resolveTrackForPlayback, startPlaybackLoadWatchdog, startSessionForTrack]
   );
 
   const nextTrack = useCallback(() => {
@@ -536,21 +878,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     if (nextIdx >= 0 && q[nextIdx]) {
-      const target = q[nextIdx];
-      setCurrentIndex(nextIdx);
-      if (isPlayableYouTubeTrack(target)) {
-        startSessionForTrack(target);
-        void audioPlayerService.loadAndPlay(target, 0);
-      } else {
-        void resolveTrackForPlayback(target).then((resolved) => {
-          if (resolved) {
-            startSessionForTrack(resolved);
-            void audioPlayerService.loadAndPlay(resolved, 0);
-          }
-        });
-      }
+      playQueueIndex(nextIdx, { resetSkipCounter: true });
     }
-  }, [emitHistorySignal, resolveTrackForPlayback, startSessionForTrack]);
+  }, [emitHistorySignal, playQueueIndex]);
 
   const handleTrackEnded = useCallback(() => {
     const prevSession = activeSessionRef.current;
@@ -590,28 +920,151 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const q = queueRef.current.filter((t) => isResolvableCatalogTrack(t));
     if (q.length === 0) return;
     const prevIdx = indexRef.current > 0 ? indexRef.current - 1 : q.length - 1;
-    const target = q[prevIdx];
-    setCurrentIndex(prevIdx);
-    if (isPlayableYouTubeTrack(target)) {
-      startSessionForTrack(target);
-      void audioPlayerService.loadAndPlay(target, 0);
-    } else {
-      void resolveTrackForPlayback(target).then((resolved) => {
-        if (resolved) {
-          startSessionForTrack(resolved);
-          void audioPlayerService.loadAndPlay(resolved, 0);
+    playQueueIndex(prevIdx, { resetSkipCounter: true });
+  }, [playQueueIndex]);
+
+  const handlePlaybackError = useCallback(
+    (failedTrack: Track, errorCode?: number) => {
+      clearPlaybackLoadWatchdog({ dismissToast: true });
+      const errInfo = classifyYouTubeIframeError(errorCode);
+      const songKey = normalizeSongCacheKey(failedTrack.title, failedTrack.artistName);
+      let pool = fallbackPoolRef.current.get(songKey);
+      if (!pool) {
+        pool = {
+          candidates: [],
+          triedVideoIds: new Set<string>(),
+          serverRetried: false,
+          pendingCacheConfirmId: null,
+        };
+        fallbackPoolRef.current.set(songKey, pool);
+      }
+
+      if (failedTrack.youtubeVideoId) {
+        pool.triedVideoIds.add(failedTrack.youtubeVideoId);
+      }
+
+      const skipOrNotify = (opts?: {
+        quotaLimited?: boolean;
+        reason?: 'ok' | 'quota_exceeded' | 'no_embeddable' | 'error';
+        notice?: string | null;
+        youtubeUrl?: string;
+      }) => {
+        pushPlaybackUnavailableToast(failedTrack, {
+          quotaLimited: opts?.quotaLimited,
+          reason: opts?.reason ?? 'no_embeddable',
+          notice: opts?.notice,
+          youtubeUrl:
+            opts?.youtubeUrl ||
+            buildYouTubeFallbackUrl({
+              title: failedTrack.title,
+              artistName: failedTrack.artistName,
+              youtubeVideoId: failedTrack.youtubeVideoId,
+            }),
+        });
+
+        const skipDecision = decidePlaybackErrorRecovery({
+          triedVideoIds: pool!.triedVideoIds,
+          localCandidates: [],
+          serverRetried: true,
+          queueLength: queueRef.current.length,
+          currentIndex: indexRef.current,
+          repeatMode: repeatRef.current,
+          shuffle: shuffleRef.current,
+          consecutiveAutoSkips: consecutiveAutoSkipsRef.current,
+        });
+
+        if (skipDecision.action === 'skip_next_song') {
+          consecutiveAutoSkipsRef.current += 1;
+          playQueueIndex(skipDecision.nextIndex);
         }
+      };
+
+      const decision = decidePlaybackErrorRecovery({
+        triedVideoIds: pool.triedVideoIds,
+        localCandidates: pool.candidates,
+        serverRetried: pool.serverRetried,
+        queueLength: queueRef.current.length,
+        currentIndex: indexRef.current,
+        repeatMode: repeatRef.current,
+        shuffle: shuffleRef.current,
+        consecutiveAutoSkips: consecutiveAutoSkipsRef.current,
       });
-    }
-  }, [resolveTrackForPlayback, startSessionForTrack]);
+
+      if (errInfo.shouldAutoRecover && decision.action === 'try_local_candidate') {
+        const nextLocal = decision.candidate;
+        pool.pendingCacheConfirmId = nextLocal.youtubeVideoId ?? null;
+        useAurixStore.getState().mergeCatalogTracks([nextLocal]);
+        setQueue((prev) => prev.map((item) => (item.id === failedTrack.id ? nextLocal : item)));
+        startPlaybackLoadWatchdog(nextLocal);
+        startSessionForTrack(nextLocal);
+        void audioPlayerService.loadAndPlay(nextLocal, 0);
+        return;
+      }
+
+      if (errInfo.shouldAutoRecover && decision.action === 'fetch_alternative') {
+        pool.serverRetried = true;
+        const excludeVideoIds = Array.from(pool.triedVideoIds);
+        const { attemptId, signal } = startPlaybackLoadWatchdog(failedTrack);
+        void aurixApi
+          .resolveTrackPlayback(failedTrack, { excludeVideoIds, signal })
+          .then((res) => {
+            if (signal.aborted || loadAttemptIdRef.current !== attemptId) return;
+
+            const nextCandidate =
+              res.track &&
+              isPlayableYouTubeTrack(res.track) &&
+              (!res.track.youtubeVideoId || !pool!.triedVideoIds.has(res.track.youtubeVideoId))
+                ? res.track
+                : (res.candidates ?? []).find(
+                    (c) =>
+                      isPlayableYouTubeTrack(c) &&
+                      c.youtubeVideoId &&
+                      !pool!.triedVideoIds.has(c.youtubeVideoId)
+                  ) ?? null;
+
+            if (nextCandidate) {
+              if (Array.isArray(res.candidates) && res.candidates.length > 0) {
+                pool!.candidates = res.candidates.slice(0, 3);
+              }
+              pool!.pendingCacheConfirmId = nextCandidate.youtubeVideoId ?? null;
+              useAurixStore.getState().mergeCatalogTracks([nextCandidate]);
+              setQueue((prev) =>
+                prev.map((item) => (item.id === failedTrack.id ? nextCandidate : item))
+              );
+              startSessionForTrack(nextCandidate);
+              void audioPlayerService.loadAndPlay(nextCandidate, 0);
+              return;
+            }
+
+            clearPlaybackLoadWatchdog({ dismissToast: true });
+            skipOrNotify({
+              quotaLimited: res.quotaLimited,
+              reason: res.reason ?? 'no_embeddable',
+              notice: res.notice,
+              youtubeUrl: res.youtubeUrl,
+            });
+          })
+          .catch(() => {
+            if (signal.aborted) return;
+            clearPlaybackLoadWatchdog({ dismissToast: true });
+            skipOrNotify({ reason: 'no_embeddable' });
+          });
+        return;
+      }
+
+      skipOrNotify({ reason: 'no_embeddable' });
+    },
+    [clearPlaybackLoadWatchdog, playQueueIndex, startPlaybackLoadWatchdog, startSessionForTrack]
+  );
 
   useEffect(() => {
     audioPlayerService.setTransportHandlers({
       onEnded: handleTrackEnded,
       onNext: nextTrack,
       onPrev: prevTrack,
+      onPlaybackError: handlePlaybackError,
     });
-  }, [handleTrackEnded, nextTrack, prevTrack]);
+  }, [handleTrackEnded, nextTrack, prevTrack, handlePlaybackError]);
 
   const togglePlay = useCallback(() => {
     const jamSnap = jamSyncService.getSnapshot();
@@ -701,6 +1154,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       currentIndex,
       lastPlayedTrack,
       resolvingTrackId,
+      playbackLoadStage,
+      retryCurrentTrack,
       shuffle,
       repeatMode,
       lyrics,
@@ -738,6 +1193,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       currentIndex,
       lastPlayedTrack,
       resolvingTrackId,
+      playbackLoadStage,
+      retryCurrentTrack,
       shuffle,
       repeatMode,
       lyrics,

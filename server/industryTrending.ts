@@ -23,6 +23,7 @@ import {
 import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
 import {
   fetchYouTubePlaylistVideos,
+  getYouTubeApiKeys,
   OFFICIAL_LABEL_UPLOAD_PLAYLISTS,
   type YouTubeVideoItemDetails,
 } from './youtube.ts';
@@ -701,18 +702,22 @@ async function refreshSingleIndustryTop20(
 
   // Step 2: Low-cost official label uploads via `playlistItems.list` (1 unit) + `videos.list` (1 unit).
   // ZERO `search.list` calls are ever made for trending!
-  const apiKey =
-    deps.apiKey !== undefined ? deps.apiKey : process.env.YOUTUBE_API_KEY?.trim() || null;
+  const configuredKeys =
+    deps.apiKey !== undefined
+      ? deps.apiKey
+        ? [deps.apiKey]
+        : []
+      : getYouTubeApiKeys();
   let quotaLimited = youtubeQuota.getStatus(nowMs).quotaLimited;
 
-  if ((apiKey || deps.fetchLabelPlaylist) && scoredByKey.size < 20) {
+  if ((configuredKeys.length > 0 || deps.fetchLabelPlaylist) && scoredByKey.size < 20) {
     const labelPlaylists = OFFICIAL_LABEL_UPLOAD_PLAYLISTS[industry] ?? [];
     const fetchPlaylistFn =
       deps.fetchLabelPlaylist ??
       ((plId: string) =>
         fetchYouTubePlaylistVideos(plId, {
           maxResults: 25,
-          apiKey,
+          apiKeys: configuredKeys,
           nowMs,
         }));
 

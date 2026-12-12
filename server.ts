@@ -89,9 +89,11 @@ import {
   isFullLengthAudioTrack,
   isPlayableYouTubeTrack,
   isResolvableCatalogTrack,
+  isValidYouTubeVideoId,
   parseLrcLyrics,
   rankTrackSearchMatches,
 } from './src/utils/audioSync.ts';
+import { buildYouTubeFallbackUrl } from './src/utils/audioMatching.ts';
 import {
   isExcludedRegionText,
   isFourIndustryTrack,
@@ -265,7 +267,14 @@ async function startServer() {
   // 1. HEALTH & CATALOG BOOTSTRAP
   // ------------------------------------------------------------------
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', timestamp: Date.now(), youtubeStatus: getYouTubeDiagnostic() });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      status: 'ok',
+      uptimeSeconds: Math.floor(process.uptime()),
+      timestamp: Date.now(),
+      youtubeStatus: getYouTubeDiagnostic(),
+    });
   });
 
   app.get('/api/catalog', attachOptionalAuth, async (req: AuthedRequest, res) => {
@@ -535,6 +544,7 @@ async function startServer() {
       genre: z.string().trim().max(80).optional(),
       industry: z.enum(['tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional(),
       youtubeVideoId: z.string().trim().max(24).optional(),
+      excludeVideoIds: z.array(z.string().trim().max(24)).max(5).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -546,12 +556,20 @@ async function startServer() {
         ? parsed.data.coverUrl
         : undefined;
 
+    const excludeSet = new Set(
+      (parsed.data.excludeVideoIds ?? []).filter((id) => isValidYouTubeVideoId(id))
+    );
+
     // Check local + shared Supabase permanent video-ID cache first (0 YouTube quota)
     const sharedCached = await aurixDb.getCachedVideoMatchAsync(
       parsed.data.title,
       parsed.data.artistName
     );
-    if (sharedCached && sharedCached.youtubeVideoId) {
+    if (
+      sharedCached &&
+      sharedCached.youtubeVideoId &&
+      !excludeSet.has(sharedCached.youtubeVideoId)
+    ) {
       const merged: Track = {
         ...sharedCached,
         title: parsed.data.title || sharedCached.title,
@@ -562,9 +580,16 @@ async function startServer() {
       };
       return res.json({
         track: merged,
+        candidates: [merged],
         fromCache: true,
         quotaLimited: false,
+        reason: 'ok',
         notice: null,
+        youtubeUrl: buildYouTubeFallbackUrl({
+          title: merged.title,
+          artistName: merged.artistName,
+          youtubeVideoId: merged.youtubeVideoId,
+        }),
       });
     }
 
@@ -572,11 +597,20 @@ async function startServer() {
       {
         ...parsed.data,
         coverUrl: safeCover,
+        excludeVideoIds: Array.from(excludeSet),
       },
       {
-        getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+        getCachedMatch: (title, artist) => {
+          const hit = aurixDb.getCachedVideoMatch(title, artist);
+          if (hit?.youtubeVideoId && excludeSet.has(hit.youtubeVideoId)) {
+            return null;
+          }
+          return hit;
+        },
         onCacheSave: (title, artist, track) => {
-          const saved = aurixDb.saveCachedVideoMatch(title, artist, track);
+          const saved = aurixDb.saveCachedVideoMatch(title, artist, track, {
+            forceReplace: excludeSet.size > 0,
+          });
           const added = aurixDb.ensureTracksCached([track]);
           if (saved || added > 0) {
             aurixDb.save();
@@ -587,10 +621,79 @@ async function startServer() {
 
     return res.json({
       track: resolved.track,
+      candidates: resolved.candidates,
       fromCache: resolved.fromCache,
       quotaLimited: resolved.quotaLimited,
+      reason: resolved.reason,
       notice: resolved.notice,
+      youtubeUrl: resolved.youtubeUrl,
     });
+  });
+
+  // Persists a verified fallback candidate video ID permanently to the shared track cache
+  // when candidate #2 or #3 succeeds in playback after candidate #1 failed in the embed player.
+  app.post('/api/tracks/cache-match', rateLimit(30, 60_000), async (req, res) => {
+    const schema = z.object({
+      title: z.string().trim().min(1).max(160),
+      artistName: z.string().trim().min(1).max(120),
+      albumTitle: z.string().trim().max(160).optional(),
+      durationSeconds: z.number().int().min(45).max(2400).optional(),
+      coverUrl: z.string().trim().max(500).optional(),
+      genre: z.string().trim().max(80).optional(),
+      industry: z.enum(['tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional(),
+      youtubeVideoId: z.string().trim().min(11).max(11),
+      audioMatchTier: z.enum(['topic', 'official-audio', 'label-audio', 'video-fallback']).optional(),
+      isAudioFallback: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || !isValidYouTubeVideoId(parsed.data.youtubeVideoId)) {
+      return res.status(400).json({ error: 'Invalid track match payload.' });
+    }
+
+    const safeCover =
+      parsed.data.coverUrl && /^https:\/\//i.test(parsed.data.coverUrl)
+        ? parsed.data.coverUrl
+        : `https://i.ytimg.com/vi/${parsed.data.youtubeVideoId}/hqdefault.jpg`;
+
+    const cachedTrack: Track = {
+      id: `yt-${parsed.data.youtubeVideoId}`,
+      albumId: `yt-alb-${parsed.data.youtubeVideoId}`,
+      albumTitle: parsed.data.albumTitle || parsed.data.title,
+      artistId: `yt-art-${parsed.data.artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}`,
+      artistName: parsed.data.artistName,
+      title: parsed.data.title,
+      durationSeconds: parsed.data.durationSeconds ?? 210,
+      source: 'youtube',
+      youtubeVideoId: parsed.data.youtubeVideoId,
+      audioUrl: `youtube:${parsed.data.youtubeVideoId}`,
+      coverUrl: safeCover,
+      genre: parsed.data.genre || 'Music',
+      moods: [],
+      region: parsed.data.industry ? 'India' : 'Global',
+      industry: parsed.data.industry,
+      playCount: 1,
+      approvalStatus: 'approved',
+      isExternal: true,
+      audioMatchTier: parsed.data.audioMatchTier,
+      isAudioFallback: parsed.data.isAudioFallback,
+      needsVideoResolution: false,
+      rights: {
+        licenseType: 'YouTube Official Embed',
+        rightsHolder: parsed.data.artistName,
+        territories: ['WORLDWIDE'],
+        verified: true,
+      },
+      createdAt: new Date().toISOString(),
+    };
+
+    const saved = aurixDb.saveCachedVideoMatch(parsed.data.title, parsed.data.artistName, cachedTrack, {
+      forceReplace: true,
+    });
+    const added = aurixDb.ensureTracksCached([cachedTrack]);
+    if (saved || added > 0) {
+      aurixDb.save();
+    }
+    return res.json({ saved: true });
   });
 
   // Helper: find a track strictly from already-loaded server data (catalog, matchedVideoCache, searchQueryCache)
