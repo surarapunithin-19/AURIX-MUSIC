@@ -14,6 +14,7 @@ import { jamSyncService } from '../services/jamSyncService';
 import type {
   Album,
   Artist,
+  FriendActivityItem,
   FriendRequest,
   HomeFeedResponse,
   IndustryFilter,
@@ -22,10 +23,12 @@ import type {
   NavSection,
   NotificationItem,
   Playlist,
+  SongOfTheDayRecord,
   Track,
   UserProfile,
 } from '../types/aurix';
 import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from '../utils/audioSync';
+import { loadKeepScreenOnPref, saveKeepScreenOnPref } from '../utils/wakeLock';
 import { matchesNotInterested } from '../utils/industryTrending';
 import {
   buildTasteProfile,
@@ -52,6 +55,13 @@ export interface TastePrefsState {
   onboardingCompleted: boolean;
 }
 
+export type ActiveTrackSheet =
+  | { kind: 'song-menu'; track: Track }
+  | { kind: 'share-song'; track: Track; lyricLines?: string[] }
+  | { kind: 'share-lyrics'; track: Track }
+  | { kind: 'credits'; track: Track }
+  | { kind: 'playlist-picker'; track: Track };
+
 interface AurixStore {
   activeNav: NavSection;
   selectedArtistId: string | null;
@@ -69,7 +79,11 @@ interface AurixStore {
   playlists: Playlist[];
   jamRooms: JamRoom[];
   friends: FriendSummary[];
+  friendsActivity: FriendActivityItem[];
+  songOfTheDay: SongOfTheDayRecord | null;
+  keepScreenOn: boolean;
   favourites: string[];
+  libraryTrackIds: string[];
   likedPlaylists: string[];
   follows: string[];
   listeningHistory: ListeningHistoryEntry[];
@@ -81,6 +95,7 @@ interface AurixStore {
   notInterestedTrackIds: string[];
   notInterestedArtists: string[];
   reduceEffects: boolean;
+  activeSheet: ActiveTrackSheet | null;
 
   notifications: NotificationItem[];
   friendRequests: FriendRequest[];
@@ -101,6 +116,13 @@ interface AurixStore {
   addRecentSearch: (term: string) => void;
   setReduceEffects: (enabled: boolean) => void;
   setTrendingIndustry: (industry: IndustryFilter) => void;
+  openSongMenu: (track: Track) => void;
+  openShareSong: (track: Track, lyricLines?: string[]) => void;
+  openShareLyrics: (track: Track) => void;
+  openTrackCredits: (track: Track) => void;
+  openPlaylistPicker: (track: Track) => void;
+  closeActiveSheet: () => void;
+  toggleLibraryTrack: (track: Track) => boolean;
 
   bootstrap: () => Promise<void>;
   fetchHomeFeed: (force?: boolean, industryOverride?: IndustryFilter) => Promise<void>;
@@ -153,10 +175,17 @@ interface AurixStore {
   duplicatePlaylist: (id: string) => Promise<void>;
   likePlaylist: (id: string) => Promise<void>;
   deletePlaylist: (id: string) => Promise<void>;
+  applySyncedPlaylist: (playlist: Playlist) => void;
+  setFriendsActivity: (items: FriendActivityItem[]) => void;
+  refreshFriendsActivity: () => Promise<void>;
+  removeFriend: (friendId: string) => Promise<void>;
+  fetchSongOfTheDay: () => Promise<void>;
+  setKeepScreenOn: (enabled: boolean) => void;
 }
 
 const RECENT_SEARCH_KEY = 'aurix_recent_searches_v1';
 const OFFLINE_CATALOG_KEY = 'aurix_offline_catalog_v1';
+const LIBRARY_TRACKS_STORAGE_KEY = 'aurix_library_tracks_v1';
 const BANNED_DEMO_TERMS = new Set([
   'monsoon raga',
   'kaito sorel',
@@ -242,6 +271,22 @@ function loadReduceEffects(): boolean {
   }
 }
 
+function loadSavedLibraryTrackIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_TRACKS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(parsed.map(String).filter(Boolean))).slice(0, 500);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
 const initialCache = typeof window !== 'undefined' ? loadCachedCatalog() : null;
 const initialGuestHistory =
   typeof window !== 'undefined'
@@ -255,6 +300,7 @@ const initialNotInterested =
   typeof window !== 'undefined' ? loadNotInterestedLocal() : { trackIds: [], artists: [] };
 const initialTrendingIndustry = loadSavedTrendingIndustry();
 const initialReduceEffects = typeof window !== 'undefined' ? loadReduceEffects() : false;
+const initialLibraryTrackIds = typeof window !== 'undefined' ? loadSavedLibraryTrackIds() : [];
 
 let homeFeedInFlight: Promise<void> | null = null;
 
@@ -275,7 +321,11 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   playlists: initialCache?.playlists ?? [],
   jamRooms: initialCache?.jamRooms ?? [],
   friends: initialCache?.friends ?? [],
+  friendsActivity: [],
+  songOfTheDay: null,
+  keepScreenOn: typeof window !== 'undefined' ? loadKeepScreenOnPref() : false,
   favourites: initialCache?.favourites ?? [],
+  libraryTrackIds: initialLibraryTrackIds,
   likedPlaylists: initialCache?.likedPlaylists ?? [],
   follows: initialCache?.follows ?? [],
   listeningHistory: initialCache?.listeningHistory ?? [],
@@ -287,6 +337,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   notInterestedTrackIds: initialNotInterested.trackIds,
   notInterestedArtists: initialNotInterested.artists,
   reduceEffects: initialReduceEffects,
+  activeSheet: null,
 
   notifications: initialCache?.notifications ?? [],
   friendRequests: initialCache?.friendRequests ?? [],
@@ -364,6 +415,50 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     }
     set({ trendingIndustry: clean });
     void get().fetchHomeFeed(true, clean);
+  },
+
+  openSongMenu: (track) => {
+    get().mergeCatalogTracks([track]);
+    set({ activeSheet: { kind: 'song-menu', track } });
+  },
+
+  openShareSong: (track, lyricLines) => {
+    get().mergeCatalogTracks([track]);
+    set({ activeSheet: { kind: 'share-song', track, lyricLines } });
+  },
+
+  openShareLyrics: (track) => {
+    get().mergeCatalogTracks([track]);
+    set({ activeSheet: { kind: 'share-lyrics', track } });
+  },
+
+  openTrackCredits: (track) => {
+    get().mergeCatalogTracks([track]);
+    set({ activeSheet: { kind: 'credits', track } });
+  },
+
+  openPlaylistPicker: (track) => {
+    get().mergeCatalogTracks([track]);
+    set({ activeSheet: { kind: 'playlist-picker', track } });
+  },
+
+  closeActiveSheet: () => set({ activeSheet: null }),
+
+  toggleLibraryTrack: (track) => {
+    get().mergeCatalogTracks([track]);
+    const current = get().libraryTrackIds;
+    const exists = current.includes(track.id);
+    const next = exists ? current.filter((id) => id !== track.id) : [track.id, ...current].slice(0, 500);
+    set({ libraryTrackIds: next });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(LIBRARY_TRACKS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    get().pushToast(exists ? 'Removed from Library' : 'Added to Library');
+    return !exists;
   },
 
   bootstrap: async () => {
@@ -462,11 +557,19 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
           supabaseConfigured: Boolean(data.supabaseConfigured),
           persistenceStatus: data.persistenceStatus ?? state.persistenceStatus,
           youtubeConfigured: Boolean(data.youtubeConfigured),
+          keepScreenOn:
+            typeof nextUser?.preferences?.keepScreenOn === 'boolean'
+              ? nextUser.preferences.keepScreenOn
+              : state.keepScreenOn,
           loading: false,
         };
       });
       jamSyncService.setTrackLookup((trackId) => get().tracks.find((t) => t.id === trackId));
       void get().fetchHomeFeed(true);
+      void get().fetchSongOfTheDay();
+      if (get().user) {
+        void get().refreshFriendsActivity();
+      }
     } catch (err) {
       set({
         loading: false,
@@ -711,6 +814,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     set({
       user: null,
       authStatus: 'guest',
+      friends: [],
+      friendsActivity: [],
       favourites: [],
       likedPlaylists: [],
       follows: [],
@@ -728,6 +833,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     set({
       user: null,
       authStatus: 'guest',
+      friends: [],
+      friendsActivity: [],
       favourites: [],
       likedPlaylists: [],
       follows: [],
@@ -739,10 +846,14 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   },
 
   setUser: (user) =>
-    set({
+    set((s) => ({
       user,
       authStatus: user ? 'authenticated' : 'guest',
-    }),
+      keepScreenOn:
+        typeof user?.preferences?.keepScreenOn === 'boolean'
+          ? user.preferences.keepScreenOn
+          : s.keepScreenOn,
+    })),
 
   toggleFavourite: async (trackId, trackSnapshot) => {
     if (!get().user) {
@@ -851,6 +962,61 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       selectedPlaylistId: s.selectedPlaylistId === id ? null : s.selectedPlaylistId,
     }));
     get().pushToast('Playlist deleted');
+  },
+
+  applySyncedPlaylist: (playlist) => {
+    if (!playlist?.id) return;
+    set((s) => {
+      const exists = s.playlists.some((p) => p.id === playlist.id);
+      return {
+        playlists: exists
+          ? s.playlists.map((p) => (p.id === playlist.id ? playlist : p))
+          : [playlist, ...s.playlists],
+      };
+    });
+  },
+
+  setFriendsActivity: (items) => {
+    set({ friendsActivity: Array.isArray(items) ? items : [] });
+  },
+
+  refreshFriendsActivity: async () => {
+    if (!get().user) {
+      set({ friendsActivity: [] });
+      return;
+    }
+    try {
+      const res = await aurixApi.fetchFriendsActivity();
+      set({ friendsActivity: res.items });
+    } catch {
+      // Non-fatal
+    }
+  },
+
+  removeFriend: async (friendId) => {
+    await aurixApi.removeFriend(friendId);
+    set((s) => ({
+      friends: s.friends.filter((f) => f.id !== friendId),
+      friendsActivity: s.friendsActivity.filter((a) => a.userId !== friendId),
+    }));
+    get().pushToast('Removed from friends');
+  },
+
+  fetchSongOfTheDay: async () => {
+    try {
+      const res = await aurixApi.fetchSongOfTheDay();
+      if (res.songOfTheDay?.track) {
+        get().mergeCatalogTracks([res.songOfTheDay.track]);
+      }
+      set({ songOfTheDay: res.songOfTheDay ?? null });
+    } catch {
+      // Non-fatal
+    }
+  },
+
+  setKeepScreenOn: (enabled) => {
+    saveKeepScreenOnPref(enabled);
+    set({ keepScreenOn: enabled });
   },
 }));
 

@@ -6,6 +6,7 @@ export interface AudioEngineSnapshot {
   currentTrack: Track | null;
   isPlaying: boolean;
   isLoading: boolean;
+  autoplayBlocked: boolean;
   currentTime: number;
   duration: number;
   volume: number;
@@ -41,6 +42,7 @@ class AudioPlayerService {
   private onPrevAction: (() => void) | null = null;
   private rafId: number | null = null;
   private volumeRampRafId: number | null = null;
+  private ytAutoplayTimer: number | null = null;
   private lastPersistedAt = 0;
   private sleepFadeFactor = 1;
 
@@ -48,6 +50,7 @@ class AudioPlayerService {
     currentTrack: null,
     isPlaying: false,
     isLoading: false,
+    autoplayBlocked: false,
     currentTime: 0,
     duration: 0,
     volume: 0.85,
@@ -100,7 +103,7 @@ class AudioPlayerService {
 
     this.audio.addEventListener('play', () => {
       if (this.ytActive) return;
-      this.patch({ isPlaying: true, isLoading: false, error: null });
+      this.patch({ isPlaying: true, isLoading: false, autoplayBlocked: false, error: null });
       this.updateMediaSessionPlaybackState('playing');
       this.updateMediaSessionPosition(this.audio.currentTime || 0);
       this.startHighRefreshLoop();
@@ -291,12 +294,14 @@ class AudioPlayerService {
             const YTState = window.YT?.PlayerState;
             if (!YTState) return;
             if (event.data === YTState.PLAYING) {
+              this.clearYtAutoplayWatchdog();
               const rawDur = event.target.getDuration();
               const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.state.duration;
               const cur = Number(event.target.getCurrentTime?.() || this.state.currentTime || 0);
               this.patch({
                 isPlaying: true,
                 isLoading: false,
+                autoplayBlocked: false,
                 error: null,
                 duration: dur,
               });
@@ -466,6 +471,7 @@ class AudioPlayerService {
 
     if (track.source === 'youtube' && track.youtubeVideoId) {
       this.stopHighRefreshLoop();
+      this.clearYtAutoplayWatchdog();
       this.audio.pause();
       this.ytActive = true;
       const startPos =
@@ -476,10 +482,12 @@ class AudioPlayerService {
         currentTrack: track,
         duration: track.durationSeconds,
         currentTime: startPos,
+        autoplayBlocked: false,
         error: null,
         isLoading: true,
       });
       this.updateMediaSessionMetadata(track, startPos, track.durationSeconds);
+      this.armYtAutoplayWatchdog(track.id);
       await this.ensureYouTubePlayer(track.youtubeVideoId, true, startPos);
       return;
     }
@@ -531,12 +539,40 @@ class AudioPlayerService {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const message =
-        err instanceof DOMException && err.name === 'NotAllowedError'
-          ? 'Tap Play to start audio playback.'
-          : 'Unable to start audio stream. Check connection and try again.';
-      this.patch({ isPlaying: false, isLoading: false, error: message });
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        // Browsers block autoplay without a user tap — expose autoplayBlocked cleanly with zero error
+        this.patch({ isPlaying: false, isLoading: false, autoplayBlocked: true, error: null });
+        return;
+      }
+      this.patch({
+        isPlaying: false,
+        isLoading: false,
+        error: 'Unable to start audio stream. Check connection and try again.',
+      });
     }
+  }
+
+  private clearYtAutoplayWatchdog(): void {
+    if (typeof window !== 'undefined' && this.ytAutoplayTimer !== null) {
+      window.clearTimeout(this.ytAutoplayTimer);
+      this.ytAutoplayTimer = null;
+    }
+  }
+
+  private armYtAutoplayWatchdog(expectedTrackId: string): void {
+    if (typeof window === 'undefined') return;
+    this.clearYtAutoplayWatchdog();
+    this.ytAutoplayTimer = window.setTimeout(() => {
+      this.ytAutoplayTimer = null;
+      if (
+        this.ytActive &&
+        this.state.currentTrack?.id === expectedTrackId &&
+        !this.state.isPlaying &&
+        !this.state.error
+      ) {
+        this.patch({ isLoading: false, autoplayBlocked: true, error: null });
+      }
+    }, 2200);
   }
 
   public async loadPaused(track: Track, positionSeconds = 0): Promise<void> {

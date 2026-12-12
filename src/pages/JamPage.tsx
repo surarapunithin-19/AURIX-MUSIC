@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Camera,
   Copy,
   Flag,
   Loader2,
@@ -8,6 +9,7 @@ import {
   Pause,
   Play,
   Plus,
+  QrCode,
   Radio,
   Search,
   Send,
@@ -28,6 +30,7 @@ import {
   isPlayableYouTubeTrack,
   isResolvableCatalogTrack,
 } from '../utils/audioSync';
+import { buildJamJoinUrl } from '../utils/deepLinkRoutes';
 import {
   getJamSkipThreshold,
   JAM_ALLOWED_REACTIONS,
@@ -35,6 +38,8 @@ import {
 } from '../utils/playerHelpers';
 import { Artwork } from '../components/common/Artwork';
 import { UserAvatar } from '../components/common/UserAvatar';
+import { JamQrInviteModal } from '../components/jam/JamQrInviteModal';
+import { JamQrScannerModal } from '../components/jam/JamQrScannerModal';
 
 interface VisualReaction extends JamFloatingReaction {
   offsetPct: number;
@@ -71,6 +76,8 @@ export const JamPage: React.FC = () => {
   const [requestSearching, setRequestSearching] = useState(false);
   const [requestRemoteSongs, setRequestRemoteSongs] = useState<Track[]>([]);
   const [resolvingRequestId, setResolvingRequestId] = useState<string | null>(null);
+  const [qrInviteOpen, setQrInviteOpen] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
 
   const actorId = user?.id || guestId;
   const actorName = user?.displayName || 'Guest Listener';
@@ -187,17 +194,22 @@ export const JamPage: React.FC = () => {
     }
   };
 
-  const handleJoinByCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!joinCode.trim()) return;
+  const joinByCodeValue = async (rawCode: string) => {
+    const clean = rawCode.trim();
+    if (!clean) return;
     try {
-      const res = await aurixApi.findJamRoomByCode(joinCode.trim());
+      const res = await aurixApi.findJamRoomByCode(clean);
       setJoinCode('');
       joinRoomById(res.room.id);
       pushToast(`Joined "${res.room.name}"`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Room code not found', 'error');
     }
+  };
+
+  const handleJoinByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await joinByCodeValue(joinCode);
   };
 
   const handleSendReaction = (emoji: string) => {
@@ -327,15 +339,35 @@ export const JamPage: React.FC = () => {
                 />
               </div>
             </div>
-            <button
-              type="submit"
-              disabled={!joinCode.trim()}
-              className="w-full min-h-[44px] py-2.5 rounded-xl bg-[#171717] border border-white/15 text-xs font-semibold text-[#F5F5F5] hover:bg-[#202020] disabled:opacity-40"
-            >
-              Join Room
-            </button>
+            <div className="space-y-2">
+              <button
+                type="submit"
+                disabled={!joinCode.trim()}
+                className="w-full min-h-[44px] py-2.5 rounded-xl bg-[#171717] border border-white/15 text-xs font-semibold text-[#F5F5F5] hover:bg-[#202020] disabled:opacity-40"
+              >
+                Join Room
+              </button>
+              <button
+                type="button"
+                data-testid="jam-scan-qr-button"
+                onClick={() => setQrScannerOpen(true)}
+                className="glass-tap w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-2.5 rounded-xl liquid-glass-pill text-xs font-semibold text-[#F5F5F7] hover:bg-white/[0.16]"
+              >
+                <Camera className="w-4 h-4 text-[#FFB347]" />
+                <span>Scan to join</span>
+              </button>
+            </div>
           </form>
         </div>
+
+        <JamQrScannerModal
+          open={qrScannerOpen}
+          onClose={() => setQrScannerOpen(false)}
+          onDetectedCode={(detectedCode) => {
+            setQrScannerOpen(false);
+            void joinByCodeValue(detectedCode);
+          }}
+        />
 
         {/* Public Active Jam Rooms */}
         <section>
@@ -419,7 +451,7 @@ export const JamPage: React.FC = () => {
   const skipThreshold = getJamSkipThreshold(connectedCount);
 
   const handleCopyInvite = async () => {
-    const inviteUrl = `${window.location.origin}/?room=${activeRoom.roomCode}`;
+    const inviteUrl = buildJamJoinUrl(window.location.origin, activeRoom.roomCode);
     try {
       await navigator.clipboard.writeText(inviteUrl);
       pushToast(`Invite link copied (${activeRoom.roomCode})`);
@@ -500,11 +532,20 @@ export const JamPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            data-testid="jam-qr-invite-button"
+            onClick={() => setQrInviteOpen(true)}
+            className="glass-tap min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>Invite</span>
+          </button>
+          <button
+            type="button"
             onClick={handleCopyInvite}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
+            className="min-h-[40px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
           >
             <Copy className="w-3.5 h-3.5" />
-            <span>Copy Invite</span>
+            <span>Copy Link</span>
           </button>
           <button
             type="button"
@@ -964,6 +1005,12 @@ export const JamPage: React.FC = () => {
           </div>
         </div>
       </div>
+      <JamQrInviteModal
+        open={qrInviteOpen}
+        onClose={() => setQrInviteOpen(false)}
+        roomCode={activeRoom.roomCode}
+        roomName={activeRoom.name}
+      />
     </div>
   );
 };

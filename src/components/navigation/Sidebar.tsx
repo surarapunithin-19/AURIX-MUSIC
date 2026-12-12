@@ -13,6 +13,7 @@ import {
   Shield,
   Sparkles,
   User,
+  Users,
 } from 'lucide-react';
 import { useAurixStore } from '../../store/useAurixStore';
 import type { NavSection } from '../../types/aurix';
@@ -34,6 +35,7 @@ const primaryNav: NavItem[] = [
   { id: 'playlists', label: 'Playlists', icon: ListMusic },
   { id: 'artists', label: 'Artists', icon: Mic2 },
   { id: 'discover-ai', label: 'Discover AI', icon: Sparkles },
+  { id: 'friends', label: 'Friends', icon: Users },
   { id: 'jam', label: 'Jam with Friends', icon: Radio },
 ];
 

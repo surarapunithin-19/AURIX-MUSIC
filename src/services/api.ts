@@ -3,6 +3,7 @@ import type {
   AiPlaylistResult,
   Album,
   Artist,
+  FriendActivityItem,
   FriendRequest,
   HomeFeedResponse,
   IndustryFilter,
@@ -11,13 +12,18 @@ import type {
   ModerationReport,
   NotificationItem,
   Playlist,
+  PlaylistCollaborator,
   RecommendationResult,
+  SongOfTheDayRecord,
   Track,
   TrackLyrics,
+  TransliteratedLyricLine,
+  UserFeedbackEntry,
   UserPreferences,
   UserProfile,
   YouTubeQuotaStatusSummary,
 } from '../types/aurix';
+import type { ListeningStatsSummary, StatsTimeframe } from '../utils/listeningStats';
 import {
   clearEmbeddedSessionToken,
   isRunningInIframe,
@@ -222,6 +228,7 @@ export interface FriendSummary {
   id: string;
   username: string;
   displayName: string;
+  avatarId?: string | null;
   avatarUrl: string;
   isOnline: boolean;
   currentTrackId?: string | null;
@@ -503,6 +510,49 @@ export const aurixApi = {
     );
   },
 
+  fetchTrackPreview(trackId: string) {
+    return request<{ track: Track }>(`/api/tracks/${encodeURIComponent(trackId)}/preview`);
+  },
+
+  fetchTrackCredits(
+    track: Pick<Track, 'id' | 'title' | 'artistName' | 'albumTitle'>,
+    signal?: AbortSignal
+  ) {
+    const params = new URLSearchParams();
+    if (track.title) params.set('title', track.title);
+    if (track.artistName) params.set('artist', track.artistName);
+    if (track.albumTitle) params.set('album', track.albumTitle);
+    const qs = params.toString();
+    return request<{
+      credits: {
+        trackId: string;
+        title: string;
+        artist: string;
+        album: string;
+        releaseYear: string;
+        label: string;
+        genre: string;
+        durationSeconds: number;
+      };
+    }>(`/api/tracks/${encodeURIComponent(track.id)}/credits${qs ? `?${qs}` : ''}`, { signal });
+  },
+
+  createSongStation(
+    track: Pick<Track, 'id' | 'title' | 'artistName' | 'albumTitle' | 'genre' | 'industry'>
+  ) {
+    return request<{ tracks: Track[] }>('/api/tracks/station', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: track.id,
+        title: track.title,
+        artistName: track.artistName,
+        albumTitle: track.albumTitle,
+        genre: track.genre,
+        industry: track.industry,
+      }),
+    });
+  },
+
   fetchHomeFeed(
     params: {
       industry?: IndustryFilter;
@@ -674,6 +724,7 @@ export const aurixApi = {
         id: string;
         username: string;
         displayName: string;
+        avatarId?: string | null;
         avatarUrl: string;
         isOnline: boolean;
         allowFriendRequests: string;
@@ -829,4 +880,260 @@ export const aurixApi = {
       method: 'POST',
     });
   },
+
+  createShareLink(
+    track: Pick<
+      Track,
+      'id' | 'youtubeVideoId' | 'title' | 'artistName' | 'albumTitle' | 'coverUrl' | 'durationSeconds' | 'genre' | 'industry'
+    >,
+    signal?: AbortSignal
+  ) {
+    return request<{
+      link: {
+        code: string;
+        trackId: string;
+        youtubeVideoId: string | null;
+        title: string;
+        artistName: string;
+        albumTitle: string | null;
+        coverUrl: string | null;
+        durationSeconds: number;
+        genre: string | null;
+        industry: Track['industry'] | null;
+        createdAt: string;
+        openCount: number;
+      };
+      shortUrl: string;
+      reused: boolean;
+    }>('/api/share-links', {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({
+        trackId: track.id,
+        youtubeVideoId: track.youtubeVideoId ?? null,
+        title: track.title,
+        artistName: track.artistName,
+        albumTitle: track.albumTitle ?? null,
+        coverUrl: track.coverUrl ?? null,
+        durationSeconds: Math.max(45, Math.min(2400, Math.round(track.durationSeconds || 210))),
+        genre: track.genre ?? null,
+        industry: track.industry ?? null,
+      }),
+    });
+  },
+
+  resolveShareLink(code: string, options: { preview?: boolean; signal?: AbortSignal } = {}) {
+    const suffix = options.preview ? '?preview=1' : '';
+    return request<{
+      link: {
+        code: string;
+        trackId: string;
+        youtubeVideoId: string | null;
+        title: string;
+        artistName: string;
+        albumTitle: string | null;
+        coverUrl: string | null;
+        durationSeconds: number;
+        genre: string | null;
+        industry: Track['industry'] | null;
+        createdAt: string;
+        openCount: number;
+      };
+      track: Track;
+      shortUrl: string;
+    }>(`/api/share-links/${encodeURIComponent(code)}${suffix}`, { signal: options.signal });
+  },
+
+  fetchMySharedSongs(signal?: AbortSignal) {
+    return request<{
+      links: Array<{
+        code: string;
+        trackId: string;
+        youtubeVideoId: string | null;
+        title: string;
+        artistName: string;
+        albumTitle: string | null;
+        coverUrl: string | null;
+        durationSeconds: number;
+        genre: string | null;
+        industry: Track['industry'] | null;
+        createdAt: string;
+        openCount: number;
+        shortUrl: string;
+      }>;
+    }>('/api/share-links/mine', { signal });
+  },
+
+  // Friends Activity & Management
+  fetchFriendsActivity(signal?: AbortSignal) {
+    return request<{ items: FriendActivityItem[]; serverTimeMs: number }>('/api/friends/activity', {
+      cache: 'no-store',
+      signal,
+    });
+  },
+
+  updatePresence(payload: {
+    trackId?: string | null;
+    isPlaying: boolean;
+    trackSnapshot?: Pick<
+      Track,
+      'id' | 'title' | 'artistName' | 'albumTitle' | 'coverUrl' | 'durationSeconds' | 'youtubeVideoId' | 'audioUrl'
+    > | null;
+  }) {
+    return request<{ ok: boolean }>('/api/friends/presence', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  removeFriend(friendId: string) {
+    return request<{ ok: boolean }>(`/api/friends/${encodeURIComponent(friendId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Collaborative Playlists
+  invitePlaylistCollaborator(
+    playlistId: string,
+    payload: { username?: string; userId?: string }
+  ) {
+    return request<{ playlist: Playlist; collaborator: PlaylistCollaborator }>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/collaborators`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  removePlaylistCollaborator(playlistId: string, userId: string) {
+    return request<{ playlist: Playlist }>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/collaborators/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  createPlaylistInviteLink(playlistId: string, rotate = false) {
+    return request<{ inviteCode: string; inviteUrl: string; playlist: Playlist }>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/invite-link`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ rotate }),
+      }
+    );
+  },
+
+  revokePlaylistInviteLink(playlistId: string) {
+    return request<{ ok: boolean; playlist: Playlist }>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/invite-link`,
+      { method: 'DELETE' }
+    );
+  },
+
+  previewPlaylistInvite(code: string) {
+    return request<{
+      preview: {
+        id: string;
+        title: string;
+        description: string;
+        ownerName: string;
+        trackCount: number;
+        collaboratorCount: number;
+        coverUrl: string;
+      };
+      alreadyMember: boolean;
+    }>(`/api/playlists/invite/${encodeURIComponent(code)}`);
+  },
+
+  joinPlaylistByCode(code: string) {
+    return request<{ playlist: Playlist; joined: boolean }>(
+      `/api/playlists/join/${encodeURIComponent(code)}`,
+      { method: 'POST' }
+    );
+  },
+
+  updatePlaylistTracks(playlistId: string, trackIds: string[], baseRevision?: number) {
+    return request<{ playlist: Playlist; conflictMerged: boolean }>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/tracks`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ trackIds, baseRevision }),
+      }
+    );
+  },
+
+  // Wrapped Listening Stats
+  fetchWrappedStats(timeframe: StatsTimeframe = 'week', signal?: AbortSignal) {
+    return request<{ stats: ListeningStatsSummary }>(
+      `/api/stats/wrapped?timeframe=${encodeURIComponent(timeframe)}`,
+      { cache: 'no-store', signal }
+    );
+  },
+
+  // Lyrics Transliteration (English letters)
+  transliterateLyrics(
+    trackId: string,
+    payload: {
+      title?: string;
+      artist?: string;
+      lines?: Array<{ timeSeconds: number; text: string }>;
+      preferAi?: boolean;
+    } = {}
+  ) {
+    return request<{
+      available: boolean;
+      fromCache: boolean;
+      source?: 'rules' | 'gemini' | 'passthrough';
+      sourceScript?: string;
+      lines?: TransliteratedLyricLine[];
+      message?: string;
+    }>(`/api/lyrics/${encodeURIComponent(trackId)}/transliterate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Web Push Notifications
+  fetchVapidPublicKey() {
+    return request<{ configured: boolean; publicKey: string | null }>('/api/push/vapid-public-key');
+  },
+
+  subscribePush(payload: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    deviceLabel?: string;
+  }) {
+    return request<{ ok: boolean; id: string }>('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  unsubscribePush(endpoint?: string) {
+    return request<{ ok: boolean }>('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify(endpoint ? { endpoint } : {}),
+    });
+  },
+
+  // Song of the Day
+  fetchSongOfTheDay(signal?: AbortSignal) {
+    return request<{ songOfTheDay: SongOfTheDayRecord | null; fromCache?: boolean }>(
+      '/api/song-of-the-day',
+      { signal }
+    );
+  },
+
+  // User Feedback
+  submitFeedback(payload: {
+    category: 'bug' | 'feature' | 'general';
+    message: string;
+    rating?: number | null;
+  }) {
+    return request<{ ok: boolean; feedback: UserFeedbackEntry }>('/api/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };
+

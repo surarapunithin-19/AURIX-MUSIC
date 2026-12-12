@@ -188,28 +188,129 @@
   .liquid-glass-elevated,
   .liquid-glass-sheet {
     position: relative;
-    background-color: rgba(22, 22, 27, 0.96);
+    background-color: rgba(28, 28, 30, 0.94);
     background-image: linear-gradient(
-      152deg,
-      rgba(255, 255, 255, 0.15) 0%,
-      rgba(255, 255, 255, 0.045) 42%,
-      rgba(255, 255, 255, 0.015) 100%
+      180deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.04) 28%,
+      rgba(255, 255, 255, 0.01) 100%
     );
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.22);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      inset 0 1px 0 rgba(255, 255, 255, 0.35),
       inset 0 -1px 0 rgba(255, 255, 255, 0.07),
-      0 26px 60px -14px rgba(0, 0, 0, 0.84);
+      0 28px 70px -12px rgba(0, 0, 0, 0.72),
+      0 10px 26px -10px rgba(0, 0, 0, 0.45);
     transform: translateZ(0);
   }
 
-  @supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
+  @supports (backdrop-filter: blur(36px)) or (-webkit-backdrop-filter: blur(36px)) {
     .liquid-glass-elevated,
     .liquid-glass-sheet {
-      background-color: rgba(22, 22, 27, 0.62);
-      backdrop-filter: blur(30px) saturate(1.65);
-      -webkit-backdrop-filter: blur(30px) saturate(1.65);
+      background-color: rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(36px) saturate(1.8) brightness(1.05);
+      -webkit-backdrop-filter: blur(36px) saturate(1.8) brightness(1.05);
     }
+  }
+
+  /* iOS 26 transparent Liquid Glass sheet (Song Options, Share Song, Share Lyrics, Credits) */
+  .liquid-glass-menu-backdrop {
+    background-color: rgba(4, 4, 8, 0.42);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+
+  .liquid-glass-menu-sheet {
+    position: relative;
+    border-top-left-radius: 28px;
+    border-top-right-radius: 28px;
+    background-color: rgba(28, 28, 30, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.35),
+      0 32px 80px -12px rgba(0, 0, 0, 0.78),
+      0 12px 30px -10px rgba(0, 0, 0, 0.5);
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
+    max-height: min(90dvh, calc(100dvh - env(safe-area-inset-top, 0px) - 16px));
+    padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+    transform: translateZ(0);
+    will-change: transform, opacity;
+  }
+
+  @supports (backdrop-filter: blur(36px)) or (-webkit-backdrop-filter: blur(36px)) {
+    .liquid-glass-menu-sheet {
+      background-color: rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(36px) saturate(1.8) brightness(1.05);
+      -webkit-backdrop-filter: blur(36px) saturate(1.8) brightness(1.05);
+    }
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .liquid-glass-menu-sheet,
+    .liquid-glass-sheet,
+    .liquid-glass-elevated {
+      background-color: rgba(28, 28, 30, 0.94) !important;
+      background-image: none !important;
+    }
+  }
+
+  /* 48px touch row inside glass sheet: NO nested backdrop-filter (keeps <=2 blur layers),
+     reveals lighter rgba(255,255,255,0.12) glass pill on press/hover */
+  .liquid-glass-row {
+    min-height: 48px;
+    border-radius: 16px;
+    transition:
+      background-color 140ms var(--aurix-ease-fluid),
+      transform 140ms var(--aurix-ease-fluid),
+      opacity 140ms var(--aurix-ease-fluid);
+  }
+  .liquid-glass-row:hover,
+  .liquid-glass-row:focus-visible {
+    background-color: rgba(255, 255, 255, 0.09);
+  }
+  .liquid-glass-row:active,
+  .liquid-glass-row[data-pressed='true'] {
+    background-color: rgba(255, 255, 255, 0.12);
+    transform: scale(0.985);
+  }
+
+  /* Neutral glass circle shortcut inside Share Song sheet (no nested backdrop-filter) */
+  .liquid-glass-circle {
+    background-color: rgba(255, 255, 255, 0.12);
+    background-image: linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.18) 0%,
+      rgba(255, 255, 255, 0.04) 100%
+    );
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.3),
+      0 8px 18px -10px rgba(0, 0, 0, 0.55);
+    transition:
+      background-color 150ms var(--aurix-ease-fluid),
+      transform 150ms var(--aurix-ease-fluid),
+      border-color 150ms var(--aurix-ease-fluid);
+  }
+  .liquid-glass-circle:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.32);
+  }
+  .liquid-glass-circle:active {
+    background-color: rgba(255, 255, 255, 0.22);
+    transform: scale(0.94);
+  }
+
+  /* Checkerboard grid behind transparent Sticker preview */
+  .aurix-checkerboard {
+    background-color: #202026;
+    background-image:
+      linear-gradient(45deg, rgba(255, 255, 255, 0.1) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(255, 255, 255, 0.1) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.1) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.1) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   }
 
   .liquid-glass-pill {
@@ -361,10 +462,18 @@
 [data-reduce-effects='true'] .liquid-glass-floating,
 [data-reduce-effects='true'] .liquid-glass-elevated,
 [data-reduce-effects='true'] .liquid-glass-sheet,
+[data-reduce-effects='true'] .liquid-glass-menu-sheet,
 [data-reduce-effects='true'] .aurix-glass-everywhere :is(section, div, form, button, input, textarea, select).bg-\[\#111111\] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  background-color: #141418 !important;
+  background-color: rgba(28, 28, 30, 0.94) !important;
+  background-image: none !important;
+}
+
+[data-reduce-effects='true'] .liquid-glass-menu-backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: rgba(0, 0, 0, 0.72) !important;
 }
 
 [data-reduce-effects='true'] .aurix-eq-bar,
@@ -377,6 +486,7 @@
 [data-reduce-effects='true'] *,
 [data-reduce-effects='true'] *::before,
 [data-reduce-effects='true'] *::after {
+  animation-duration: 0.01ms !important;
   transition-duration: 0.01ms !important;
 }
 

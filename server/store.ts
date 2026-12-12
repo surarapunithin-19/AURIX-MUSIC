@@ -12,11 +12,18 @@ import type {
   ModerationReport,
   NotificationItem,
   Playlist,
+  PushDeliveryLogEntry,
+  SongOfTheDayRecord,
+  StoredPushSubscription,
   Track,
   TrackLyrics,
+  TransliterationCacheRecord,
+  UserFeedbackEntry,
   UserPreferences,
   UserProfile,
 } from '../src/types/aurix.ts';
+import type { LivePresenceRecord } from './socialAndCollab.ts';
+import type { TransliterationPersistence } from './transliteration.ts';
 import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
 import { normalizeSongCacheKey } from '../src/utils/audioMatching.ts';
 import {
@@ -32,20 +39,36 @@ import { hashPasswordBcrypt, verifyPasswordHash } from './authSecurity.ts';
 import { resolveServerMode } from './security.ts';
 import {
   deleteUserFromSupabase,
+  incrementShareLinkOpenCountInSupabase,
   isSupabaseConfigured,
   loadAppStateFromSupabase,
   loadSearchQueryCacheFromSupabase,
+  loadShareLinkByCodeFromSupabase,
+  loadShareLinkBySongKeyFromSupabase,
   loadSingleTrackVideoCacheFromSupabase,
   loadTrackVideoCacheFromSupabase,
+  loadTransliterationFromSupabase,
   loadUserByIdFromSupabase,
+  loadUserShareLinksFromSupabase,
   loadUsersFromSupabase,
   loadYouTubeDailyQuotaFromSupabase,
   saveAppStateToSupabase,
+  upsertFriendActivityToSupabase,
+  upsertPushSubscriptionToSupabase,
+  deletePushSubscriptionFromSupabase,
   upsertSearchQueryCacheToSupabase,
+  upsertShareLinkToSupabase,
+  upsertSongOfTheDayToSupabase,
   upsertTrackVideoCacheToSupabase,
+  upsertTransliterationToSupabase,
+  upsertUserFeedbackToSupabase,
   upsertUserToSupabase,
   upsertYouTubeDailyQuotaToSupabase,
 } from './supabaseSync.ts';
+import type {
+  ShareLinkPersistenceAdapter,
+  StoredSongShareLink,
+} from './shareLinks.ts';
 import {
   getYouTubeQuotaDateKey,
   sharedSearchCache,
@@ -122,6 +145,13 @@ export interface DatabaseSchema {
   matchedVideoCache: Record<string, Track>;
   searchQueryCache: Record<string, PersistedSearchCacheEntry>;
   youtubeDailyQuota: PersistedYouTubeQuotaState | null;
+  songShareLinks?: Record<string, StoredSongShareLink>;
+  livePresence?: Record<string, LivePresenceRecord>;
+  lyricTransliterations?: Record<string, TransliterationCacheRecord>;
+  pushSubscriptions?: StoredPushSubscription[];
+  pushDeliveryLog?: PushDeliveryLogEntry[];
+  songOfTheDayHistory?: SongOfTheDayRecord[];
+  userFeedback?: UserFeedbackEntry[];
 }
 
 let activeDataDir = process.env.AURIX_DATA_DIR
@@ -173,13 +203,21 @@ export function verifySecret(password: string, stored: string): boolean {
 export function defaultPreferences(): UserPreferences {
   return {
     showListeningActivity: 'friends',
+    privateSession: false,
+    keepScreenOn: false,
     allowFriendRequests: 'everyone',
     allowJamInvites: 'friends',
     publicPlaylistsDefault: true,
     appearOnline: true,
+    pushEnabled: false,
     notifyFriendRequests: true,
     notifyJamInvites: true,
+    notifyJamStarted: true,
+    notifyPlaylistInvite: true,
     notifyArtistReleases: true,
+    quietHoursEnabled: false,
+    quietHoursStart: '23:00',
+    quietHoursEnd: '07:00',
   };
 }
 
@@ -205,6 +243,13 @@ export function createEmptyDatabase(): DatabaseSchema {
     matchedVideoCache: {},
     searchQueryCache: {},
     youtubeDailyQuota: null,
+    songShareLinks: {},
+    livePresence: {},
+    lyricTransliterations: {},
+    pushSubscriptions: [],
+    pushDeliveryLog: [],
+    songOfTheDayHistory: [],
+    userFeedback: [],
   };
 }
 
@@ -507,6 +552,13 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
       matchedVideoCache,
       searchQueryCache: schema.searchQueryCache ?? {},
       youtubeDailyQuota: schema.youtubeDailyQuota ?? null,
+      songShareLinks: schema.songShareLinks ?? {},
+      livePresence: schema.livePresence ?? {},
+      lyricTransliterations: schema.lyricTransliterations ?? {},
+      pushSubscriptions: Array.isArray(schema.pushSubscriptions) ? schema.pushSubscriptions : [],
+      pushDeliveryLog: Array.isArray(schema.pushDeliveryLog) ? schema.pushDeliveryLog : [],
+      songOfTheDayHistory: Array.isArray(schema.songOfTheDayHistory) ? schema.songOfTheDayHistory : [],
+      userFeedback: Array.isArray(schema.userFeedback) ? schema.userFeedback : [],
     },
     changed,
   };
@@ -922,6 +974,206 @@ class AurixDatabase {
     this.data.notifications.unshift(item);
     this.save();
     return item;
+  }
+
+  public getShareLinkPersistenceAdapter(): ShareLinkPersistenceAdapter {
+    const ensureMap = (): Record<string, StoredSongShareLink> => {
+      if (!this.data.songShareLinks || typeof this.data.songShareLinks !== 'object') {
+        this.data.songShareLinks = {};
+      }
+      return this.data.songShareLinks;
+    };
+
+    return {
+      findByCode: async (code: string): Promise<StoredSongShareLink | null> => {
+        if (isSupabaseConfigured()) {
+          const remote = await loadShareLinkByCodeFromSupabase(code);
+          if (remote) {
+            ensureMap()[remote.code] = remote;
+            return remote;
+          }
+        }
+        return ensureMap()[code] ?? null;
+      },
+      findBySongKey: async (songKey: string): Promise<StoredSongShareLink | null> => {
+        if (isSupabaseConfigured()) {
+          const remote = await loadShareLinkBySongKeyFromSupabase(songKey);
+          if (remote) {
+            ensureMap()[remote.code] = remote;
+            return remote;
+          }
+        }
+        const local = Object.values(ensureMap()).find((item) => item.songKey === songKey);
+        return local ?? null;
+      },
+      save: async (record: StoredSongShareLink): Promise<void> => {
+        ensureMap()[record.code] = record;
+        if (isSupabaseConfigured()) {
+          await upsertShareLinkToSupabase(record);
+        }
+        this.save();
+      },
+      incrementOpenCount: async (code: string): Promise<number | null> => {
+        if (isSupabaseConfigured()) {
+          const next = await incrementShareLinkOpenCountInSupabase(code);
+          if (typeof next === 'number') {
+            const existing = ensureMap()[code];
+            if (existing) {
+              existing.openCount = next;
+            }
+            return next;
+          }
+        }
+        const local = ensureMap()[code];
+        if (!local) return null;
+        local.openCount = Math.max(0, Math.floor(Number(local.openCount) || 0)) + 1;
+        this.save();
+        return local.openCount;
+      },
+      listByCreator: async (userId: string): Promise<StoredSongShareLink[]> => {
+        if (isSupabaseConfigured()) {
+          const remote = await loadUserShareLinksFromSupabase(userId);
+          if (Array.isArray(remote)) {
+            for (const r of remote) {
+              ensureMap()[r.code] = r;
+            }
+            return remote;
+          }
+        }
+        return Object.values(ensureMap())
+          .filter((item) => item.createdBy === userId)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+          .slice(0, 50);
+      },
+    };
+  }
+
+  public getTransliterationPersistence(): TransliterationPersistence {
+    const ensureMap = (): Record<string, TransliterationCacheRecord> => {
+      if (!this.data.lyricTransliterations || typeof this.data.lyricTransliterations !== 'object') {
+        this.data.lyricTransliterations = {};
+      }
+      return this.data.lyricTransliterations;
+    };
+
+    return {
+      getCached: async (trackId: string) => {
+        const local = ensureMap()[trackId];
+        if (local) return local;
+        if (isSupabaseConfigured()) {
+          const remote = await loadTransliterationFromSupabase(trackId);
+          if (remote) {
+            ensureMap()[trackId] = remote;
+            return remote;
+          }
+        }
+        return null;
+      },
+      saveCached: async (record: TransliterationCacheRecord) => {
+        ensureMap()[record.trackId] = record;
+        if (isSupabaseConfigured()) {
+          void upsertTransliterationToSupabase(record).catch(() => {});
+        }
+        this.save();
+      },
+    };
+  }
+
+  public updateUserLivePresence(params: {
+    userId: string;
+    trackId: string | null;
+    trackSnapshot?: Track | null;
+    isPlaying: boolean;
+    jamRoomId?: string | null;
+    jamRoomCode?: string | null;
+  }): void {
+    if (!this.data.livePresence) this.data.livePresence = {};
+    const nowIso = new Date().toISOString();
+    this.data.livePresence[params.userId] = {
+      userId: params.userId,
+      trackId: params.trackId,
+      trackSnapshot: params.trackSnapshot ?? null,
+      isPlaying: params.isPlaying,
+      updatedAt: nowIso,
+    };
+    const user = this.data.users.find((u) => u.id === params.userId);
+    if (user) {
+      if (params.trackId) user.currentTrackId = params.trackId;
+      if (isSupabaseConfigured()) {
+        void upsertFriendActivityToSupabase({
+          userId: params.userId,
+          trackId: params.trackId,
+          trackSnapshot: params.trackSnapshot ?? null,
+          jamRoomId: params.jamRoomId ?? null,
+          jamRoomCode: params.jamRoomCode ?? null,
+          isPlaying: params.isPlaying,
+          shareEnabled: user.preferences.showListeningActivity !== 'nobody',
+          privateSession: Boolean(user.preferences.privateSession),
+          updatedAt: nowIso,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  public upsertPushSubscription(sub: StoredPushSubscription): void {
+    if (!Array.isArray(this.data.pushSubscriptions)) this.data.pushSubscriptions = [];
+    const idx = this.data.pushSubscriptions.findIndex((s) => s.endpoint === sub.endpoint);
+    if (idx >= 0) {
+      this.data.pushSubscriptions[idx] = sub;
+    } else {
+      this.data.pushSubscriptions.push(sub);
+    }
+    if (isSupabaseConfigured()) {
+      void upsertPushSubscriptionToSupabase(sub).catch(() => {});
+    }
+    this.save();
+  }
+
+  public removePushSubscription(endpoint: string, userId?: string): void {
+    if (!Array.isArray(this.data.pushSubscriptions)) return;
+    this.data.pushSubscriptions = this.data.pushSubscriptions.filter((s) => {
+      if (s.endpoint !== endpoint) return true;
+      if (userId && s.userId !== userId) return true;
+      return false;
+    });
+    if (isSupabaseConfigured()) {
+      void deletePushSubscriptionFromSupabase(endpoint).catch(() => {});
+    }
+    this.save();
+  }
+
+  public recordPushDelivery(entry: PushDeliveryLogEntry): void {
+    if (!Array.isArray(this.data.pushDeliveryLog)) this.data.pushDeliveryLog = [];
+    this.data.pushDeliveryLog.unshift(entry);
+    if (this.data.pushDeliveryLog.length > 500) {
+      this.data.pushDeliveryLog.length = 500;
+    }
+    this.save();
+  }
+
+  public saveSongOfTheDay(record: SongOfTheDayRecord): void {
+    if (!Array.isArray(this.data.songOfTheDayHistory)) this.data.songOfTheDayHistory = [];
+    const filtered = this.data.songOfTheDayHistory.filter(
+      (r) => !(r.userId === record.userId && r.dateKey === record.dateKey)
+    );
+    filtered.unshift(record);
+    this.data.songOfTheDayHistory = filtered.slice(0, 600);
+    if (isSupabaseConfigured()) {
+      void upsertSongOfTheDayToSupabase(record).catch(() => {});
+    }
+    this.save();
+  }
+
+  public saveUserFeedback(entry: UserFeedbackEntry): void {
+    if (!Array.isArray(this.data.userFeedback)) this.data.userFeedback = [];
+    this.data.userFeedback.unshift(entry);
+    if (this.data.userFeedback.length > 300) {
+      this.data.userFeedback.length = 300;
+    }
+    if (isSupabaseConfigured()) {
+      void upsertUserFeedbackToSupabase(entry).catch(() => {});
+    }
+    this.save();
   }
 }
 

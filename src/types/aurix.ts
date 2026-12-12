@@ -5,13 +5,21 @@ export type IndustryFilter = 'all' | FilmIndustry;
 
 export interface UserPreferences {
   showListeningActivity: 'everyone' | 'friends' | 'nobody';
+  privateSession?: boolean;
+  keepScreenOn?: boolean;
   allowFriendRequests: 'everyone' | 'nobody';
   allowJamInvites: 'everyone' | 'friends' | 'nobody';
   publicPlaylistsDefault: boolean;
   appearOnline: boolean;
+  pushEnabled?: boolean;
   notifyFriendRequests: boolean;
   notifyJamInvites: boolean;
+  notifyJamStarted?: boolean;
+  notifyPlaylistInvite?: boolean;
   notifyArtistReleases: boolean;
+  quietHoursEnabled?: boolean;
+  quietHoursStart?: string; // HH:MM (24h, e.g. "23:00")
+  quietHoursEnd?: string;   // HH:MM (24h, e.g. "07:00")
 }
 
 export interface UserProfile {
@@ -116,6 +124,25 @@ export interface TrackLyrics {
   lines: LyricLine[];
 }
 
+export interface PlaylistCollaborator {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  avatarId?: string | null;
+  role: 'owner' | 'collaborator';
+  joinedAt: string;
+}
+
+export interface PlaylistTrackAttribution {
+  trackId: string;
+  addedByUserId: string;
+  addedByName: string;
+  addedByAvatarUrl: string;
+  addedByAvatarId?: string | null;
+  addedAt: string;
+}
+
 export interface Playlist {
   id: string;
   ownerId: string;
@@ -127,6 +154,10 @@ export interface Playlist {
   isCollaborative: boolean;
   likeCount: number;
   trackIds: string[];
+  collaborators?: PlaylistCollaborator[];
+  trackAttribution?: Record<string, PlaylistTrackAttribution>;
+  inviteCode?: string | null;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -304,6 +335,7 @@ export type NavSection =
   | 'playlists'
   | 'artists'
   | 'discover-ai'
+  | 'friends'
   | 'jam'
   | 'profile'
   | 'settings'
@@ -362,5 +394,77 @@ export interface HomeFeedResponse {
   quotaLimited?: boolean;
   notice?: string | null;
 }
+
+export interface FriendActivityItem {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  avatarId?: string | null;
+  isOnline: boolean;
+  isListeningNow: boolean;
+  updatedAt: string;
+  timeAgoLabel: string;
+  track: Track | null;
+  jamRoom?: {
+    roomId: string;
+    roomCode: string;
+    roomName: string;
+  } | null;
+}
+
+export type LyricsDisplayMode = 'original' | 'latin' | 'both';
+
+export interface TransliteratedLyricLine {
+  timeSeconds: number;
+  original: string;
+  latin: string;
+}
+
+export interface TransliterationCacheRecord {
+  trackId: string;
+  sourceScript: 'telugu' | 'hindi' | 'tamil' | 'kannada' | 'latin' | 'other';
+  provider: 'rule' | 'gemini';
+  lines: TransliteratedLyricLine[];
+  createdAt: string;
+}
+
+export interface SongOfTheDayRecord {
+  userId: string;
+  dateKey: string;
+  trackId: string;
+  track: Track;
+  source: 'friends' | 'taste' | 'trending';
+  reason: string;
+  createdAt: string;
+}
+
+export interface StoredPushSubscription {
+  id: string;
+  userId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  deviceLabel: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PushDeliveryLogEntry {
+  id: string;
+  userId: string;
+  category: 'jam_started' | 'jam_invite' | 'playlist_invite' | 'friend_request';
+  sentAt: string;
+}
+
+export interface UserFeedbackEntry {
+  id: string;
+  userId: string | null;
+  category: 'bug' | 'feature' | 'playback' | 'general';
+  message: string;
+  rating: number | null;
+  createdAt: string;
+}
+
 
 

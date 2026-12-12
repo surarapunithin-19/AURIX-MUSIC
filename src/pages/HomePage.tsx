@@ -29,6 +29,8 @@ import {
   TASTE_ARTIST_OPTIONS,
 } from '../utils/tasteEngine';
 import { Artwork } from '../components/common/Artwork';
+import { FriendsActivitySection } from '../components/home/FriendsActivitySection';
+import { SongOfTheDayCard } from '../components/home/SongOfTheDayCard';
 import { NotInterestedSheet } from '../components/music/NotInterestedSheet';
 import { TrackRow } from '../components/music/TrackRow';
 
@@ -256,6 +258,14 @@ export const HomePage: React.FC = () => {
           </button>
         </div>
       </section>
+
+      {/* Song of the Day */}
+      <SongOfTheDayCard />
+
+      {/* Live Friends Activity (signed-in listeners) */}
+      {user && (
+        <FriendsActivitySection compact onSeeAll={() => setNav('friends')} />
+      )}
 
       {/* Taste Onboarding Picker (Artists only, shown when user has no history & hasn't completed/skipped) */}
       {showTasteOnboarding && (

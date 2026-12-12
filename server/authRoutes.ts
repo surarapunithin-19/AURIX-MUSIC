@@ -809,6 +809,12 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       if (p.showListeningActivity === 'everyone' || p.showListeningActivity === 'friends' || p.showListeningActivity === 'nobody') {
         user.preferences.showListeningActivity = p.showListeningActivity;
       }
+      if (typeof p.privateSession === 'boolean') {
+        user.preferences.privateSession = p.privateSession;
+      }
+      if (typeof p.keepScreenOn === 'boolean') {
+        user.preferences.keepScreenOn = p.keepScreenOn;
+      }
       if (p.allowFriendRequests === 'everyone' || p.allowFriendRequests === 'nobody') {
         user.preferences.allowFriendRequests = p.allowFriendRequests;
       }
@@ -821,14 +827,33 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       if (typeof p.appearOnline === 'boolean') {
         user.preferences.appearOnline = p.appearOnline;
       }
+      if (typeof p.pushEnabled === 'boolean') {
+        user.preferences.pushEnabled = p.pushEnabled;
+      }
       if (typeof p.notifyFriendRequests === 'boolean') {
         user.preferences.notifyFriendRequests = p.notifyFriendRequests;
       }
       if (typeof p.notifyJamInvites === 'boolean') {
         user.preferences.notifyJamInvites = p.notifyJamInvites;
       }
+      if (typeof p.notifyJamStarted === 'boolean') {
+        user.preferences.notifyJamStarted = p.notifyJamStarted;
+      }
+      if (typeof p.notifyPlaylistInvite === 'boolean') {
+        user.preferences.notifyPlaylistInvite = p.notifyPlaylistInvite;
+      }
       if (typeof p.notifyArtistReleases === 'boolean') {
         user.preferences.notifyArtistReleases = p.notifyArtistReleases;
+      }
+      if (typeof p.quietHoursEnabled === 'boolean') {
+        user.preferences.quietHoursEnabled = p.quietHoursEnabled;
+      }
+      const hhmmRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (typeof p.quietHoursStart === 'string' && hhmmRegex.test(p.quietHoursStart.trim())) {
+        user.preferences.quietHoursStart = p.quietHoursStart.trim();
+      }
+      if (typeof p.quietHoursEnd === 'string' && hhmmRegex.test(p.quietHoursEnd.trim())) {
+        user.preferences.quietHoursEnd = p.quietHoursEnd.trim();
       }
     }
 

@@ -16,6 +16,10 @@ const PWA_MANIFEST = {
   display: 'standalone' as const,
   start_url: '/',
   scope: '/',
+  handle_links: 'preferred' as const,
+  launch_handler: {
+    client_mode: 'navigate-existing' as const,
+  },
   icons: [
     {
       src: '/pwa-192x192.png',
@@ -127,12 +131,28 @@ export default defineConfig(() => {
         ],
         manifest: PWA_MANIFEST,
         workbox: {
+          importScripts: ['/sw-push.js'],
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
-          navigateFallbackDenylist: [/^\/api(\/|$)/, /^\/ws(\/|$)/, /^\/audio\//],
+          navigateFallbackDenylist: [
+            /^\/api(\/|$)/,
+            /^\/s(\/|$)/,
+            /^\/j(\/|$)/,
+            /^\/p(\/|$)/,
+            /^\/ws(\/|$)/,
+            /^\/audio\//,
+          ],
           runtimeCaching: [
+            {
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/s/') ||
+                url.pathname === '/s' ||
+                url.pathname.startsWith('/j/') ||
+                url.pathname.startsWith('/p/'),
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: ({ url }) =>
                 url.pathname.startsWith('/api/') || url.pathname === '/api',

@@ -27,6 +27,11 @@
     "dist",
     "dist-server",
     "tests",
-    "scripts"
+    "scripts",
+    "src/utils/liquidGlass.ts",
+    "src/utils/shareCardCanvas.ts",
+    "src/utils/songShareLink.ts",
+    "src/utils/statsShareCardCanvas.ts",
+    "src/utils/wakeLock.ts"
   ]
 }

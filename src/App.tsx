@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
-import { Bell, ExternalLink, Settings, User, WifiOff, X } from 'lucide-react';
+import { Bell, ExternalLink, Settings, Sparkles, User, Users, WifiOff, X } from 'lucide-react';
 import { AurixLogo } from './components/common/AurixLogo';
 import { AuthModal } from './components/common/AuthModal';
 import { UserAvatar } from './components/common/UserAvatar';
@@ -12,12 +12,32 @@ import { NowPlayingOverlay } from './components/player/NowPlayingOverlay';
 import { PersistentPlayerBar } from './components/player/PersistentPlayerBar';
 import { QueueDrawer } from './components/player/QueueDrawer';
 import { SleepTimerSheet } from './components/player/SleepTimerSheet';
+import { SongLinkPage } from './components/music/SongLinkPage';
+import { SongSheetsHost, TrackDeepLinkModal } from './components/music/TrackSubSheets';
+import { PlaylistInviteModal } from './components/playlists/PlaylistInviteModal';
+import type { NavSection, Track } from './types/aurix';
+import {
+  clearPendingJamCode,
+  clearPendingPlaylistInviteCode,
+  getPendingJamCode,
+  getPendingPlaylistInviteCode,
+  parseSocialDeepLinkPath,
+  savePendingJamCode,
+  savePendingPlaylistInviteCode,
+} from './utils/deepLinkRoutes';
+import {
+  getPendingShareCode,
+  parseSongSharePath,
+  type ParsedSharePath,
+} from './utils/songShareLink';
+import { screenWakeLock } from './utils/wakeLock';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { AccountPages } from './pages/AccountPages';
 import { AdminPage } from './pages/AdminPage';
 import { ArtistsPage } from './pages/ArtistsPage';
 import { DiscoverAIPage } from './pages/DiscoverAIPage';
+import { FriendsPage } from './pages/FriendsPage';
 import { HomePage } from './pages/HomePage';
 import { JamPage } from './pages/JamPage';
 import { LibraryPlaylistsPage } from './pages/LibraryPlaylistsPage';
@@ -25,8 +45,11 @@ import { SearchExplorePage } from './pages/SearchExplorePage';
 import { aurixApi } from './services/api';
 import { audioPlayerService } from './services/audioPlayerService';
 import { jamSyncService } from './services/jamSyncService';
+import { liveSyncService } from './services/liveSyncService';
 import { useAurixStore } from './store/useAurixStore';
 import { isRunningInIframe } from './utils/embeddedSession';
+
+const WHATS_NEW_SEEN_KEY = 'aurix_whats_new_v2_seen';
 
 class AurixErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -73,14 +96,174 @@ const AurixShell: React.FC = () => {
     toasts,
     dismissToast,
     reduceEffects,
+    keepScreenOn,
+    setFriendsActivity,
+    applySyncedPlaylist,
+    pushToast,
   } = useAurixStore();
-  const { currentTrack } = usePlayer();
+  const { currentTrack, isPlaying } = usePlayer();
   const hasTrack = Boolean(currentTrack);
   const ytHostRef = useRef<HTMLDivElement | null>(null);
   const isOnline = useOnlineStatus();
   const [headerCompact, setHeaderCompact] = useState(false);
   const [inIframe] = useState(() => isRunningInIframe());
   const [dismissedIframeNote, setDismissedIframeNote] = useState(false);
+  const [deepLinkTrack, setDeepLinkTrack] = useState<Track | null>(null);
+  const [playlistInviteCode, setPlaylistInviteCode] = useState<string | null>(null);
+  const [showWhatsNew, setShowWhatsNew] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem(WHATS_NEW_SEEN_KEY) !== '1';
+    } catch {
+      return false;
+    }
+  });
+  const [shareRoute, setShareRoute] = useState<ParsedSharePath>(() =>
+    typeof window !== 'undefined'
+      ? parseSongSharePath(window.location.pathname)
+      : { isShareRoute: false, code: null, isValid: false }
+  );
+
+  const dismissWhatsNew = () => {
+    setShowWhatsNew(false);
+    try {
+      window.localStorage.setItem(WHATS_NEW_SEEN_KEY, '1');
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const joinJamCodeIfAuthed = (roomCode: string) => {
+    const latestUser = useAurixStore.getState().user;
+    if (!latestUser) {
+      savePendingJamCode(roomCode);
+      setAuthModalOpen(true);
+      pushToast('Sign in to join this Jam session');
+      return;
+    }
+    aurixApi
+      .findJamRoomByCode(roomCode)
+      .then((res) => {
+        clearPendingJamCode();
+        setNav('jam');
+        jamSyncService.connectToRoom({
+          roomId: res.room.id,
+          userId: latestUser.id,
+          displayName: latestUser.displayName,
+          username: latestUser.username,
+          avatarUrl: latestUser.avatarUrl || '',
+        });
+        pushToast(`Joined "${res.room.name}"`);
+        try {
+          if (window.location.pathname.startsWith('/j/')) {
+            window.history.replaceState({}, '', '/');
+          }
+        } catch {
+          // Ignore
+        }
+      })
+      .catch((err) => {
+        clearPendingJamCode();
+        pushToast(err instanceof Error ? err.message : 'Jam room not found or ended.', 'error');
+      });
+  };
+
+  // Sync /s/<code>, /j/<code>, /p/<code> routes with browser back/forward navigation
+  useEffect(() => {
+    const onPopState = () => {
+      setShareRoute(parseSongSharePath(window.location.pathname));
+      const social = parseSocialDeepLinkPath(window.location.pathname);
+      if (social.kind === 'playlist' && social.code) {
+        setPlaylistInviteCode(social.code);
+      } else if (social.kind === 'jam' && social.code) {
+        joinJamCodeIfAuthed(social.code);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Screen Wake Lock sync while playing
+  useEffect(() => {
+    void screenWakeLock.sync(keepScreenOn && isPlaying);
+  }, [keepScreenOn, isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      void screenWakeLock.release();
+    };
+  }, []);
+
+  // Live WebSocket sync for Friends Activity & Collaborative Playlists
+  useEffect(() => {
+    if (!user?.id) {
+      liveSyncService.disconnect();
+      return;
+    }
+    const unsubActivity = liveSyncService.onFriendsActivity((items) => {
+      setFriendsActivity(items);
+    });
+    const unsubPlaylist = liveSyncService.onPlaylistSync((pl) => {
+      applySyncedPlaylist(pl);
+    });
+    liveSyncService.connect(user.id);
+    return () => {
+      unsubActivity();
+      unsubPlaylist();
+    };
+  }, [user?.id, setFriendsActivity, applySyncedPlaylist]);
+
+  // Publish live listening presence (respects Private Session)
+  useEffect(() => {
+    if (!user?.id) return;
+    if (user.preferences.privateSession) {
+      liveSyncService.publishPresence({ trackId: null, isPlaying: false, track: null });
+      return;
+    }
+    liveSyncService.publishPresence({
+      trackId: currentTrack?.id ?? null,
+      isPlaying,
+      track: currentTrack ?? null,
+    });
+  }, [user?.id, user?.preferences.privateSession, currentTrack?.id, isPlaying]);
+
+  // After sign-in or create-account, resume pending /s/, /j/, or /p/ codes stored in sessionStorage
+  useEffect(() => {
+    if (!user) return;
+    const pendingCode = getPendingShareCode();
+    if (pendingCode) {
+      if (!shareRoute.isShareRoute || shareRoute.code !== pendingCode) {
+        try {
+          window.history.replaceState({}, '', `/s/${pendingCode}`);
+        } catch {
+          // Ignore history restrictions
+        }
+        setShareRoute({ isShareRoute: true, code: pendingCode, isValid: true });
+      }
+      return;
+    }
+
+    const pendingJam = getPendingJamCode();
+    if (pendingJam) {
+      joinJamCodeIfAuthed(pendingJam);
+      return;
+    }
+
+    const pendingPl = getPendingPlaylistInviteCode();
+    if (pendingPl) {
+      setPlaylistInviteCode(pendingPl);
+    }
+  }, [user?.id, shareRoute.isShareRoute, shareRoute.code]);
+
+  const handleExitShareRoute = () => {
+    setShareRoute({ isShareRoute: false, code: null, isValid: false });
+    setNav('home');
+    try {
+      window.history.pushState({}, '', '/');
+    } catch {
+      // Ignore history restrictions
+    }
+  };
 
   // Keep a single tiny YouTube IFrame audio engine mounted at shell level so playback
   // continues across page navigation and Now Playing open/close transitions.
@@ -114,8 +297,40 @@ const AurixShell: React.FC = () => {
 
   useEffect(() => {
     void bootstrap().then(() => {
-      // Support deep-linked Jam Room invitation URLs (?room=AURX-01)
       const params = new URLSearchParams(window.location.search);
+
+      // Handle /?tab=... deep links (e.g. from Web Push notifications)
+      const tabParam = params.get('tab')?.trim().toLowerCase() as NavSection | undefined;
+      const validTabs = new Set<NavSection>([
+        'home',
+        'search',
+        'explore',
+        'library',
+        'playlists',
+        'artists',
+        'discover-ai',
+        'friends',
+        'jam',
+        'profile',
+        'settings',
+        'notifications',
+      ]);
+      if (tabParam && validTabs.has(tabParam)) {
+        setNav(tabParam);
+      }
+
+      // Handle /j/<roomCode> and /p/<code> social deep links
+      const social = parseSocialDeepLinkPath(window.location.pathname);
+      if (social.kind === 'jam' && social.code) {
+        joinJamCodeIfAuthed(social.code);
+      } else if (social.kind === 'playlist' && social.code) {
+        if (!useAurixStore.getState().user) {
+          savePendingPlaylistInviteCode(social.code);
+        }
+        setPlaylistInviteCode(social.code);
+      }
+
+      // Support legacy deep-linked Jam Room invitation URLs (?room=AURX-01)
       const roomCode = params.get('room');
       if (roomCode) {
         aurixApi
@@ -132,6 +347,27 @@ const AurixShell: React.FC = () => {
             });
           })
           .catch(() => {});
+      }
+
+      // Support shared song deep links (/?track=<id>) using only loaded catalog / server preview (0 YouTube Search)
+      const sharedTrackId = params.get('track')?.trim();
+      if (sharedTrackId && /^[a-zA-Z0-9_-]{2,80}$/.test(sharedTrackId)) {
+        const loaded = useAurixStore
+          .getState()
+          .tracks.find((t) => t.id === sharedTrackId);
+        if (loaded) {
+          setDeepLinkTrack(loaded);
+        } else {
+          aurixApi
+            .fetchTrackPreview(sharedTrackId)
+            .then((res) => {
+              if (res.track) {
+                useAurixStore.getState().mergeCatalogTracks([res.track]);
+                setDeepLinkTrack(res.track);
+              }
+            })
+            .catch(() => {});
+        }
       }
     });
   }, []);
@@ -185,6 +421,8 @@ const AurixShell: React.FC = () => {
         return <ArtistsPage />;
       case 'discover-ai':
         return <DiscoverAIPage />;
+      case 'friends':
+        return <FriendsPage />;
       case 'jam':
         return <JamPage />;
       case 'profile':
@@ -206,8 +444,16 @@ const AurixShell: React.FC = () => {
     <MotionConfig reducedMotion={reduceEffects ? 'always' : 'user'}>
       <LayoutGroup>
         <div className="min-h-screen overflow-x-clip aurix-ambient-canvas aurix-glass-everywhere text-[#F5F5F5]">
-          <Sidebar />
-          <DynamicIslandPlayer />
+          {shareRoute.isShareRoute ? (
+            <SongLinkPage
+              code={shareRoute.code}
+              isValidFormat={shareRoute.isValid}
+              onExitToHome={handleExitShareRoute}
+            />
+          ) : (
+            <>
+              <Sidebar />
+              <DynamicIslandPlayer />
 
           {/* Desktop Top-Right Floating Liquid Glass Utility Pills */}
           <div
@@ -290,6 +536,14 @@ const AurixShell: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setNav('friends')}
+                    aria-label="Friends"
+                    className="glass-tap w-9 h-9 rounded-full liquid-glass-pill flex items-center justify-center text-[#E5E5E5] shrink-0"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setNav('settings')}
                     aria-label="Settings"
                     className="glass-tap w-9 h-9 rounded-full liquid-glass-pill flex items-center justify-center text-[#E5E5E5] shrink-0"
@@ -363,6 +617,33 @@ const AurixShell: React.FC = () => {
                 </div>
               )}
 
+              {showWhatsNew && (
+                <div
+                  role="status"
+                  data-testid="whats-new-toast"
+                  className="mb-5 flex items-start justify-between gap-3 px-4 py-3 rounded-[22px] liquid-glass-elevated border border-white/20 text-xs text-[#F0F0F5]"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[#FFB347] shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="font-semibold text-white">What&apos;s new in AURIX</p>
+                      <p className="text-[#C4C4CE] leading-relaxed">
+                        Friends activity, Collaborative playlists, Wrapped stats, English-letter
+                        lyrics, QR Jam invites, and Song of the Day are now live.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={dismissWhatsNew}
+                    aria-label="Dismiss What's new"
+                    className="w-8 h-8 rounded-full flex items-center justify-center text-[#A0A0AA] hover:text-white hover:bg-white/10 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {!isOnline && (
                 <div
                   role="status"
@@ -386,13 +667,45 @@ const AurixShell: React.FC = () => {
               </AnimatePresence>
             </div>
           </main>
+            </>
+          )}
 
-          <PersistentPlayerBar />
-          <MobileFloatingPlayer />
+          {(!shareRoute.isShareRoute || hasTrack) && <PersistentPlayerBar />}
+          {(!shareRoute.isShareRoute || hasTrack) && <MobileFloatingPlayer />}
           <QueueDrawer />
-          <MobileNavBar />
+          {!shareRoute.isShareRoute && <MobileNavBar />}
           <NowPlayingOverlay />
           <SleepTimerSheet />
+          <SongSheetsHost />
+          <TrackDeepLinkModal
+            track={deepLinkTrack}
+            onClose={() => {
+              setDeepLinkTrack(null);
+              try {
+                const nextUrl = new URL(window.location.href);
+                if (nextUrl.searchParams.has('track')) {
+                  nextUrl.searchParams.delete('track');
+                  window.history.replaceState({}, '', nextUrl.toString());
+                }
+              } catch {
+                // Ignore history error
+              }
+            }}
+          />
+          <PlaylistInviteModal
+            code={playlistInviteCode}
+            onClose={() => {
+              setPlaylistInviteCode(null);
+              clearPendingPlaylistInviteCode();
+              try {
+                if (window.location.pathname.startsWith('/p/')) {
+                  window.history.replaceState({}, '', '/');
+                }
+              } catch {
+                // Ignore
+              }
+            }}
+          />
           <AuthModal />
           {hasTrack && (
             <div

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Heart, ListPlus, Loader2, Pause, Play, Radio } from 'lucide-react';
+import { Heart, ListPlus, Loader2, MoreVertical, Pause, Play, Radio } from 'lucide-react';
 import { usePlayer } from '../../context/PlayerContext';
 import { useAurixStore } from '../../store/useAurixStore';
 import type { Track } from '../../types/aurix';
@@ -39,6 +39,7 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
     pushToast,
     mergeCatalogTracks,
     markNotInterested,
+    openSongMenu,
   } = useAurixStore();
 
   const [notInterestedOpen, setNotInterestedOpen] = useState(false);
@@ -252,9 +253,22 @@ export const TrackRow: React.FC<TrackRowProps> = React.memo(({
             </button>
           )}
 
-          <span className="w-11 text-right text-xs font-mono-tabular text-[#666666]">
+          <span className="hidden sm:inline-block w-11 text-right text-xs font-mono-tabular text-[#666666]">
             {formatDuration(track.durationSeconds)}
           </span>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openSongMenu(track);
+            }}
+            aria-label={`More options for ${track.title}`}
+            data-testid="track-row-options-button"
+            className="glass-tap w-11 h-11 sm:w-9 sm:h-9 flex items-center justify-center rounded-full text-[#9E9E9E] hover:text-white hover:bg-white/10 transition-colors shrink-0"
+          >
+            <MoreVertical className="w-4 h-4" />
+          </button>
         </div>
       </div>
 

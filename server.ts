@@ -11,7 +11,20 @@ import {
   explainTasteSuggestionsGemini,
   generateAurixRecommendations,
 } from './server/gemini.ts';
-import { attachJamWebSocketServer, broadcastRoomState } from './server/jamSocket.ts';
+import {
+  attachJamWebSocketServer,
+  broadcastFriendsActivityUpdate,
+  broadcastPlaylistSync,
+  broadcastRoomState,
+} from './server/jamSocket.ts';
+import { registerFeatureRoutes, triggerUserPush } from './server/featureRoutes.ts';
+import {
+  applyPlaylistTracksMutation,
+  areAcceptedFriends,
+  canManagePlaylistMetadata,
+  canViewPlaylist,
+  generateJamRoomCode,
+} from './server/socialAndCollab.ts';
 import { lookupTrackLyrics } from './server/lyrics.ts';
 import {
   createAuthManager,
@@ -19,6 +32,21 @@ import {
   type AuthedRequest,
 } from './server/authRoutes.ts';
 import { ensureFreshSignedAvatarUrl } from './server/avatarService.ts';
+import {
+  buildSongStationFromCacheAndItunes,
+  fetchProxiedArtwork,
+  fetchTrackCreditsFromItunes,
+  injectTrackOpenGraphMeta,
+  validateTrackId,
+} from './server/mediaProxyAndOg.ts';
+import {
+  createOrReuseSongShareLink,
+  injectShortLinkOpenGraphMeta,
+  isValidShareCode,
+  resolveSongShareCode,
+  sanitizePublicShareLink,
+  ShareLinkCreationRateLimiter,
+} from './server/shareLinks.ts';
 import {
   evaluateAdminClaim,
   resolveServerMode,
@@ -39,6 +67,7 @@ import {
   DISCOVER_GENRES,
   fetchYouTubeDiscover,
   fetchYouTubeIndiaRegional,
+  fetchYouTubeVideosByIds,
   getYouTubeDiagnostic,
   INDIAN_DIRECTORY_ARTISTS,
   isYouTubeConfigured,
@@ -248,7 +277,7 @@ async function startServer() {
     const approvedTracks = state.tracks.filter(
       (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
     );
-    const visiblePlaylists = state.playlists.filter((p) => p.isPublic || (userId && p.ownerId === userId));
+    const visiblePlaylists = state.playlists.filter((p) => canViewPlaylist(p, userId));
     const activeRooms = state.jamRooms.filter((r) => r.isActive && (r.isPublic || (userId && r.hostId === userId)));
 
     const friendUsers = userId
@@ -270,8 +299,12 @@ async function startServer() {
       username: u.username,
       displayName: u.displayName,
       avatarUrl: aurixDb.sanitizeUser(u).avatarUrl,
+      avatarId: u.avatarId ?? null,
       isOnline: u.preferences.appearOnline ? u.isOnline : false,
-      currentTrackId: u.preferences.showListeningActivity !== 'nobody' ? u.currentTrackId : null,
+      currentTrackId:
+        u.preferences.showListeningActivity !== 'nobody' && !u.preferences.privateSession
+          ? u.currentTrackId
+          : null,
     }));
 
     res.json({
@@ -558,6 +591,255 @@ async function startServer() {
       quotaLimited: resolved.quotaLimited,
       notice: resolved.notice,
     });
+  });
+
+  // Helper: find a track strictly from already-loaded server data (catalog, matchedVideoCache, searchQueryCache)
+  // without ever invoking YouTube Search API.
+  const findLoadedTrackById = (trackId: string): Track | null => {
+    const direct = aurixDb.state.tracks.find((t) => t.id === trackId);
+    if (direct) return direct;
+
+    for (const cached of Object.values(aurixDb.state.matchedVideoCache ?? {})) {
+      if (cached && (cached.id === trackId || (cached.youtubeVideoId && `yt-${cached.youtubeVideoId}` === trackId))) {
+        return cached;
+      }
+    }
+
+    for (const entry of Object.values(aurixDb.state.searchQueryCache ?? {})) {
+      const hit = entry?.payload?.songs?.find((s) => s.id === trackId);
+      if (hit) return hit;
+    }
+
+    for (const hist of aurixDb.state.listeningHistory ?? []) {
+      if (hist.trackId === trackId && hist.trackSnapshot) {
+        return hist.trackSnapshot;
+      }
+    }
+
+    return null;
+  };
+
+  // Secure server-side image proxy for client canvas share card export (iTunes + YouTube thumbnails only)
+  app.get('/api/image-proxy', rateLimit(60, 60_000), async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const result = await fetchProxiedArtwork(rawUrl);
+    if (!result.ok || !result.buffer || !result.contentType) {
+      return res.status(result.status).json({ error: result.error || 'Artwork unavailable.' });
+    }
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return res.send(result.buffer);
+  });
+
+  // Short song share link endpoints (/s/<code>) — persisted in Supabase (local fallback only if Supabase missing)
+  const shareLinkCreateLimiter = new ShareLinkCreationRateLimiter(30, 60 * 60 * 1000);
+  const shareLinkStore = aurixDb.getShareLinkPersistenceAdapter();
+
+  const resolvePublicOrigin = (req: Request): string => {
+    const configuredAppUrl = process.env.APP_URL?.trim();
+    if (configuredAppUrl && /^https?:\/\//i.test(configuredAppUrl)) {
+      return configuredAppUrl.replace(/\/+$/, '');
+    }
+    const proto =
+      (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    const host =
+      (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() ||
+      req.get('host') ||
+      'localhost:3000';
+    return `${proto}://${host}`;
+  };
+
+  app.post('/api/share-links', attachOptionalAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      trackId: z.string().trim().min(2).max(80),
+      youtubeVideoId: z.string().trim().max(32).optional().nullable(),
+      title: z.string().trim().min(1).max(180),
+      artistName: z.string().trim().min(1).max(120),
+      albumTitle: z.string().trim().max(160).optional().nullable(),
+      coverUrl: z.string().trim().max(1000).optional().nullable(),
+      durationSeconds: z.number().int().min(45).max(2400).optional(),
+      genre: z.string().trim().max(60).optional().nullable(),
+      industry: z.enum(['tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional().nullable(),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid song share payload.' });
+    }
+
+    const rateLimitKey = req.user?.id ? `user:${req.user.id}` : `ip:${req.ip || 'unknown'}`;
+    const result = await createOrReuseSongShareLink(
+      {
+        trackId: parsed.data.trackId,
+        youtubeVideoId: parsed.data.youtubeVideoId ?? null,
+        title: parsed.data.title,
+        artistName: parsed.data.artistName,
+        albumTitle: parsed.data.albumTitle ?? null,
+        coverUrl: parsed.data.coverUrl ?? null,
+        durationSeconds: parsed.data.durationSeconds,
+        genre: parsed.data.genre ?? null,
+        industry: parsed.data.industry ?? null,
+        createdBy: req.user?.id ?? null,
+      },
+      {
+        store: shareLinkStore,
+        rateLimiter: shareLinkCreateLimiter,
+        rateLimitKey,
+      }
+    );
+
+    if (result.ok === false) {
+      if (result.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      }
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    const origin = resolvePublicOrigin(req);
+    const publicLink = sanitizePublicShareLink(result.record);
+    return res.status(result.reused ? 200 : 201).json({
+      link: publicLink,
+      shortUrl: `${origin}/s/${publicLink.code}`,
+      reused: result.reused,
+    });
+  });
+
+  app.get('/api/share-links/mine', requireAuth, async (req: AuthedRequest, res) => {
+    const records = await shareLinkStore.listByCreator(req.user!.id);
+    const origin = resolvePublicOrigin(req);
+    return res.json({
+      links: records.map((r) => {
+        const pub = sanitizePublicShareLink(r);
+        return {
+          ...pub,
+          shortUrl: `${origin}/s/${pub.code}`,
+        };
+      }),
+    });
+  });
+
+  // Public lookup for /s/<code> — rate-limited per IP, NEVER calls YouTube search.list (videos.list 1-unit fallback ONLY)
+  app.get('/api/share-links/:code', rateLimit(60, 60_000), async (req, res) => {
+    const rawCode = String(req.params.code || '').trim();
+    const skipIncrement = req.query.preview === '1';
+
+    const resolved = await resolveSongShareCode(rawCode, {
+      store: shareLinkStore,
+      skipIncrement,
+      fetchVideoById: async (videoId) => {
+        const { videos } = await fetchYouTubeVideosByIds([videoId]);
+        const v = videos[0];
+        if (!v) return null;
+        return {
+          title: v.title,
+          channelTitle: v.channelTitle,
+          thumbnailUrl: v.thumbnailUrl,
+          durationSeconds: v.durationSeconds,
+        };
+      },
+    });
+
+    if (resolved.ok === false) {
+      return res.status(resolved.status).json({ error: resolved.error });
+    }
+
+    const origin = resolvePublicOrigin(req);
+    return res.json({
+      link: resolved.link,
+      track: resolved.track,
+      shortUrl: `${origin}/s/${resolved.link.code}`,
+    });
+  });
+
+  // Track deep-link preview data (uses only already-loaded catalog/cache; never calls YouTube search.list)
+  app.get('/api/tracks/:id/preview', rateLimit(60, 60_000), (req, res) => {
+    const trackId = validateTrackId(req.params.id);
+    if (!trackId) {
+      return res.status(400).json({ error: 'Invalid track id.' });
+    }
+    const track = findLoadedTrackById(trackId);
+    if (!track) {
+      return res.status(404).json({ error: 'Track not found.' });
+    }
+    return res.json({ track });
+  });
+
+  // Track credits from loaded track metadata + iTunes Search/Lookup (0 YouTube quota)
+  app.get('/api/tracks/:id/credits', rateLimit(45, 60_000), async (req, res) => {
+    const trackId = validateTrackId(req.params.id);
+    if (!trackId) {
+      return res.status(400).json({ error: 'Invalid track id.' });
+    }
+
+    const loaded = findLoadedTrackById(trackId);
+    const title = String(req.query.title || loaded?.title || '').trim().slice(0, 160);
+    const artistName = String(req.query.artist || loaded?.artistName || '').trim().slice(0, 120);
+    const albumTitle = String(req.query.album || loaded?.albumTitle || '').trim().slice(0, 160);
+
+    if (!loaded && (!title || !artistName)) {
+      return res.status(404).json({ error: 'Track metadata not found.' });
+    }
+
+    const credits = await fetchTrackCreditsFromItunes({
+      id: trackId,
+      title: title || loaded!.title,
+      artistName: artistName || loaded!.artistName,
+      albumTitle: albumTitle || loaded?.albumTitle || '',
+      genre: loaded?.genre || 'Music',
+      durationSeconds: loaded?.durationSeconds || 210,
+      createdAt: loaded?.createdAt || '',
+      itunesTrackId: loaded?.itunesTrackId,
+      rights: loaded?.rights || {
+        licenseType: 'Official Music Catalog',
+        rightsHolder: artistName || loaded?.artistName || 'Official Release',
+        territories: ['WORLDWIDE'],
+        verified: true,
+      },
+    });
+
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.json({ credits });
+  });
+
+  // Create Song Station from similar songs using cache + iTunes ONLY (never calls YouTube search.list)
+  app.post('/api/tracks/station', rateLimit(30, 60_000), async (req, res) => {
+    const schema = z.object({
+      id: z.string().trim().min(2).max(80),
+      title: z.string().trim().min(1).max(160),
+      artistName: z.string().trim().min(1).max(120),
+      albumTitle: z.string().trim().max(160).optional(),
+      genre: z.string().trim().max(80).optional(),
+      industry: z.enum(['tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success || !validateTrackId(parsed.data.id)) {
+      return res.status(400).json({ error: 'Invalid seed track.' });
+    }
+
+    const cachedPool: Track[] = [
+      ...aurixDb.state.tracks,
+      ...Object.values(aurixDb.state.matchedVideoCache ?? {}),
+    ];
+
+    const tracks = await buildSongStationFromCacheAndItunes(
+      {
+        id: parsed.data.id,
+        title: parsed.data.title,
+        artistName: parsed.data.artistName,
+        albumTitle: parsed.data.albumTitle || '',
+        genre: parsed.data.genre || 'Music',
+        industry: parsed.data.industry,
+      },
+      cachedPool,
+      {
+        getCachedVideoMatch: (t, a) => aurixDb.getCachedVideoMatch(t, a),
+        limit: 16,
+      }
+    );
+
+    return res.json({ tracks });
   });
 
   app.get('/api/albums/:albumId/tracks', rateLimit(45, 60_000), async (req, res) => {
@@ -1323,15 +1605,25 @@ async function startServer() {
     res.status(201).json({ playlist });
   });
 
-  app.patch('/api/playlists/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/playlists/:id', requireAuth, async (req: AuthedRequest, res) => {
     const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-    const canEdit =
-      playlist.ownerId === req.user!.id ||
-      (playlist.isCollaborative && Array.isArray(req.body?.trackIds));
-    if (!canEdit) return res.status(403).json({ error: 'You cannot edit this playlist.' });
+    const isOwner = canManagePlaylistMetadata(playlist, req.user!.id);
+    const isTrackEditOnly = Array.isArray(req.body?.trackIds);
+    const hasMetaChange =
+      typeof req.body?.title === 'string' ||
+      typeof req.body?.description === 'string' ||
+      typeof req.body?.isPublic === 'boolean' ||
+      typeof req.body?.isCollaborative === 'boolean';
 
-    if (playlist.ownerId === req.user!.id) {
+    if (hasMetaChange && !isOwner) {
+      return res.status(403).json({ error: 'Only the playlist owner can change playlist details.' });
+    }
+    if (!isOwner && !isTrackEditOnly) {
+      return res.status(403).json({ error: 'You cannot edit this playlist.' });
+    }
+
+    if (isOwner) {
       if (typeof req.body?.title === 'string' && req.body.title.trim()) {
         playlist.title = req.body.title.trim().slice(0, 80);
       }
@@ -1344,14 +1636,32 @@ async function startServer() {
       if (typeof req.body?.isCollaborative === 'boolean') {
         playlist.isCollaborative = req.body.isCollaborative;
       }
+      playlist.revision = (playlist.revision ?? 1) + 1;
     }
+
+    let conflictMerged = false;
     if (Array.isArray(req.body?.trackIds)) {
-      playlist.trackIds = req.body.trackIds.map(String);
+      await ensureFreshSignedAvatarUrl(req.user!);
+      const actor = aurixDb.sanitizeUser(req.user!);
+      const baseRevision =
+        typeof req.body?.baseRevision === 'number' ? req.body.baseRevision : undefined;
+      const trackResult = applyPlaylistTracksMutation({
+        playlist,
+        actor,
+        nextTrackIds: req.body.trackIds.map(String),
+        baseRevision,
+      });
+      if (trackResult.ok === false) {
+        return res.status(trackResult.status).json({ error: trackResult.error });
+      }
+      conflictMerged = trackResult.conflictMerged;
     }
+
     playlist.updatedAt = new Date().toISOString();
     invalidateHomeFeedForUser(req.user!.id);
     aurixDb.save();
-    res.json({ playlist });
+    broadcastPlaylistSync(playlist);
+    res.json({ playlist, conflictMerged });
   });
 
   app.post('/api/playlists/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
@@ -1572,6 +1882,12 @@ async function startServer() {
       'New Friend Request',
       `${req.user!.displayName} (@${req.user!.username}) wants to connect.`
     );
+    triggerUserPush(receiver.id, {
+      title: 'New friend request on AURIX',
+      body: `${req.user!.displayName} (@${req.user!.username}) wants to connect.`,
+      url: '/?tab=friends',
+      category: 'friend_request',
+    });
     aurixDb.save();
     res.status(201).json({ request });
   });
@@ -1639,7 +1955,10 @@ async function startServer() {
     const hostUsername = req.user?.username || 'host';
     const hostAvatar = req.user ? aurixDb.sanitizeUser(req.user).avatarUrl : '';
 
-    const roomCode = `AURX-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    let roomCode = generateJamRoomCode();
+    while (aurixDb.state.jamRooms.some((r) => r.isActive && r.roomCode === roomCode)) {
+      roomCode = generateJamRoomCode();
+    }
     const initialTrack =
       aurixDb.state.tracks.find(
         (t) => t.id === parsed.data.initialTrackId && t.approvalStatus === 'approved'
@@ -1693,17 +2012,33 @@ async function startServer() {
 
     aurixDb.state.jamRooms.unshift(room);
     aurixDb.save();
+
+    if (req.user) {
+      broadcastFriendsActivityUpdate(req.user.id);
+      const acceptedFriends = aurixDb.state.users.filter((u) =>
+        areAcceptedFriends(aurixDb.state.friendships, req.user!.id, u.id)
+      );
+      for (const friend of acceptedFriends) {
+        triggerUserPush(friend.id, {
+          title: `${req.user.displayName} started a Jam`,
+          body: `Tap to join "${room.name}" live on AURIX.`,
+          url: `/j/${room.roomCode}`,
+          category: 'jam_started',
+        });
+      }
+    }
+
     res.status(201).json({ room });
   });
 
-  app.get('/api/jam/rooms/by-code/:code', (req, res) => {
+  app.get('/api/jam/rooms/by-code/:code', rateLimit(30, 60_000), (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
     const room = aurixDb.state.jamRooms.find((r) => r.roomCode === code && r.isActive);
     if (!room) return res.status(404).json({ error: 'No active Jam Room matches that code.' });
     res.json({ room: { ...room, playback: { ...room.playback, serverTimeMs: Date.now() } } });
   });
 
-  app.post('/api/jam/rooms/:id/invite', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/jam/rooms/:id/invite', requireAuth, rateLimit(30, 60_000), (req: AuthedRequest, res) => {
     const room = aurixDb.state.jamRooms.find((r) => r.id === req.params.id && r.isActive);
     const friendId = String(req.body?.friendId || '');
     const friend = aurixDb.state.users.find((u) => u.id === friendId);
@@ -1717,7 +2052,21 @@ async function startServer() {
       `Jam Invitation: ${room.name}`,
       `${req.user!.displayName} invited you to join room code ${room.roomCode}.`
     );
+    triggerUserPush(friend.id, {
+      title: `Jam invite: ${room.name}`,
+      body: `${req.user!.displayName} invited you to listen together.`,
+      url: `/j/${room.roomCode}`,
+      category: 'jam_invite',
+    });
     res.json({ ok: true });
+  });
+
+  // Register Friends Activity, Collaborative Playlists, Wrapped Stats, Transliteration, Push, Song of the Day & Feedback routes
+  registerFeatureRoutes(app, {
+    auth,
+    rateLimit,
+    resolvePublicOrigin,
+    invalidateHomeFeedForUser,
   });
 
   // ------------------------------------------------------------------
@@ -1980,6 +2329,75 @@ async function startServer() {
     exists: fs.existsSync,
   });
 
+  // Rate-limited Open Graph HTML helper for shared track deep links (/?track=<id>)
+  const renderTrackOgHtml = (rawHtml: string, req: Request): string => {
+    const rawTrackParam = typeof req.query.track === 'string' ? req.query.track : '';
+    const validId = validateTrackId(rawTrackParam);
+    if (!validId) return rawHtml;
+
+    const track = findLoadedTrackById(validId);
+    if (!track) return rawHtml;
+
+    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
+    const pageUrl = `${proto}://${host}/?track=${encodeURIComponent(validId)}`;
+
+    return injectTrackOpenGraphMeta(rawHtml, {
+      title: track.title,
+      artistName: track.artistName,
+      albumTitle: track.albumTitle,
+      imageUrl: track.coverUrl,
+      pageUrl,
+    });
+  };
+
+  const renderShortLinkOgHtml = async (rawHtml: string, req: Request): Promise<{ html: string; status: number }> => {
+    const rawCode = String(req.params.code || '').trim();
+    if (!isValidShareCode(rawCode)) {
+      return {
+        status: 404,
+        html: rawHtml.replace(/<title>[\s\S]*?<\/title>/i, '<title>Song Link Unavailable | AURIX</title>'),
+      };
+    }
+
+    const resolved = await resolveSongShareCode(rawCode, {
+      store: shareLinkStore,
+      skipIncrement: true, // Actual page hydration increments openCount once per visitor
+      fetchVideoById: async (videoId) => {
+        const { videos } = await fetchYouTubeVideosByIds([videoId]);
+        const v = videos[0];
+        if (!v) return null;
+        return {
+          title: v.title,
+          channelTitle: v.channelTitle,
+          thumbnailUrl: v.thumbnailUrl,
+          durationSeconds: v.durationSeconds,
+        };
+      },
+    });
+
+    if (resolved.ok === false) {
+      return {
+        status: 404,
+        html: rawHtml.replace(/<title>[\s\S]*?<\/title>/i, '<title>Song Link Unavailable | AURIX</title>'),
+      };
+    }
+
+    const origin = resolvePublicOrigin(req);
+    return {
+      status: 200,
+      html: injectShortLinkOpenGraphMeta(rawHtml, {
+        title: resolved.link.title,
+        artistName: resolved.link.artistName,
+        coverUrl: resolved.link.coverUrl,
+        origin,
+        code: resolved.link.code,
+      }),
+    };
+  };
+
+  const trackOgRateLimit = rateLimit(60, 60_000);
+
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
@@ -1993,6 +2411,42 @@ async function startServer() {
       },
       appType: 'spa',
     });
+
+    app.get('/s/:code', trackOgRateLimit, async (req, res, next) => {
+      try {
+        const devIndexPath = path.join(process.cwd(), 'index.html');
+        if (!fs.existsSync(devIndexPath)) return next();
+        const rawHtml = fs.readFileSync(devIndexPath, 'utf-8');
+        const { html: withOg, status } = await renderShortLinkOgHtml(rawHtml, req);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, withOg);
+        res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        return res.send(transformed);
+      } catch {
+        return next();
+      }
+    });
+
+    app.get('/', (req, res, next) => {
+      if (typeof req.query.track !== 'string' || !req.query.track.trim()) {
+        return next();
+      }
+      return trackOgRateLimit(req, res, async () => {
+        try {
+          const devIndexPath = path.join(process.cwd(), 'index.html');
+          if (!fs.existsSync(devIndexPath)) return next();
+          const rawHtml = fs.readFileSync(devIndexPath, 'utf-8');
+          const withOg = renderTrackOgHtml(rawHtml, req);
+          const transformed = await vite.transformIndexHtml(req.originalUrl, withOg);
+          res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          return res.send(transformed);
+        } catch {
+          return next();
+        }
+      });
+    });
+
     app.use(vite.middlewares);
   } else {
     const indexHtmlPath = path.join(distDir, 'index.html');
@@ -2001,6 +2455,38 @@ async function startServer() {
         `[AURIX] Production static bundle missing at ${indexHtmlPath}. Run "npm run build" before starting in production.`
       );
     }
+
+    app.get('/s/:code', trackOgRateLimit, async (req, res) => {
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(503).json({
+          error: 'Frontend bundle not built yet. Run "npm run build" and restart the server.',
+        });
+      }
+      const rawHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+      const { html: withOg, status } = await renderShortLinkOgHtml(rawHtml, req);
+      res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return res.send(withOg);
+    });
+
+    app.get('/', (req, res, next) => {
+      if (typeof req.query.track !== 'string' || !req.query.track.trim()) {
+        return next();
+      }
+      return trackOgRateLimit(req, res, () => {
+        if (!fs.existsSync(indexHtmlPath)) {
+          return res.status(503).json({
+            error: 'Frontend bundle not built yet. Run "npm run build" and restart the server.',
+          });
+        }
+        const rawHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+        const withOg = renderTrackOgHtml(rawHtml, req);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        return res.send(withOg);
+      });
+    });
+
     app.use(
       express.static(distDir, {
         maxAge: '1h',

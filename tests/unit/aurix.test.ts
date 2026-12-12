@@ -18,6 +18,66 @@ import {
 } from '../../src/utils/audioSync';
 import { mergeAndDedupeGlobalSearch } from '../../src/utils/searchMerge';
 import {
+  buildTrackShareUrl,
+  cleanAlbumSubtitle,
+  cleanShareTitle,
+  extractReleaseYear,
+} from '../../src/utils/songTitleClean';
+import { computeLiquidGlassTint, LIQUID_GLASS_TOKENS } from '../../src/utils/liquidGlass';
+import {
+  buildImageProxyUrl,
+  canvasToShareBlob,
+  fitTitleLines,
+  getExportFileExtension,
+  getExportMimeType,
+  getShareCardDimensions,
+  renderShareCardToCanvas,
+  SHARE_GALLERY_FALLBACK_TIP,
+  SHARE_LINK_COPIED_TOAST,
+  shareOrDownloadCard,
+  SNAPCHAT_LINK_HINT,
+  STICKER_CARD_WIDTH,
+  STICKER_CORNER_RADIUS,
+  STICKER_PIXEL_RATIO,
+  STICKER_TRANSPARENT_MARGIN,
+  STORY_EXPORT_HEIGHT,
+  STORY_EXPORT_WIDTH,
+  STORY_JPEG_QUALITY,
+} from '../../src/utils/shareCardCanvas';
+import {
+  buildTrackFromShareLink,
+  computeSongShareKey,
+  createOrReuseSongShareLink,
+  generateShortShareCode,
+  injectShortLinkOpenGraphMeta,
+  isValidShareCode,
+  resolveSongShareCode,
+  sanitizePublicShareLink,
+  SHARE_CODE_REGEX,
+  SHARE_LINK_HOURLY_LIMIT,
+  ShareLinkCreationRateLimiter,
+  type ShareLinkPersistenceAdapter,
+  type StoredSongShareLink,
+} from '../../server/shareLinks';
+import {
+  buildShortSongUrl,
+  consumePendingShareCode,
+  formatOpenedByFriendsLabel,
+  formatReadableShortLink,
+  getPendingShareCode,
+  parseSongSharePath,
+  resolveAutoplayOutcome,
+  savePendingShareCode,
+} from '../../src/utils/songShareLink';
+import {
+  buildSongStationFromCacheAndItunes,
+  fetchProxiedArtwork,
+  fetchTrackCreditsFromItunes,
+  injectTrackOpenGraphMeta,
+  validateImageProxyUrl,
+  validateTrackId,
+} from '../../server/mediaProxyAndOg';
+import {
   mapYouTubeVideoToTrack,
   parseIso8601Duration,
   parseYouTubeTitleAndArtist,
@@ -162,7 +222,67 @@ import {
   processUploadedAvatarBuffer,
   resolveLocalAvatarFilePath,
 } from '../../server/avatarService';
-import type { Album, Artist, FilmIndustry, JamRoom, ListeningHistoryEntry, Track } from '../../src/types/aurix';
+import {
+  addCollaboratorToPlaylist,
+  applyPlaylistTracksMutation,
+  areAcceptedFriends,
+  buildFriendsActivityFeed,
+  canEditPlaylistTracks,
+  canManagePlaylistMetadata,
+  canViewFriendActivity,
+  canViewPlaylist,
+  generateJamRoomCode,
+  generatePlaylistInviteCode,
+  MAX_JAM_PARTICIPANTS,
+  MAX_PLAYLIST_COLLABORATORS,
+  MAX_PLAYLIST_TRACKS,
+  pickSongOfTheDay,
+  SONG_OF_THE_DAY_NO_REPEAT_DAYS,
+  validateFeedbackPayload,
+} from '../../server/socialAndCollab';
+import {
+  countRecentUserPushDeliveries,
+  dispatchPushToUser,
+  isPushCategoryEnabled,
+  isWithinQuietHours,
+  MAX_PUSH_PER_HOUR_PER_USER,
+  pushSubscriptionInputSchema,
+} from '../../server/pushService';
+import {
+  MISSING_GEMINI_TRANSLIT_MESSAGE,
+  transliterateTrackLyrics,
+} from '../../server/transliteration';
+import {
+  detectIndicScript,
+  transliterateIndicText,
+  transliterateLyricLinesRuleBased,
+} from '../../src/utils/indicTransliteration';
+import {
+  computeListeningStats,
+  computeListeningStreak,
+  isHistoryEntryCountedPlay,
+} from '../../src/utils/listeningStats';
+import {
+  buildJamJoinUrl,
+  buildPlaylistInviteUrl,
+  extractJamCodeFromQrText,
+  parseSocialDeepLinkPath,
+} from '../../src/utils/deepLinkRoutes';
+import type {
+  Album,
+  Artist,
+  FilmIndustry,
+  JamRoom,
+  ListeningHistoryEntry,
+  Playlist,
+  PushDeliveryLogEntry,
+  SongOfTheDayRecord,
+  StoredPushSubscription,
+  Track,
+  TransliterationCacheRecord,
+  UserPreferences,
+  UserProfile,
+} from '../../src/types/aurix';
 
 test('formatDuration formats valid and invalid seconds consistently', () => {
   assert.equal(formatDuration(0), '0:00');
@@ -3294,6 +3414,1421 @@ test('sanitizePersistedCatalog retains valid cached fallback YouTube video IDs a
     'Non-YouTube entry should still be stripped from matchedVideoCache'
   );
 });
+
+test('cleanShareTitle strips YouTube/video noise while keeping real song titles and builds clean deep-link URLs', () => {
+  assert.equal(
+    cleanShareTitle('Kesariya (Official Video) | Brahmāstra | Ranbir Kapoor | 4K', 'Arijit Singh'),
+    'Kesariya'
+  );
+  assert.equal(
+    cleanShareTitle('Anirudh Ravichander - Hukum [Official Lyric Video] (HD)', 'Anirudh Ravichander'),
+    'Hukum'
+  );
+  assert.equal(
+    cleanShareTitle('Devara Title Song (Full Video Song) #Devara', 'Anirudh Ravichander'),
+    'Devara Title Song'
+  );
+  assert.equal(
+    cleanShareTitle('Chuttamalle (From "Devara Part 1") [Official Audio]', 'Shilpa Rao'),
+    'Chuttamalle (From "Devara Part 1")'
+  );
+  assert.equal(
+    cleanAlbumSubtitle('Brahmastra (Original Motion Picture Soundtrack)', 'Kesariya', 'Arijit Singh'),
+    'Brahmastra'
+  );
+  assert.equal(extractReleaseYear('2024-09-27T07:00:00Z'), '2024');
+  assert.equal(
+    buildTrackShareUrl('https://aurix.app/', 'yt-BddP6PYo2gs'),
+    'https://aurix.app/?track=yt-BddP6PYo2gs'
+  );
+});
+
+test('computeLiquidGlassTint auto-darkens bright covers for >= 4.5:1 white text contrast and falls back cleanly in reduced-effects mode', () => {
+  const brightTint = computeLiquidGlassTint([250, 244, 196], { reduceEffects: false });
+  assert.equal(brightTint.wasDarkened, true, 'Bright pastel album color should be darkened automatically');
+  assert.ok(
+    brightTint.estimatedContrast >= 4.5,
+    `Expected >= 4.5 contrast with white text, got ${brightTint.estimatedContrast}`
+  );
+  assert.match(brightTint.backgroundStyle, /rgba\(255, 255, 255, 0\.08\)/);
+  assert.match(brightTint.tintRgba, /0\.18\)$/);
+
+  const reduced = computeLiquidGlassTint([120, 40, 200], { reduceEffects: true });
+  assert.equal(reduced.backgroundStyle, LIQUID_GLASS_TOKENS.solidFallbackBg);
+  assert.equal(reduced.backgroundStyle, 'rgba(28, 28, 30, 0.94)');
+});
+
+test('renderShareCardToCanvas exports 2x transparent PNG Sticker, 1080x1920 JPEG Full Story, shrinking titles, and Lyrics cards', async () => {
+  const sampleTrack: Track = {
+    id: 'yt-BddP6PYo2gs',
+    title: 'Kesariya (Official Video)',
+    artistId: 'yt-art-arijit-singh',
+    artistName: 'Arijit Singh',
+    albumId: 'yt-alb-brahmastra',
+    albumTitle: 'Brahmastra',
+    genre: 'Bollywood',
+    region: 'India',
+    industry: 'bollywood',
+    durationSeconds: 268,
+    audioUrl: 'https://www.youtube.com/watch?v=BddP6PYo2gs',
+    youtubeVideoId: 'BddP6PYo2gs',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/kesariya/600x600bb.jpg',
+    playCount: 999999,
+    createdAt: '2022-07-17',
+    moods: ['Bollywood'],
+    source: 'youtube',
+    approvalStatus: 'approved',
+    rights: {
+      licenseType: 'Official',
+      rightsHolder: 'Sony Music India',
+      territories: ['IN'],
+      verified: true,
+    },
+  };
+
+  const drawnTexts: string[] = [];
+  const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fillStyle: unknown }> = [];
+  let clearRectCount = 0;
+  let maxShadowBlurUsed = 0;
+
+  const createMockCanvas = () => {
+    const grad = { addColorStop: () => {} };
+    let currentFillStyle: unknown = '';
+    let currentShadowBlur = 0;
+    let currentFont = '700 38px sans-serif';
+    const ctx = {
+      get fillStyle() {
+        return currentFillStyle;
+      },
+      set fillStyle(val: unknown) {
+        currentFillStyle = val;
+      },
+      strokeStyle: '',
+      lineWidth: 1,
+      get font() {
+        return currentFont;
+      },
+      set font(val: string) {
+        currentFont = val;
+      },
+      textAlign: 'left',
+      textBaseline: 'top',
+      globalAlpha: 1,
+      shadowColor: '',
+      get shadowBlur() {
+        return currentShadowBlur;
+      },
+      set shadowBlur(val: number) {
+        currentShadowBlur = val;
+        if (val > maxShadowBlurUsed) maxShadowBlurUsed = val;
+      },
+      shadowOffsetY: 0,
+      filter: 'none',
+      clearRect: () => {
+        clearRectCount += 1;
+      },
+      fillRect: (x: number, y: number, w: number, h: number) => {
+        fillRectCalls.push({ x, y, w, h, fillStyle: currentFillStyle });
+      },
+      drawImage: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arcTo: () => {},
+      closePath: () => {},
+      fill: () => {},
+      stroke: () => {},
+      clip: () => {},
+      save: () => {},
+      restore: () => {},
+      translate: () => {},
+      scale: () => {},
+      setTransform: () => {},
+      createLinearGradient: () => grad,
+      createRadialGradient: () => grad,
+      measureText: (t: string) => {
+        const sizeMatch = /(\d+(?:\.\d+)?)px/.exec(currentFont);
+        const px = sizeMatch ? Number(sizeMatch[1]) : 28;
+        return { width: t.length * px * 0.56 };
+      },
+      fillText: (t: string) => {
+        drawnTexts.push(t);
+      },
+    };
+    return {
+      width: 0,
+      height: 0,
+      getContext: () => ctx,
+      toBlob: (cb: (b: Blob | null) => void, type?: string, quality?: number) => {
+        const marker = `${type || 'image/png'}:${quality ?? 'none'}`;
+        cb(new Blob([marker], { type: type || 'image/png' }));
+      },
+    } as unknown as HTMLCanvasElement;
+  };
+
+  // 1. Sticker: 2x pixel ratio, 24px transparent margin, zero full-canvas black fill, zero shadow halo, PNG export
+  const stickerCanvas = createMockCanvas();
+  const stickerDims = renderShareCardToCanvas(stickerCanvas, {
+    track: sampleTrack,
+    format: 'sticker',
+    style: 'dark-glass',
+    dominantRgb: [188, 92, 42],
+    shortLinkLabel: 'aurix.app/s/Ab3xK9mQ',
+  });
+  assert.deepEqual(stickerDims, getShareCardDimensions('sticker', false));
+  assert.equal(
+    stickerCanvas.width,
+    (STICKER_CARD_WIDTH + STICKER_TRANSPARENT_MARGIN * 2) * STICKER_PIXEL_RATIO
+  );
+  assert.equal(stickerCanvas.width, 1536);
+  assert.equal(STICKER_CORNER_RADIUS, 28);
+  assert.ok(clearRectCount >= 1, 'Sticker canvas must be cleared to transparent alpha before drawing');
+  // No fillRect should cover the outer canvas origin (0,0) with an opaque background
+  assert.equal(
+    fillRectCalls.some((c) => c.x <= 0 && c.y <= 0 && c.w >= stickerDims.logicalWidth),
+    false,
+    'Sticker must NEVER fill the outer transparent margin or corners with black/opaque background'
+  );
+  assert.equal(maxShadowBlurUsed, 0, 'Sticker export must not paint a dark drop-shadow halo');
+  assert.ok(drawnTexts.some((t) => t === 'Kesariya'), 'Cleaned title should be drawn on sticker card');
+  assert.ok(!drawnTexts.some((t) => /Official Video/i.test(t)), 'Noise must not appear on sticker card');
+  assert.ok(drawnTexts.some((t) => t.includes('A U R I X')), 'AURIX wordmark must be drawn');
+  assert.ok(
+    drawnTexts.includes('aurix.app/s/Ab3xK9mQ'),
+    'Readable short link must be printed under AURIX wordmark'
+  );
+
+  // Sticker exports as lossless PNG, Story exports as JPEG quality 0.92
+  assert.equal(getExportMimeType('sticker'), 'image/png');
+  assert.equal(getExportFileExtension('sticker'), 'png');
+  assert.equal(getExportMimeType('story'), 'image/jpeg');
+  assert.equal(getExportFileExtension('story'), 'jpg');
+  const stickerBlob = await canvasToShareBlob(stickerCanvas, 'sticker');
+  assert.equal(stickerBlob?.type, 'image/png');
+  assert.equal(await stickerBlob?.text(), 'image/png:none');
+
+  // 2. Story: exact 1080x1920 JPEG (0.92) with "Listen on AURIX" pill
+  drawnTexts.length = 0;
+  const storyCanvas = createMockCanvas();
+  const storyDims = renderShareCardToCanvas(storyCanvas, {
+    track: sampleTrack,
+    format: 'story',
+    style: 'light-glass',
+    dominantRgb: [220, 180, 90],
+    shortLinkLabel: 'aurix.app/s/Ab3xK9mQ',
+  });
+  assert.equal(storyDims.width, STORY_EXPORT_WIDTH);
+  assert.equal(storyDims.height, STORY_EXPORT_HEIGHT);
+  assert.equal(storyCanvas.width, 1080);
+  assert.equal(storyCanvas.height, 1920);
+  assert.ok(drawnTexts.includes('Listen on AURIX'), 'Full story must include Listen on AURIX pill');
+  assert.ok(drawnTexts.includes('aurix.app/s/Ab3xK9mQ'), 'Story card must include short link');
+  const storyBlob = await canvasToShareBlob(storyCanvas, 'story');
+  assert.equal(storyBlob?.type, 'image/jpeg');
+  assert.equal(await storyBlob?.text(), `image/jpeg:${STORY_JPEG_QUALITY}`);
+
+  // 3. Long song title shrinks progressively to <= 2 lines with ellipsis and never overflows maxWidth
+  const measureCtx = stickerCanvas.getContext('2d')!;
+  const veryLongTitle =
+    'Samajavaragamana Unplugged Acoustic Extended Midnight Orchestral Symphony Edition Featuring Guest Vocalists';
+  const fitted = fitTitleLines(measureCtx, veryLongTitle, 520);
+  assert.ok(fitted.lines.length <= 2, 'Long title must stay within max 2 lines');
+  assert.ok(fitted.fontSize < 38, 'Long title must shrink below default font size');
+  assert.ok(fitted.lines[fitted.lines.length - 1].endsWith('…'), 'Overflowing 2nd line must end with ellipsis');
+  for (const line of fitted.lines) {
+    measureCtx.font = `700 ${fitted.fontSize}px sans-serif`;
+    assert.ok(measureCtx.measureText(line).width <= 520, `Line "${line}" must not overflow card width`);
+  }
+
+  drawnTexts.length = 0;
+  const lyricsCanvas = createMockCanvas();
+  renderShareCardToCanvas(lyricsCanvas, {
+    track: sampleTrack,
+    format: 'story',
+    style: 'minimal',
+    dominantRgb: [40, 60, 120],
+    lyricLines: ['Kesariya tera ishq hai piya', 'Rang jaaun jo main haath lagaaun'],
+  });
+  assert.ok(
+    drawnTexts.some((t) => t.includes('Kesariya tera')),
+    'Selected lyric lines must be rendered on lyrics share card'
+  );
+  assert.equal(
+    buildImageProxyUrl('https://is1-ssl.mzstatic.com/image/thumb/a.jpg'),
+    '/api/image-proxy?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2Fthumb%2Fa.jpg'
+  );
+  assert.equal(SHARE_LINK_COPIED_TOAST, 'Link copied - paste it in your Snap or chat');
+  assert.equal(SNAPCHAT_LINK_HINT, 'Paste the link in your caption or a chat so friends can tap it.');
+});
+
+test('shareOrDownloadCard uses Web Share API with files, handles cancellation silently, and downloads with gallery tip fallback', async () => {
+  const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+
+  // 1. Native Web Share API with files
+  let sharedFilesCount = 0;
+  const webShareRes = await shareOrDownloadCard({
+    blob,
+    filename: 'aurix-kesariya-sticker.png',
+    title: 'Kesariya — Arijit Singh',
+    text: 'Listen on AURIX',
+    url: 'https://aurix.app/?track=yt-BddP6PYo2gs',
+    navigatorLike: {
+      canShare: (data) => Boolean(data.files && data.files.length === 1),
+      share: async (data) => {
+        sharedFilesCount = data.files?.length ?? 0;
+      },
+    },
+  });
+  assert.equal(webShareRes.method, 'web-share');
+  assert.equal(sharedFilesCount, 1);
+
+  // 2. User cancels native share (AbortError) -> silent, no error
+  const cancelRes = await shareOrDownloadCard({
+    blob,
+    filename: 'aurix-kesariya-sticker.png',
+    title: 'Kesariya — Arijit Singh',
+    text: 'Listen on AURIX',
+    url: 'https://aurix.app/?track=yt-BddP6PYo2gs',
+    navigatorLike: {
+      canShare: () => true,
+      share: async () => {
+        const err = new Error('User cancelled');
+        err.name = 'AbortError';
+        throw err;
+      },
+    },
+  });
+  assert.equal(cancelRes.method, 'cancelled');
+  assert.equal(cancelRes.message, null);
+
+  // 3. File sharing unsupported -> downloads PNG and returns exact gallery tip
+  let downloadedFile = '';
+  const fallbackRes = await shareOrDownloadCard({
+    blob,
+    filename: 'aurix-kesariya-story.png',
+    title: 'Kesariya — Arijit Singh',
+    text: 'Listen on AURIX',
+    url: 'https://aurix.app/?track=yt-BddP6PYo2gs',
+    navigatorLike: {
+      canShare: () => false,
+    },
+    downloadFn: (_b, name) => {
+      downloadedFile = name;
+    },
+  });
+  assert.equal(fallbackRes.method, 'download');
+  assert.equal(downloadedFile, 'aurix-kesariya-story.png');
+  assert.equal(fallbackRes.message, SHARE_GALLERY_FALLBACK_TIP);
+  assert.equal(fallbackRes.message, 'Open the app and add it from your gallery.');
+});
+
+test('validateImageProxyUrl & fetchProxiedArtwork allow only iTunes/YouTube HTTPS hosts and block SSRF/SVG/oversized', async () => {
+  assert.equal(
+    validateImageProxyUrl('https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg').ok,
+    true
+  );
+  assert.equal(
+    validateImageProxyUrl('https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg').ok,
+    true
+  );
+
+  // Blocked URLs: http, localhost, metadata IP, private IP, arbitrary domain, credentials, custom port
+  assert.equal(validateImageProxyUrl('http://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg').ok, false);
+  assert.equal(validateImageProxyUrl('https://localhost/secret.png').ok, false);
+  assert.equal(validateImageProxyUrl('https://127.0.0.1/secret.png').ok, false);
+  assert.equal(validateImageProxyUrl('https://169.254.169.254/latest/meta-data/').ok, false);
+  assert.equal(validateImageProxyUrl('https://evil.example.com/pic.jpg').ok, false);
+  assert.equal(validateImageProxyUrl('https://user:pass@i.ytimg.com/vi/x/hqdefault.jpg').ok, false);
+  assert.equal(validateImageProxyUrl('https://i.ytimg.com:8443/vi/x/hqdefault.jpg').ok, false);
+
+  // Reject SVG content type
+  const svgRes = await fetchProxiedArtwork('https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg', {
+    fetchFn: async () =>
+      new Response('<svg></svg>', { status: 200, headers: { 'content-type': 'image/svg+xml' } }),
+  });
+  assert.equal(svgRes.ok, false);
+  assert.equal(svgRes.status, 415);
+
+  // Reject redirect to disallowed host
+  const redirRes = await fetchProxiedArtwork('https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg', {
+    fetchFn: async () =>
+      new Response(null, { status: 302, headers: { location: 'https://169.254.169.254/steal' } }),
+  });
+  assert.equal(redirRes.ok, false);
+  assert.equal(redirRes.status, 400);
+
+  // Reject oversized image
+  const bigRes = await fetchProxiedArtwork('https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg', {
+    maxBytes: 16,
+    fetchFn: async () =>
+      new Response(new Uint8Array(64), { status: 200, headers: { 'content-type': 'image/jpeg' } }),
+  });
+  assert.equal(bigRes.ok, false);
+  assert.equal(bigRes.status, 413);
+
+  // Accept valid JPEG within limit
+  const okRes = await fetchProxiedArtwork('https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg', {
+    fetchFn: async () =>
+      new Response(new Uint8Array([255, 216, 255, 224]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      }),
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.contentType, 'image/jpeg');
+  assert.equal(okRes.buffer?.byteLength, 4);
+});
+
+test('validateTrackId & injectTrackOpenGraphMeta generate escaped Open Graph previews for /?track=<id>', () => {
+  assert.equal(validateTrackId('yt-BddP6PYo2gs'), 'yt-BddP6PYo2gs');
+  assert.equal(validateTrackId('it-1635491112'), 'it-1635491112');
+  assert.equal(validateTrackId('../etc/passwd'), null);
+  assert.equal(validateTrackId('track"><script>alert(1)</script>'), null);
+  assert.equal(validateTrackId('a'), null);
+
+  const baseHtml = `<!doctype html><html><head><title>AURIX</title><meta property="og:title" content="AURIX" /></head><body></body></html>`;
+  const rendered = injectTrackOpenGraphMeta(baseHtml, {
+    title: 'Kesariya (Official Video) "<script>"',
+    artistName: 'Arijit & Pritam',
+    albumTitle: 'Brahmastra',
+    imageUrl: 'https://is1-ssl.mzstatic.com/image/thumb/k/600x600bb.jpg',
+    pageUrl: 'https://aurix.app/?track=yt-BddP6PYo2gs',
+  });
+
+  assert.match(rendered, /property="og:type" content="music\.song"/);
+  assert.match(rendered, /property="og:url" content="https:\/\/aurix\.app\/\?track=yt-BddP6PYo2gs"/);
+  assert.match(rendered, /property="og:image" content="https:\/\/is1-ssl\.mzstatic\.com\/image\/thumb\/k\/600x600bb\.jpg"/);
+  assert.ok(!rendered.includes('<script>'), 'Must escape any HTML injection inside OG tags');
+  assert.match(rendered, /&lt;script&gt;/);
+});
+
+test('Song menu actions: Create Station and View Credits use cache + iTunes with zero YouTube Search API calls', async () => {
+  const seed: Track = {
+    id: 'yt-SeedTrack01',
+    title: 'Hukum (Official Video)',
+    artistId: 'yt-art-anirudh',
+    artistName: 'Anirudh Ravichander',
+    albumId: 'yt-alb-jailer',
+    albumTitle: 'Jailer',
+    genre: 'Kollywood',
+    region: 'India',
+    industry: 'kollywood',
+    durationSeconds: 207,
+    audioUrl: 'https://www.youtube.com/watch?v=SeedTrack01',
+    youtubeVideoId: 'SeedTrack01',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/hukum/600x600bb.jpg',
+    playCount: 100000,
+    createdAt: '2023-07-17',
+    moods: ['Kollywood'],
+    source: 'youtube',
+    approvalStatus: 'approved',
+    rights: {
+      licenseType: 'Official',
+      rightsHolder: 'Sun Pictures',
+      territories: ['IN'],
+      verified: true,
+    },
+  };
+
+  const cachedSimilar: Track = {
+    ...seed,
+    id: 'yt-Similar0002',
+    title: 'Kaavaalaa',
+    youtubeVideoId: 'Similar0002',
+    audioUrl: 'https://www.youtube.com/watch?v=Similar0002',
+  };
+
+  const fetchedUrls: string[] = [];
+  const mockItunesFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            trackId: 998877,
+            collectionId: 554433,
+            trackName: 'Badass',
+            artistName: 'Anirudh Ravichander',
+            collectionName: 'Leo',
+            artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/leo/100x100bb.jpg',
+            primaryGenreName: 'Tamil',
+            trackTimeMillis: 229000,
+            releaseDate: '2023-09-28T07:00:00Z',
+            copyright: '℗ 2023 Sony Music Entertainment India Pvt. Ltd.',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const station = await buildSongStationFromCacheAndItunes(seed, [seed, cachedSimilar], {
+    fetchFn: mockItunesFetch,
+    limit: 8,
+  });
+
+  assert.ok(station.some((t) => t.id === 'yt-Similar0002'), 'Station should include cached similar song');
+  assert.ok(station.some((t) => t.title === 'Badass'), 'Station should top up from iTunes');
+  assert.ok(!station.some((t) => t.id === seed.id), 'Station should not duplicate seed song');
+  assert.ok(
+    fetchedUrls.every((u) => u.startsWith('https://itunes.apple.com/')),
+    'Create Station must never call YouTube Search API'
+  );
+
+  const credits = await fetchTrackCreditsFromItunes(seed, { fetchFn: mockItunesFetch });
+  assert.equal(credits.artist, 'Anirudh Ravichander');
+  assert.equal(credits.album, 'Leo');
+  assert.equal(credits.releaseYear, '2023');
+  assert.equal(credits.label, 'Sony Music Entertainment India Pvt. Ltd.');
+});
+
+test('Short song links: 8-char code generation, reuse per song, validation, privacy sanitization, and 30/hr rate limit', async () => {
+  const byCode = new Map<string, StoredSongShareLink>();
+  const bySongKey = new Map<string, StoredSongShareLink>();
+
+  const store: ShareLinkPersistenceAdapter = {
+    findByCode: async (code) => byCode.get(code) ?? null,
+    findBySongKey: async (key) => bySongKey.get(key) ?? null,
+    save: async (rec) => {
+      byCode.set(rec.code, { ...rec });
+      bySongKey.set(rec.songKey, { ...rec });
+    },
+    incrementOpenCount: async (code) => {
+      const hit = byCode.get(code);
+      if (!hit) return null;
+      hit.openCount += 1;
+      return hit.openCount;
+    },
+    listByCreator: async (userId) =>
+      Array.from(byCode.values()).filter((r) => r.createdBy === userId),
+  };
+
+  const sampleCode = generateShortShareCode();
+  assert.match(sampleCode, SHARE_CODE_REGEX);
+  assert.equal(isValidShareCode(sampleCode), true);
+  assert.equal(isValidShareCode('short'), false);
+  assert.equal(isValidShareCode('bad!code'), false);
+  assert.equal(isValidShareCode('../etc/p'), false);
+
+  const limiter = new ShareLinkCreationRateLimiter(SHARE_LINK_HOURLY_LIMIT);
+  const t0 = 1_700_000_000_000;
+
+  const first = await createOrReuseSongShareLink(
+    {
+      trackId: 'yt-BddP6PYo2gs',
+      youtubeVideoId: 'BddP6PYo2gs',
+      title: 'Kesariya (Official Video)',
+      artistName: 'Arijit Singh',
+      albumTitle: 'Brahmastra',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/k/600x600bb.jpg',
+      createdBy: 'usr-internal-secret-id',
+    },
+    { store, rateLimiter: limiter, rateLimitKey: 'user:usr-internal-secret-id', nowMs: t0 }
+  );
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  assert.equal(first.reused, false);
+  assert.match(first.record.code, SHARE_CODE_REGEX);
+  assert.equal(first.record.title, 'Kesariya');
+  assert.equal(computeSongShareKey({ trackId: 'yt-BddP6PYo2gs' }), 'yt:BddP6PYo2gs');
+
+  const second = await createOrReuseSongShareLink(
+    {
+      trackId: 'yt-BddP6PYo2gs',
+      youtubeVideoId: 'BddP6PYo2gs',
+      title: 'Kesariya',
+      artistName: 'Arijit Singh',
+      createdBy: 'usr-another-user',
+    },
+    { store, rateLimiter: limiter, rateLimitKey: 'user:usr-another-user', nowMs: t0 + 1000 }
+  );
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  assert.equal(second.reused, true);
+  assert.equal(second.record.code, first.record.code);
+
+  const pub = sanitizePublicShareLink(first.record) as unknown as Record<string, unknown>;
+  assert.equal('createdBy' in pub, false);
+  assert.equal('email' in pub, false);
+
+  const badTrack = await createOrReuseSongShareLink(
+    { trackId: '../evil', title: 'Song', artistName: 'Artist' },
+    { store, rateLimiter: limiter, rateLimitKey: 'user:bad', nowMs: t0 }
+  );
+  assert.equal(badTrack.ok, false);
+  if (!badTrack.ok) assert.equal(badTrack.status, 400);
+
+  for (let i = 2; i <= 30; i += 1) {
+    const vid = `VidRate00${String(i).padStart(2, '0')}`;
+    const res = await createOrReuseSongShareLink(
+      {
+        trackId: `yt-${vid}`,
+        youtubeVideoId: vid,
+        title: `Track ${i}`,
+        artistName: 'Artist',
+        createdBy: 'usr-internal-secret-id',
+      },
+      { store, rateLimiter: limiter, rateLimitKey: 'user:usr-internal-secret-id', nowMs: t0 + i * 100 }
+    );
+    assert.equal(res.ok, true, `Expected request #${i} within 30/hr limit to succeed`);
+  }
+
+  const thirtyFirst = await createOrReuseSongShareLink(
+    {
+      trackId: 'yt-VidRate0031',
+      youtubeVideoId: 'VidRate0031',
+      title: 'Track 31',
+      artistName: 'Artist',
+      createdBy: 'usr-internal-secret-id',
+    },
+    { store, rateLimiter: limiter, rateLimitKey: 'user:usr-internal-secret-id', nowMs: t0 + 5000 }
+  );
+  assert.equal(thirtyFirst.ok, false);
+  if (!thirtyFirst.ok) {
+    assert.equal(thirtyFirst.status, 429);
+    assert.ok((thirtyFirst.retryAfterSeconds ?? 0) > 0);
+  }
+});
+
+test('Resolving /s/<code> validates code, increments openCount without PII, uses videos.list only when missing metadata, and never calls search.list', async () => {
+  const byCode = new Map<string, StoredSongShareLink>();
+  const completeRecord: StoredSongShareLink = {
+    code: 'Ab3xK9mQ',
+    songKey: 'yt:BddP6PYo2gs',
+    trackId: 'yt-BddP6PYo2gs',
+    youtubeVideoId: 'BddP6PYo2gs',
+    title: 'Kesariya',
+    artistName: 'Arijit Singh',
+    albumTitle: 'Brahmastra',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/k/600x600bb.jpg',
+    durationSeconds: 268,
+    genre: 'Bollywood',
+    industry: 'bollywood',
+    createdBy: 'usr-creator-123',
+    createdAt: '2026-12-11T10:00:00Z',
+    openCount: 4,
+  };
+  const missingMetaRecord: StoredSongShareLink = {
+    ...completeRecord,
+    code: 'Meta1234',
+    title: '',
+    artistName: '',
+    coverUrl: null,
+    openCount: 0,
+  };
+  byCode.set(completeRecord.code, completeRecord);
+  byCode.set(missingMetaRecord.code, missingMetaRecord);
+
+  const store: ShareLinkPersistenceAdapter = {
+    findByCode: async (code) => byCode.get(code) ?? null,
+    findBySongKey: async () => null,
+    save: async (rec) => {
+      byCode.set(rec.code, { ...rec });
+    },
+    incrementOpenCount: async (code) => {
+      const hit = byCode.get(code);
+      if (!hit) return null;
+      hit.openCount += 1;
+      return hit.openCount;
+    },
+    listByCreator: async () => [],
+  };
+
+  let videosListCalls = 0;
+  const fetchVideoById = async (_videoId: string) => {
+    videosListCalls += 1;
+    return {
+      title: 'Kesariya (Official Audio)',
+      channelTitle: 'Arijit Singh',
+      thumbnailUrl: 'https://i.ytimg.com/vi/BddP6PYo2gs/hqdefault.jpg',
+      durationSeconds: 268,
+    };
+  };
+
+  const invalidRes = await resolveSongShareCode('not-valid!', { store, fetchVideoById });
+  assert.equal(invalidRes.ok, false);
+  if (!invalidRes.ok) assert.equal(invalidRes.status, 400);
+
+  const missingRes = await resolveSongShareCode('Z9y8X7w6', { store, fetchVideoById });
+  assert.equal(missingRes.ok, false);
+  if (!missingRes.ok) assert.equal(missingRes.status, 404);
+
+  const okRes = await resolveSongShareCode('Ab3xK9mQ', { store, fetchVideoById });
+  assert.equal(okRes.ok, true);
+  if (!okRes.ok) return;
+  assert.equal(okRes.link.openCount, 5);
+  assert.equal(videosListCalls, 0, 'Complete share record must not call YouTube API at all');
+  assert.equal(okRes.track.youtubeVideoId, 'BddP6PYo2gs');
+  assert.equal('createdBy' in (okRes.link as unknown as Record<string, unknown>), false);
+
+  const enrichedRes = await resolveSongShareCode('Meta1234', { store, fetchVideoById });
+  assert.equal(enrichedRes.ok, true);
+  if (!enrichedRes.ok) return;
+  assert.equal(videosListCalls, 1, 'Missing metadata should enrich via videos.list (1 unit) once');
+  assert.equal(enrichedRes.link.title, 'Kesariya');
+  assert.equal(enrichedRes.link.artistName, 'Arijit Singh');
+  assert.equal(enrichedRes.link.openCount, 1);
+
+  const built = buildTrackFromShareLink(completeRecord);
+  assert.equal(built.id, 'yt-BddP6PYo2gs');
+  assert.equal(built.source, 'youtube');
+});
+
+test('injectShortLinkOpenGraphMeta outputs escaped OG & Twitter tags with proxied artwork for /s/<code>', () => {
+  const baseHtml = `<!doctype html><html><head><title>AURIX</title><meta property="og:title" content="AURIX" /></head><body></body></html>`;
+  const html = injectShortLinkOpenGraphMeta(baseHtml, {
+    title: 'Chuttamalle "<script>alert(1)</script>"',
+    artistName: 'Shilpa & Anirudh',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/devara/600x600bb.jpg',
+    origin: 'https://aurix.app',
+    code: 'Ab3xK9mQ',
+  });
+
+  assert.match(html, /property="og:title" content="Chuttamalle &quot;&lt;script&gt;alert\(1\)&lt;\/script&gt;&quot; - Shilpa &amp; Anirudh"/);
+  assert.match(html, /property="og:description" content="Listen on AURIX"/);
+  assert.match(
+    html,
+    /property="og:image" content="https:\/\/aurix\.app\/api\/image-proxy\?url=https%3A%2F%2Fis1-ssl\.mzstatic\.com%2Fimage%2Fthumb%2Fdevara%2F600x600bb\.jpg"/
+  );
+  assert.match(html, /property="og:url" content="https:\/\/aurix\.app\/s\/Ab3xK9mQ"/);
+  assert.match(html, /name="twitter:card" content="summary_large_image"/);
+  assert.ok(!html.includes('<script>alert(1)</script>'), 'Raw script tags must never appear unescaped in OG meta');
+});
+
+test('Client /s/<code> routing, signed-out sessionStorage auth return, autoplay-blocked Tap to play, and PWA manifest/SW rules', () => {
+  assert.deepEqual(parseSongSharePath('/s/Ab3xK9mQ'), {
+    isShareRoute: true,
+    code: 'Ab3xK9mQ',
+    isValid: true,
+  });
+  assert.deepEqual(parseSongSharePath('/s/bad!code'), {
+    isShareRoute: true,
+    code: 'bad!code',
+    isValid: false,
+  });
+  assert.deepEqual(parseSongSharePath('/'), {
+    isShareRoute: false,
+    code: null,
+    isValid: false,
+  });
+
+  assert.equal(buildShortSongUrl('https://aurix.app/', 'Ab3xK9mQ'), 'https://aurix.app/s/Ab3xK9mQ');
+  assert.equal(formatReadableShortLink('https://www.aurix.app', 'Ab3xK9mQ'), 'aurix.app/s/Ab3xK9mQ');
+  assert.equal(formatOpenedByFriendsLabel(0), 'Opened by 0 friends');
+  assert.equal(formatOpenedByFriendsLabel(1), 'Opened by 1 friend');
+  assert.equal(formatOpenedByFriendsLabel(12), 'Opened by 12 friends');
+
+  const mem = new Map<string, string>();
+  const mockSessionStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+    removeItem: (k: string) => {
+      mem.delete(k);
+    },
+  };
+  savePendingShareCode('Ab3xK9mQ', mockSessionStorage);
+  assert.equal(getPendingShareCode(mockSessionStorage), 'Ab3xK9mQ');
+  assert.equal(consumePendingShareCode(mockSessionStorage), 'Ab3xK9mQ');
+  assert.equal(getPendingShareCode(mockSessionStorage), null);
+
+  savePendingShareCode('invalid!', mockSessionStorage);
+  assert.equal(getPendingShareCode(mockSessionStorage), null);
+
+  assert.equal(
+    resolveAutoplayOutcome({ attempted: false, isPlaying: false, autoplayBlocked: false }),
+    'idle'
+  );
+  assert.equal(
+    resolveAutoplayOutcome({ attempted: true, isPlaying: false, autoplayBlocked: true }),
+    'needs-tap'
+  );
+  assert.equal(
+    resolveAutoplayOutcome({ attempted: true, isPlaying: true, autoplayBlocked: false }),
+    'playing'
+  );
+
+  const viteConfigSrc = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+  assert.match(viteConfigSrc, /handle_links:\s*'preferred'/);
+  assert.match(viteConfigSrc, /client_mode:\s*'navigate-existing'/);
+  assert.match(viteConfigSrc, /scope:\s*'\/'/);
+  assert.match(viteConfigSrc, /start_url:\s*'\/'/);
+  assert.match(viteConfigSrc, /navigateFallbackDenylist:[\s\S]*\/s/);
+  assert.match(viteConfigSrc, /handler:\s*'NetworkOnly'/);
+});
+
+// ============================================================================
+// 10-FEATURE EXPANSION UNIT TESTS
+// ============================================================================
+
+function makeTestPreferences(overrides: Partial<UserPreferences> = {}): UserPreferences {
+  return {
+    showListeningActivity: 'friends',
+    privateSession: false,
+    allowFriendRequests: 'everyone',
+    allowJamInvites: 'friends',
+    publicPlaylistsDefault: true,
+    appearOnline: true,
+    keepScreenOn: false,
+    pushEnabled: true,
+    notifyFriendRequests: true,
+    notifyJamInvites: true,
+    notifyJamStarted: true,
+    notifyPlaylistInvite: true,
+    notifyArtistReleases: true,
+    quietHoursEnabled: false,
+    quietHoursStart: '23:00',
+    quietHoursEnd: '07:00',
+    ...overrides,
+  };
+}
+
+function makeTestUser(id: string, username: string, prefs: Partial<UserPreferences> = {}): UserProfile {
+  return {
+    id,
+    email: `${username}@example.com`,
+    username,
+    displayName: username.toUpperCase(),
+    bio: '',
+    avatarUrl: 'builtin:avatar-char-detective',
+    avatarId: 'avatar-char-detective',
+    favouriteGenres: ['Pop'],
+    roles: ['listener'],
+    isSuspended: false,
+    isOnline: true,
+    preferences: makeTestPreferences(prefs),
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function makeTestTrack(id: string, title: string, artistName: string, ytId = 'dQw4w9WgXcQ'): Track {
+  return {
+    id,
+    albumId: `alb-${id}`,
+    albumTitle: `${title} Single`,
+    artistId: `art-${artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    artistName,
+    title,
+    durationSeconds: 210,
+    source: 'youtube',
+    youtubeVideoId: ytId,
+    audioUrl: `youtube:${ytId}`,
+    coverUrl: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+    genre: 'Tollywood',
+    moods: ['upbeat'],
+    region: 'India',
+    playCount: 1000,
+    approvalStatus: 'approved',
+    rights: { licenseType: 'YouTube Official', rightsHolder: artistName, territories: ['WORLDWIDE'], verified: true },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+test('Friends privacy rules restrict activity strictly to accepted friends and respect sharing & Private Session toggles', () => {
+  const alice = makeTestUser('u-alice', 'alice');
+  const bob = makeTestUser('u-bob', 'bob');
+  const carolHidden = makeTestUser('u-carol', 'carol', { showListeningActivity: 'nobody' });
+  const davePrivate = makeTestUser('u-dave', 'dave', { privateSession: true });
+  const eveStranger = makeTestUser('u-eve', 'eve');
+
+  const friendships = [
+    { userA: 'u-alice', userB: 'u-bob' },
+    { userA: 'u-alice', userB: 'u-carol' },
+    { userA: 'u-alice', userB: 'u-dave' },
+  ];
+
+  assert.equal(areAcceptedFriends(friendships, 'u-alice', 'u-bob'), true);
+  assert.equal(areAcceptedFriends(friendships, 'u-bob', 'u-alice'), true);
+  assert.equal(areAcceptedFriends(friendships, 'u-alice', 'u-eve'), false);
+
+  assert.equal(canViewFriendActivity({ viewerUserId: 'u-alice', targetUser: bob, friendships }), true);
+  assert.equal(canViewFriendActivity({ viewerUserId: 'u-alice', targetUser: carolHidden, friendships }), false);
+  assert.equal(canViewFriendActivity({ viewerUserId: 'u-alice', targetUser: davePrivate, friendships }), false);
+  assert.equal(canViewFriendActivity({ viewerUserId: 'u-alice', targetUser: eveStranger, friendships }), false);
+  assert.equal(canViewFriendActivity({ viewerUserId: null, targetUser: bob, friendships }), false);
+
+  const nowMs = Date.parse('2026-12-11T12:00:00.000Z');
+  const track1 = makeTestTrack('trk-1', 'Chuttamalle', 'Shilpa Rao', 'vidChutt001');
+  const jamRoom: JamRoom = {
+    id: 'jam-1',
+    name: 'Late Night Jam',
+    roomCode: 'K8M2P9Q4',
+    hostId: 'u-bob',
+    hostName: 'BOB',
+    isPublic: false,
+    allowParticipantControls: false,
+    isActive: true,
+    participants: [],
+    playback: {
+      currentTrackId: track1.id,
+      isPlaying: true,
+      positionSeconds: 30,
+      startedAtMs: nowMs - 30_000,
+      serverTimeMs: nowMs,
+    },
+    queue: [],
+    messages: [],
+    createdAt: new Date(nowMs - 60_000).toISOString(),
+  };
+
+  const feed = buildFriendsActivityFeed({
+    viewerUserId: 'u-alice',
+    users: [alice, bob, carolHidden, davePrivate, eveStranger],
+    friendships,
+    livePresence: {
+      'u-bob': {
+        userId: 'u-bob',
+        trackId: track1.id,
+        trackSnapshot: track1,
+        isPlaying: true,
+        updatedAt: new Date(nowMs - 15_000).toISOString(),
+      },
+      'u-eve': {
+        userId: 'u-eve',
+        trackId: track1.id,
+        trackSnapshot: track1,
+        isPlaying: true,
+        updatedAt: new Date(nowMs - 15_000).toISOString(),
+      },
+    },
+    listeningHistory: [],
+    tracks: [track1],
+    jamRooms: [jamRoom],
+    nowMs,
+  });
+
+  assert.equal(feed.length, 1);
+  assert.equal(feed[0].userId, 'u-bob');
+  assert.equal(feed[0].isListeningNow, true);
+  assert.equal(feed[0].timeAgoLabel, 'Listening now');
+  assert.equal(feed[0].jamRoom?.roomCode, 'K8M2P9Q4');
+});
+
+test('Collaborative playlists enforce owner-only metadata RBAC, 20-collaborator & 500-track caps, and revision conflict merge', () => {
+  const owner = makeTestUser('u-owner', 'owner');
+  const collab = makeTestUser('u-collab', 'collab');
+  const outsider = makeTestUser('u-out', 'outsider');
+
+  const playlist: Playlist = {
+    id: 'pl-collab-1',
+    title: 'Road Trip',
+    description: 'Friends mix',
+    ownerId: owner.id,
+    ownerName: owner.displayName,
+    isPublic: false,
+    isCollaborative: true,
+    inviteCode: generatePlaylistInviteCode(),
+    revision: 1,
+    collaborators: [],
+    trackAttribution: {},
+    coverUrl: '',
+    trackIds: ['trk-1'],
+    likeCount: 0,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  assert.match(playlist.inviteCode || '', /^[A-Z2-9]{8}$/);
+  assert.equal(canManagePlaylistMetadata(playlist, owner.id), true);
+  assert.equal(canManagePlaylistMetadata(playlist, collab.id), false);
+  assert.equal(canViewPlaylist(playlist, outsider.id), false);
+  assert.equal(canEditPlaylistTracks(playlist, outsider.id), false);
+
+  const addRes = addCollaboratorToPlaylist(playlist, collab);
+  assert.equal(addRes.ok, true);
+  assert.equal(canViewPlaylist(playlist, collab.id), true);
+  assert.equal(canEditPlaylistTracks(playlist, collab.id), true);
+  assert.equal(canManagePlaylistMetadata(playlist, collab.id), false);
+
+  // Revision conflict merge: owner adds trk-2 (rev -> 3), then collab submits stale baseRevision=2 with trk-3
+  const revBefore = playlist.revision ?? 1;
+  const ownerEdit = applyPlaylistTracksMutation({
+    playlist,
+    actor: owner,
+    nextTrackIds: ['trk-1', 'trk-2'],
+    baseRevision: revBefore,
+  });
+  assert.equal(ownerEdit.ok, true);
+  assert.equal(playlist.trackAttribution?.['trk-2']?.addedByUserId, owner.id);
+
+  const staleCollabEdit = applyPlaylistTracksMutation({
+    playlist,
+    actor: collab,
+    nextTrackIds: ['trk-1', 'trk-3'],
+    baseRevision: revBefore,
+  });
+  assert.equal(staleCollabEdit.ok, true);
+  if (staleCollabEdit.ok) {
+    assert.equal(staleCollabEdit.conflictMerged, true);
+    assert.ok(staleCollabEdit.playlist.trackIds.includes('trk-2'), 'Remote track added by owner must be preserved on conflict');
+    assert.ok(staleCollabEdit.playlist.trackIds.includes('trk-3'), 'Collaborator new track must be included');
+    assert.equal(staleCollabEdit.playlist.trackAttribution?.['trk-3']?.addedByUserId, collab.id);
+  }
+
+  // Enforce 500-track cap
+  const tooManyTracks = Array.from({ length: MAX_PLAYLIST_TRACKS + 1 }, (_, i) => `trk-cap-${i}`);
+  const overCapRes = applyPlaylistTracksMutation({
+    playlist,
+    actor: owner,
+    nextTrackIds: tooManyTracks,
+  });
+  assert.equal(overCapRes.ok, false);
+
+  // Enforce 20-collaborator cap (collab is already 1 of 20)
+  for (let i = 2; i <= MAX_PLAYLIST_COLLABORATORS; i += 1) {
+    const u = makeTestUser(`u-c-${i}`, `c${i}`);
+    const r = addCollaboratorToPlaylist(playlist, u);
+    assert.equal(r.ok, true);
+  }
+  const twentyFirst = addCollaboratorToPlaylist(playlist, makeTestUser('u-c-21', 'c21'));
+  assert.equal(twentyFirst.ok, false);
+});
+
+test('Listening Stats (Wrapped) counts plays after 30s or 50%, computes timeframes, minutes, and consecutive-day streaks', () => {
+  const nowMs = Date.parse('2026-12-11T15:00:00.000Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  const t1 = makeTestTrack('trk-s1', 'Devara', 'Anirudh Ravichander', 'vidDevr0001');
+  const t2 = makeTestTrack('trk-s2', 'Kesariya', 'Arijit Singh', 'vidKesa0002');
+  const shortTrack = { ...makeTestTrack('trk-s3', 'Interlude', 'A.R. Rahman', 'vidIntr0003'), durationSeconds: 40 };
+
+  const history: ListeningHistoryEntry[] = [
+    // Today: qualified (>=30s)
+    {
+      id: 'h1',
+      userId: 'u1',
+      trackId: t1.id,
+      playedAt: new Date(nowMs - 1000).toISOString(),
+      progressSeconds: 180,
+      durationSeconds: 210,
+      skipped: false,
+      eventType: 'play',
+      trackSnapshot: t1,
+    },
+    // Yesterday: qualified (>=50% of 40s = 22s)
+    {
+      id: 'h2',
+      userId: 'u1',
+      trackId: shortTrack.id,
+      playedAt: new Date(nowMs - dayMs).toISOString(),
+      progressSeconds: 22,
+      durationSeconds: 40,
+      skipped: false,
+      eventType: 'play',
+      trackSnapshot: shortTrack,
+    },
+    // 2 days ago: qualified
+    {
+      id: 'h3',
+      userId: 'u1',
+      trackId: t1.id,
+      playedAt: new Date(nowMs - 2 * dayMs).toISOString(),
+      progressSeconds: 120,
+      durationSeconds: 210,
+      skipped: false,
+      eventType: 'play',
+      trackSnapshot: t1,
+    },
+    // Today: skipped (must NOT count)
+    {
+      id: 'h4',
+      userId: 'u1',
+      trackId: t2.id,
+      playedAt: new Date(nowMs - 5000).toISOString(),
+      progressSeconds: 10,
+      durationSeconds: 210,
+      skipped: true,
+      eventType: 'skip',
+      trackSnapshot: t2,
+    },
+    // 15 days ago: counts in month & all, NOT week
+    {
+      id: 'h5',
+      userId: 'u1',
+      trackId: t2.id,
+      playedAt: new Date(nowMs - 15 * dayMs).toISOString(),
+      progressSeconds: 210,
+      durationSeconds: 210,
+      skipped: false,
+      eventType: 'play',
+      trackSnapshot: t2,
+    },
+    // 45 days ago: counts in all only
+    {
+      id: 'h6',
+      userId: 'u1',
+      trackId: t2.id,
+      playedAt: new Date(nowMs - 45 * dayMs).toISOString(),
+      progressSeconds: 210,
+      durationSeconds: 210,
+      skipped: false,
+      eventType: 'play',
+      trackSnapshot: t2,
+    },
+  ];
+
+  assert.equal(isHistoryEntryCountedPlay(history[0]), true);
+  assert.equal(isHistoryEntryCountedPlay(history[1]), true);
+  assert.equal(isHistoryEntryCountedPlay(history[3]), false);
+
+  const streak = computeListeningStreak(history.filter(isHistoryEntryCountedPlay), nowMs);
+  assert.equal(streak.currentStreakDays, 3);
+  assert.equal(streak.longestStreakDays, 3);
+
+  const weekStats = computeListeningStats({ history, timeframe: 'week', nowMs });
+  assert.equal(weekStats.totalPlays, 3);
+  assert.equal(weekStats.topSongs[0].trackId, t1.id);
+  assert.equal(weekStats.topArtists[0].artistName, 'Anirudh Ravichander');
+  assert.equal(weekStats.streakDays, 3);
+
+  const monthStats = computeListeningStats({ history, timeframe: 'month', nowMs });
+  assert.equal(monthStats.totalPlays, 4);
+
+  const allStats = computeListeningStats({ history, timeframe: 'all', nowMs });
+  assert.equal(allStats.totalPlays, 5);
+  assert.ok(allStats.totalMinutes >= 12);
+});
+
+test('Indic transliteration converts Telugu, Hindi, Tamil & Kannada into Romanized English letters, caches per track, and handles missing GEMINI_API_KEY gracefully', async () => {
+  assert.equal(detectIndicScript('నమస్తే ప్రపంచం'), 'telugu');
+  assert.equal(detectIndicScript('नमस्ते दुनिया'), 'hindi');
+  assert.equal(detectIndicScript('வணக்கம் உலகம்'), 'tamil');
+  assert.equal(detectIndicScript('ನಮಸ್ಕಾರ ಜಗತ್ತು'), 'kannada');
+
+  assert.match(transliterateIndicText('నమస్తే'), /namaste/i);
+  assert.match(transliterateIndicText('नमस्ते'), /namaste/i);
+  assert.match(transliterateIndicText('வணக்கம்'), /vanakkam/i);
+  assert.match(transliterateIndicText('ನಮಸ್ಕಾರ'), /namaskaara/i);
+
+  const lines = [
+    { timeSeconds: 5, text: 'నమస్తే మిత్రమా' },
+    { timeSeconds: 12, text: 'పాట పాడుదాం' },
+  ];
+  const ruleOut = transliterateLyricLinesRuleBased(lines);
+  assert.equal(ruleOut.sourceScript, 'telugu');
+  assert.equal(ruleOut.lines.length, 2);
+  assert.equal(ruleOut.lines[0].timeSeconds, 5);
+  assert.equal(ruleOut.lines[1].timeSeconds, 12);
+
+  const cache = new Map<string, TransliterationCacheRecord>();
+  const persistence = {
+    getCached: async (id: string) => cache.get(id) ?? null,
+    saveCached: async (rec: TransliterationCacheRecord) => {
+      cache.set(rec.trackId, rec);
+    },
+  };
+
+  const first = await transliterateTrackLyrics({
+    trackId: 'trk-telugu-1',
+    lines,
+    persistence,
+    geminiApiKey: '',
+  });
+  assert.equal(first.available, true);
+  assert.equal(first.fromCache, false);
+  assert.equal(first.record?.provider, 'rule');
+
+  const second = await transliterateTrackLyrics({
+    trackId: 'trk-telugu-1',
+    lines,
+    persistence,
+    geminiApiKey: '',
+  });
+  assert.equal(second.available, true);
+  assert.equal(second.fromCache, true);
+
+  // Non-Indic script (Japanese) without GEMINI_API_KEY returns friendly message, never crashes
+  const missingKeyRes = await transliterateTrackLyrics({
+    trackId: 'trk-jp-1',
+    lines: [{ timeSeconds: 1, text: 'こんにちは世界音楽' }],
+    persistence,
+    geminiApiKey: '',
+  });
+  assert.equal(missingKeyRes.available, false);
+  assert.equal(missingKeyRes.message, MISSING_GEMINI_TRANSLIT_MESSAGE);
+});
+
+test('Jam QR codes, /j/<code> and /p/<code> deep links, unguessable codes, and 50-participant cap', () => {
+  const code1 = generateJamRoomCode();
+  const code2 = generateJamRoomCode();
+  assert.match(code1, /^[A-Z2-9]{8}$/);
+  assert.notEqual(code1, code2);
+  assert.equal(MAX_JAM_PARTICIPANTS, 50);
+
+  assert.deepEqual(parseSocialDeepLinkPath('/j/K8M2P9Q4'), {
+    kind: 'jam',
+    code: 'K8M2P9Q4',
+    isValid: true,
+  });
+  assert.deepEqual(parseSocialDeepLinkPath('/p/X7Y8Z9W2'), {
+    kind: 'playlist',
+    code: 'X7Y8Z9W2',
+    isValid: true,
+  });
+  assert.equal(parseSocialDeepLinkPath('/j/bad!code').isValid, false);
+  assert.equal(parseSocialDeepLinkPath('/home').kind, 'none');
+
+  const jamUrl = buildJamJoinUrl('https://aurix.onrender.com/', 'K8M2P9Q4');
+  assert.equal(jamUrl, 'https://aurix.onrender.com/j/K8M2P9Q4');
+  assert.equal(extractJamCodeFromQrText(jamUrl), 'K8M2P9Q4');
+  assert.equal(extractJamCodeFromQrText('K8M2P9Q4'), 'K8M2P9Q4');
+  assert.equal(extractJamCodeFromQrText('https://aurix.app/?room=AURX-1234'), 'AURX-1234');
+  assert.equal(extractJamCodeFromQrText('not valid code!'), null);
+
+  assert.equal(
+    buildPlaylistInviteUrl('https://aurix.onrender.com', 'ABCD2345'),
+    'https://aurix.onrender.com/p/ABCD2345'
+  );
+});
+
+test('Push notifications validate HTTPS endpoints, respect quiet hours & per-type toggles, enforce 5/hr cap, and prune expired subscriptions', async () => {
+  assert.equal(
+    pushSubscriptionInputSchema.safeParse({
+      endpoint: 'https://fcm.googleapis.com/fcm/send/abc123',
+      keys: { p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa', auth: 'tBHItJI5svbp' },
+    }).success,
+    true
+  );
+  // Reject non-HTTPS or private/loopback URLs (SSRF guard)
+  assert.equal(
+    pushSubscriptionInputSchema.safeParse({
+      endpoint: 'http://127.0.0.1:8080/push',
+      keys: { p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa', auth: 'tBHItJI5svbp' },
+    }).success,
+    false
+  );
+
+  // Quiet hours overnight wrap (23:00 -> 07:00)
+  const quietPrefs = makeTestPreferences({
+    quietHoursEnabled: true,
+    quietHoursStart: '23:00',
+    quietHoursEnd: '07:00',
+  });
+  assert.equal(isWithinQuietHours(quietPrefs, new Date(2026, 11, 11, 23, 30)), true);
+  assert.equal(isWithinQuietHours(quietPrefs, new Date(2026, 11, 11, 3, 15)), true);
+  assert.equal(isWithinQuietHours(quietPrefs, new Date(2026, 11, 11, 14, 0)), false);
+
+  assert.equal(isPushCategoryEnabled(makeTestPreferences({ notifyJamStarted: false }), 'jam_started'), false);
+  assert.equal(isPushCategoryEnabled(makeTestPreferences({ pushEnabled: false }), 'friend_request'), false);
+
+  const subs: StoredPushSubscription[] = [
+    {
+      id: 'sub-ok',
+      userId: 'u1',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/good',
+      p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa',
+      auth: 'tBHItJI5svbp',
+      deviceLabel: 'Chrome',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'sub-gone',
+      userId: 'u1',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/expired',
+      p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa',
+      auth: 'tBHItJI5svbp',
+      deviceLabel: 'Safari',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+  const deliveryLog: PushDeliveryLogEntry[] = [];
+  const removed: string[] = [];
+  const now = new Date('2026-12-11T14:00:00.000Z');
+
+  const dispatchRes = await dispatchPushToUser(
+    {
+      userId: 'u1',
+      preferences: makeTestPreferences(),
+      payload: {
+        title: 'Friend started a Jam',
+        body: 'Join now',
+        url: '/j/K8M2P9Q4',
+        category: 'jam_started',
+      },
+    },
+    {
+      subscriptions: subs,
+      deliveryLog,
+      removeSubscriptionByEndpoint: (ep) => removed.push(ep),
+      recordDelivery: (entry) => deliveryLog.push(entry),
+      sender: async (sub) => {
+        if (sub.endpoint.endsWith('/expired')) {
+          const err = new Error('Gone') as Error & { statusCode: number };
+          err.statusCode = 410;
+          throw err;
+        }
+      },
+      now,
+    }
+  );
+
+  assert.equal(dispatchRes.sent, 1);
+  assert.deepEqual(dispatchRes.expiredRemoved, ['https://fcm.googleapis.com/fcm/send/expired']);
+  assert.deepEqual(removed, ['https://fcm.googleapis.com/fcm/send/expired']);
+
+  // Fill delivery log up to 5/hour cap -> next dispatch must be rate limited
+  for (let i = deliveryLog.length; i < MAX_PUSH_PER_HOUR_PER_USER; i += 1) {
+    deliveryLog.push({
+      id: `pdl-${i}`,
+      userId: 'u1',
+      category: 'friend_request',
+      sentAt: new Date(now.getTime() - i * 60_000).toISOString(),
+    });
+  }
+  assert.equal(countRecentUserPushDeliveries(deliveryLog, 'u1', now.getTime()), 5);
+
+  const cappedRes = await dispatchPushToUser(
+    {
+      userId: 'u1',
+      preferences: makeTestPreferences(),
+      payload: {
+        title: 'Another ping',
+        body: 'Rate capped',
+        url: '/?tab=friends',
+        category: 'friend_request',
+      },
+    },
+    {
+      subscriptions: [subs[0]],
+      deliveryLog,
+      removeSubscriptionByEndpoint: () => {},
+      recordDelivery: (entry) => deliveryLog.push(entry),
+      sender: async () => {},
+      now,
+    }
+  );
+  assert.equal(cappedRes.sent, 0);
+  assert.equal(cappedRes.skippedReason, 'rate_limited');
+});
+
+test('Song of the Day prioritizes friends -> user taste -> trending, enforces 14-day no-repeat, and caches once per day', () => {
+  const now = new Date('2026-12-11T10:00:00.000Z');
+  const tFriend1 = makeTestTrack('trk-f1', 'Natu Natu', 'Rahul Sipligunj', 'vidNatu0001');
+  const tFriend2 = makeTestTrack('trk-f2', 'Arabic Kuthu', 'Anirudh Ravichander', 'vidArab0002');
+  const tTaste = makeTestTrack('trk-t1', 'Tum Hi Ho', 'Arijit Singh', 'vidTumh0003');
+  const tTrend = makeTestTrack('trk-tr1', 'Vande Mataram', 'A.R. Rahman', 'vidVand0004');
+
+  const recentHistory: SongOfTheDayRecord[] = [
+    {
+      userId: 'u1',
+      dateKey: '2026-12-05', // 6 days ago -> within 14-day no-repeat window!
+      trackId: tFriend1.id,
+      track: tFriend1,
+      source: 'friends',
+      reason: 'Previous pick',
+      createdAt: '2026-12-05T10:00:00.000Z',
+    },
+  ];
+
+  // Friends played tFriend1 twice (excluded by 14-day window) and tFriend2 once -> picks tFriend2
+  const pick1 = pickSongOfTheDay({
+    userId: 'u1',
+    historyRecords: recentHistory,
+    friendPlayEntries: [
+      { id: 'fp1', userId: 'u2', trackId: tFriend1.id, playedAt: now.toISOString(), progressSeconds: 120, skipped: false, trackSnapshot: tFriend1 },
+      { id: 'fp2', userId: 'u3', trackId: tFriend1.id, playedAt: now.toISOString(), progressSeconds: 120, skipped: false, trackSnapshot: tFriend1 },
+      { id: 'fp3', userId: 'u2', trackId: tFriend2.id, playedAt: now.toISOString(), progressSeconds: 120, skipped: false, trackSnapshot: tFriend2 },
+    ],
+    userPlayEntries: [
+      { id: 'up1', userId: 'u1', trackId: tTaste.id, playedAt: now.toISOString(), progressSeconds: 150, skipped: false, trackSnapshot: tTaste },
+    ],
+    trendingPool: [tTrend],
+    catalogTracks: [tFriend1, tFriend2, tTaste, tTrend],
+    now,
+  });
+
+  assert.ok(pick1);
+  assert.equal(pick1.fromCache, false);
+  assert.equal(pick1.record.source, 'friends');
+  assert.equal(pick1.record.trackId, tFriend2.id);
+  assert.equal(SONG_OF_THE_DAY_NO_REPEAT_DAYS, 14);
+
+  // Calling again same day with pick1 saved in history returns cached pick
+  const pickCached = pickSongOfTheDay({
+    userId: 'u1',
+    historyRecords: [...recentHistory, pick1.record],
+    friendPlayEntries: [],
+    userPlayEntries: [],
+    trendingPool: [tTrend],
+    catalogTracks: [tTrend],
+    now,
+  });
+  assert.ok(pickCached);
+  assert.equal(pickCached.fromCache, true);
+  assert.equal(pickCached.record.trackId, tFriend2.id);
+
+  // Without friends' plays, falls back to user's taste; without taste, falls back to trending pool
+  const tastePick = pickSongOfTheDay({
+    userId: 'u1',
+    historyRecords: [],
+    friendPlayEntries: [],
+    userPlayEntries: [
+      { id: 'up1', userId: 'u1', trackId: tTaste.id, playedAt: now.toISOString(), progressSeconds: 150, skipped: false, trackSnapshot: tTaste },
+    ],
+    trendingPool: [tTrend],
+    catalogTracks: [tTaste, tTrend],
+    now,
+  });
+  assert.equal(tastePick?.record.source, 'taste');
+  assert.equal(tastePick?.record.trackId, tTaste.id);
+
+  const trendPick = pickSongOfTheDay({
+    userId: 'u1',
+    historyRecords: [],
+    friendPlayEntries: [],
+    userPlayEntries: [],
+    trendingPool: [tTrend],
+    catalogTracks: [],
+    now,
+  });
+  assert.equal(trendPick?.record.source, 'trending');
+  assert.equal(trendPick?.record.trackId, tTrend.id);
+});
+
+test('Feedback form validation sanitizes input, enforces bounds, and migration 0009 enables RLS on every new table', () => {
+  assert.equal(validateFeedbackPayload({ category: 'bug', message: 'hi' }).ok, false);
+  assert.equal(validateFeedbackPayload({ category: 'invalid', message: 'Valid message here' }).ok, false);
+  assert.equal(validateFeedbackPayload({ category: 'feature', message: 'x'.repeat(1001) }).ok, false);
+
+  const ok = validateFeedbackPayload({
+    category: 'feature',
+    message: '  Love the <b>liquid glass</b> design!  ',
+    rating: 5,
+  });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.data.category, 'feature');
+    assert.equal(ok.data.rating, 5);
+    assert.ok(!ok.data.message.includes('<'));
+  }
+
+  const migrationSql = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/0009_friends_collab_stats_translit_push_sotd.sql'),
+    'utf8'
+  );
+  for (const table of [
+    'friend_listening_activity',
+    'playlist_collaborators',
+    'playlist_invite_links',
+    'playlist_track_entries',
+    'lyric_transliterations',
+    'push_subscriptions',
+    'push_delivery_log',
+    'song_of_the_day_history',
+    'user_feedback',
+  ]) {
+    assert.match(
+      migrationSql,
+      new RegExp(`alter table public\\.${table} enable row level security`, 'i'),
+      `Migration 0009 must enable RLS on public.${table}`
+    );
+  }
+});
+
+
 
 
 

@@ -9,8 +9,12 @@ import type {
   ModerationReport,
   NotificationItem,
   Playlist,
+  SongOfTheDayRecord,
+  StoredPushSubscription,
   Track,
   TrackLyrics,
+  TransliterationCacheRecord,
+  UserFeedbackEntry,
   UserPreferences,
   UserProfile,
 } from '../src/types/aurix.ts';
@@ -20,6 +24,7 @@ import type {
   PersistedSearchCacheEntry,
   PersistedYouTubeQuotaState,
 } from './youtubeQuota.ts';
+import type { StoredSongShareLink } from './shareLinks.ts';
 
 export interface SupabaseSyncResult {
   configured: boolean;
@@ -402,6 +407,8 @@ function defaultUserPreferencesRow(raw?: Partial<UserPreferences> | null): UserP
       raw?.showListeningActivity === 'everyone' || raw?.showListeningActivity === 'nobody'
         ? raw.showListeningActivity
         : 'friends',
+    privateSession: Boolean(raw?.privateSession),
+    keepScreenOn: Boolean(raw?.keepScreenOn),
     allowFriendRequests: raw?.allowFriendRequests === 'nobody' ? 'nobody' : 'everyone',
     allowJamInvites:
       raw?.allowJamInvites === 'everyone' || raw?.allowJamInvites === 'nobody'
@@ -409,9 +416,15 @@ function defaultUserPreferencesRow(raw?: Partial<UserPreferences> | null): UserP
         : 'friends',
     publicPlaylistsDefault: raw?.publicPlaylistsDefault !== false,
     appearOnline: raw?.appearOnline !== false,
+    pushEnabled: Boolean(raw?.pushEnabled),
     notifyFriendRequests: raw?.notifyFriendRequests !== false,
     notifyJamInvites: raw?.notifyJamInvites !== false,
+    notifyJamStarted: raw?.notifyJamStarted !== false,
+    notifyPlaylistInvite: raw?.notifyPlaylistInvite !== false,
     notifyArtistReleases: raw?.notifyArtistReleases !== false,
+    quietHoursEnabled: Boolean(raw?.quietHoursEnabled),
+    quietHoursStart: typeof raw?.quietHoursStart === 'string' ? raw.quietHoursStart : '23:00',
+    quietHoursEnd: typeof raw?.quietHoursEnd === 'string' ? raw.quietHoursEnd : '07:00',
   };
 }
 
@@ -1094,6 +1107,327 @@ export async function upsertYouTubeDailyQuotaToSupabase(
   });
   return Boolean(resp && resp.ok);
 }
+
+interface SupabaseShareLinkRow {
+  code?: string;
+  song_key?: string;
+  track_id?: string;
+  youtube_video_id?: string | null;
+  title?: string;
+  artist_name?: string;
+  album_title?: string | null;
+  cover_url?: string | null;
+  duration_seconds?: number | null;
+  genre?: string | null;
+  industry?: string | null;
+  created_by?: string | null;
+  created_at?: string | null;
+  open_count?: number | null;
+}
+
+function mapRowToShareLink(row: SupabaseShareLinkRow): StoredSongShareLink | null {
+  if (!row.code || !row.song_key || !row.track_id) return null;
+  const industry =
+    row.industry === 'tollywood' ||
+    row.industry === 'bollywood' ||
+    row.industry === 'kollywood' ||
+    row.industry === 'sandalwood'
+      ? row.industry
+      : null;
+  return {
+    code: String(row.code),
+    songKey: String(row.song_key),
+    trackId: String(row.track_id),
+    youtubeVideoId: row.youtube_video_id ? String(row.youtube_video_id) : null,
+    title: String(row.title || ''),
+    artistName: String(row.artist_name || ''),
+    albumTitle: row.album_title ? String(row.album_title) : null,
+    coverUrl: row.cover_url ? String(row.cover_url) : null,
+    durationSeconds: Number(row.duration_seconds) || 210,
+    genre: row.genre ? String(row.genre) : null,
+    industry,
+    createdBy: row.created_by ? String(row.created_by) : null,
+    createdAt: row.created_at || new Date().toISOString(),
+    openCount: Math.max(0, Math.floor(Number(row.open_count) || 0)),
+  };
+}
+
+export async function loadShareLinkByCodeFromSupabase(
+  code: string
+): Promise<StoredSongShareLink | null> {
+  if (!isSupabaseConfigured() || !code) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?code=eq.${encodeURIComponent(code)}&select=*&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseShareLinkRow[];
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    return row ? mapRowToShareLink(row) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadShareLinkBySongKeyFromSupabase(
+  songKey: string
+): Promise<StoredSongShareLink | null> {
+  if (!isSupabaseConfigured() || !songKey) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?song_key=eq.${encodeURIComponent(songKey)}&select=*&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseShareLinkRow[];
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    return row ? mapRowToShareLink(row) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertShareLinkToSupabase(record: StoredSongShareLink): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record?.code) return false;
+  const resp = await supabaseRestRequest('/rest/v1/song_share_links?on_conflict=code', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4500,
+    body: [
+      {
+        code: record.code,
+        song_key: record.songKey,
+        track_id: record.trackId,
+        youtube_video_id: record.youtubeVideoId,
+        title: record.title,
+        artist_name: record.artistName,
+        album_title: record.albumTitle,
+        cover_url: record.coverUrl,
+        duration_seconds: record.durationSeconds,
+        genre: record.genre,
+        industry: record.industry,
+        created_by: record.createdBy,
+        created_at: record.createdAt,
+        open_count: record.openCount,
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function incrementShareLinkOpenCountInSupabase(
+  code: string
+): Promise<number | null> {
+  if (!isSupabaseConfigured() || !code) return null;
+  const existing = await loadShareLinkByCodeFromSupabase(code);
+  if (!existing) return null;
+  const nextCount = Math.max(0, existing.openCount) + 1;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?code=eq.${encodeURIComponent(code)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      timeoutMs: 3500,
+      body: { open_count: nextCount },
+    }
+  );
+  return resp && resp.ok ? nextCount : null;
+}
+
+export async function loadUserShareLinksFromSupabase(
+  userId: string
+): Promise<StoredSongShareLink[] | null> {
+  if (!isSupabaseConfigured() || !userId) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?created_by=eq.${encodeURIComponent(userId)}&select=*&order=created_at.desc&limit=50`,
+    { timeoutMs: 4000 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseShareLinkRow[];
+    if (!Array.isArray(rows)) return [];
+    return rows.map(mapRowToShareLink).filter((r): r is StoredSongShareLink => Boolean(r));
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MIGRATION 0009 TABLES: TRANSLITERATIONS, FRIEND ACTIVITY, PUSH, SOTD, FEEDBACK
+// ---------------------------------------------------------------------------
+
+export async function loadTransliterationFromSupabase(
+  trackId: string
+): Promise<TransliterationCacheRecord | null> {
+  if (!isSupabaseConfigured() || !trackId) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/lyric_transliterations?track_id=eq.${encodeURIComponent(trackId)}&select=*&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{
+      track_id?: string;
+      source_script?: string;
+      lines?: TransliterationCacheRecord['lines'];
+      provider?: string;
+      created_at?: string;
+    }>;
+    const r = Array.isArray(rows) ? rows[0] : undefined;
+    if (!r?.track_id || !Array.isArray(r.lines)) return null;
+    return {
+      trackId: String(r.track_id),
+      sourceScript:
+        r.source_script === 'telugu' ||
+        r.source_script === 'hindi' ||
+        r.source_script === 'tamil' ||
+        r.source_script === 'kannada' ||
+        r.source_script === 'latin'
+          ? r.source_script
+          : 'other',
+      provider: r.provider === 'gemini' ? 'gemini' : 'rule',
+      lines: r.lines,
+      createdAt: r.created_at || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertTransliterationToSupabase(
+  record: TransliterationCacheRecord
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.trackId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/lyric_transliterations?on_conflict=track_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4000,
+    body: [
+      {
+        track_id: record.trackId,
+        source_script: record.sourceScript,
+        lines: record.lines,
+        provider: record.provider,
+        created_at: record.createdAt,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertFriendActivityToSupabase(record: {
+  userId: string;
+  trackId: string | null;
+  trackSnapshot: Track | null;
+  jamRoomId: string | null;
+  jamRoomCode: string | null;
+  isPlaying: boolean;
+  shareEnabled: boolean;
+  privateSession: boolean;
+  updatedAt: string;
+}): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.userId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/friend_listening_activity?on_conflict=user_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        user_id: record.userId,
+        track_id: record.trackId,
+        track_snapshot: record.trackSnapshot,
+        jam_room_id: record.jamRoomId,
+        jam_room_code: record.jamRoomCode,
+        is_playing: record.isPlaying,
+        share_enabled: record.shareEnabled,
+        private_session: record.privateSession,
+        updated_at: record.updatedAt,
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertPushSubscriptionToSupabase(
+  sub: StoredPushSubscription
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !sub.endpoint) return false;
+  const resp = await supabaseRestRequest('/rest/v1/push_subscriptions?on_conflict=endpoint', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: sub.id,
+        user_id: sub.userId,
+        endpoint: sub.endpoint,
+        p256dh: sub.p256dh,
+        auth: sub.auth,
+        device_label: sub.deviceLabel,
+        created_at: sub.createdAt,
+        updated_at: sub.updatedAt,
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function deletePushSubscriptionFromSupabase(endpoint: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !endpoint) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/push_subscriptions?endpoint=eq.${encodeURIComponent(endpoint)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertSongOfTheDayToSupabase(record: SongOfTheDayRecord): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.userId || !record.dateKey) return false;
+  const resp = await supabaseRestRequest(
+    '/rest/v1/song_of_the_day_history?on_conflict=user_id,date_key',
+    {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      timeoutMs: 3500,
+      body: [
+        {
+          user_id: record.userId,
+          date_key: record.dateKey,
+          track_id: record.trackId,
+          track_snapshot: record.track,
+          source: record.source,
+          reason: record.reason,
+          created_at: record.createdAt,
+        },
+      ],
+    }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertUserFeedbackToSupabase(entry: UserFeedbackEntry): Promise<boolean> {
+  if (!isSupabaseConfigured() || !entry.id) return false;
+  const resp = await supabaseRestRequest('/rest/v1/user_feedback', {
+    method: 'POST',
+    prefer: 'return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: entry.id,
+        user_id: entry.userId,
+        category: entry.category,
+        message: entry.message,
+        rating: entry.rating,
+        created_at: entry.createdAt,
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+
 
 
 

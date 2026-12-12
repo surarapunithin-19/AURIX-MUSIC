@@ -50,10 +50,10 @@ export const SleepTimerSheet: React.FC = () => {
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16 }}
           onClick={closeSleepTimer}
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-[80] liquid-glass-menu-backdrop flex items-end sm:items-center justify-center pt-[max(1rem,env(safe-area-inset-top))] sm:p-4"
         >
           <motion.div
-            initial={{ y: 36, opacity: 0.9 }}
+            initial={{ y: 36, opacity: 0.92 }}
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 36, opacity: 0 }}
             transition={{ type: 'spring', stiffness: 420, damping: 34 }}
@@ -66,9 +66,9 @@ export const SleepTimerSheet: React.FC = () => {
               }
             }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md liquid-glass-sheet rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-4"
+            className="w-full sm:max-w-[420px] liquid-glass-menu-sheet rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-4 overflow-y-auto"
           >
-            <div className="sm:hidden w-10 h-1 rounded-full bg-white/25 mx-auto" />
+            <div className="w-10 h-1.5 rounded-full bg-white/30 mx-auto" />
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-full liquid-glass-pill flex items-center justify-center text-[#F5F5F5]">

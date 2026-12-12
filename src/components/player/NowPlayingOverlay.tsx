@@ -4,10 +4,13 @@ import {
   ArrowDown,
   ArrowUp,
   ChevronDown,
+  ExternalLink,
   Heart,
   ListMusic,
+  Loader2,
   Mic2,
   Moon,
+  MoreVertical,
   Pause,
   Play,
   Repeat,
@@ -22,8 +25,10 @@ import { usePlayer } from '../../context/PlayerContext';
 import { useAdaptiveArtworkColor } from '../../hooks/useAdaptiveArtworkColor';
 import { aurixApi } from '../../services/api';
 import { useAurixStore } from '../../store/useAurixStore';
+import type { LyricsDisplayMode, TransliteratedLyricLine } from '../../types/aurix';
 import { formatDuration, getActiveLyricIndex } from '../../utils/audioSync';
 import { formatSleepCountdown } from '../../utils/playerHelpers';
+import { buildYouTubeWatchUrl } from '../../utils/wakeLock';
 import { Artwork } from '../common/Artwork';
 import { AdaptiveGlowBackdrop } from './AdaptiveGlowBackdrop';
 import { LiquidVolumeSlider } from './LiquidVolumeSlider';
@@ -68,12 +73,18 @@ export const NowPlayingOverlay: React.FC = () => {
     updatePlaylist,
     pushToast,
     recordListeningEvent,
+    openSongMenu,
+    openShareSong,
     user,
     guestId,
   } = useAurixStore();
 
   const [rightTab, setRightTab] = useState<'lyrics' | 'queue'>('lyrics');
   const [autoScrollLyrics, setAutoScrollLyrics] = useState(true);
+  const [lyricsMode, setLyricsMode] = useState<LyricsDisplayMode>('original');
+  const [translitLoading, setTranslitLoading] = useState(false);
+  const [translitNotice, setTranslitNotice] = useState<string | null>(null);
+  const [translitCache, setTranslitCache] = useState<Record<string, TransliteratedLyricLine[]>>({});
   const [showPlaylistPicker, setShowPlaylistPicker] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
@@ -112,18 +123,62 @@ export const NowPlayingOverlay: React.FC = () => {
     }
   }, [activeLyricIdx, autoScrollLyrics, isNowPlayingOpen, lyrics?.isSynced]);
 
+  useEffect(() => {
+    setTranslitNotice(null);
+  }, [currentTrack?.id]);
+
+  useEffect(() => {
+    if (
+      !isNowPlayingOpen ||
+      !currentTrack ||
+      lyricsMode === 'original' ||
+      !lyrics ||
+      lyrics.lines.length === 0
+    ) {
+      return;
+    }
+    if (translitCache[currentTrack.id]) return;
+
+    let cancelled = false;
+    setTranslitLoading(true);
+    setTranslitNotice(null);
+    aurixApi
+      .transliterateLyrics(currentTrack.id, {
+        title: currentTrack.title,
+        artist: currentTrack.artistName,
+        lines: lyrics.lines,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.available && res.lines && res.lines.length > 0) {
+          setTranslitCache((prev) => ({ ...prev, [currentTrack.id]: res.lines! }));
+        }
+        if (res.message) {
+          setTranslitNotice(res.message);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTranslitNotice('English letters are temporarily unavailable for this track.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTranslitLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isNowPlayingOpen, currentTrack, lyricsMode, lyrics, translitCache]);
+
   if (!currentTrack) return null;
 
   const isLiked = favourites.includes(currentTrack.id);
+  const youtubeWatchUrl = buildYouTubeWatchUrl(currentTrack.youtubeVideoId, currentTime);
+  const activeTranslitLines = translitCache[currentTrack.id] ?? null;
 
-  const handleShare = async () => {
-    const shareText = `${currentTrack.title} — ${currentTrack.artistName} on AURIX`;
-    try {
-      await navigator.clipboard.writeText(`${shareText} (${window.location.origin})`);
-      pushToast('Track link copied to clipboard');
-    } catch {
-      pushToast(shareText);
-    }
+  const handleShare = () => {
+    openShareSong(currentTrack);
   };
 
   return (
@@ -286,10 +341,20 @@ export const NowPlayingOverlay: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleShare}
-                    aria-label="Share track"
-                    className="glass-tap w-11 h-11 flex items-center justify-center rounded-full text-[#C0C0C0] hover:text-[#F5F5F5] hover:bg-white/10"
+                    aria-label="Share song"
+                    data-testid="now-playing-share-button"
+                    className="glass-tap w-11 h-11 flex items-center justify-center rounded-full text-[#ffb347] hover:bg-white/10"
                   >
                     <Share2 className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openSongMenu(currentTrack)}
+                    aria-label={`More options for ${currentTrack.title}`}
+                    data-testid="now-playing-options-button"
+                    className="glass-tap w-11 h-11 flex items-center justify-center rounded-full text-[#E5E5E5] hover:text-white hover:bg-white/10"
+                  >
+                    <MoreVertical className="w-5 h-5" />
                   </button>
                 </div>
               </div>
@@ -412,6 +477,25 @@ export const NowPlayingOverlay: React.FC = () => {
                 </button>
               </div>
 
+              {/* Open in YouTube (uses safe anchor tag, never window.open) */}
+              {youtubeWatchUrl && (
+                <div className="mt-4 flex flex-col items-start gap-1.5">
+                  <a
+                    href={youtubeWatchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="open-in-youtube-link"
+                    className="glass-tap min-h-[42px] inline-flex items-center gap-2 px-4 py-2 rounded-full liquid-glass-pill text-xs font-medium text-[#F5F5F7] hover:bg-white/[0.18] transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-[#FFB347]" />
+                    <span>Open in YouTube</span>
+                  </a>
+                  <p className="text-[11px] text-white/55 pl-1">
+                    Use YouTube Premium for background play.
+                  </p>
+                </div>
+              )}
+
               <AnimatePresence>
                 {showPlaylistPicker && (
                   <motion.div
@@ -481,31 +565,79 @@ export const NowPlayingOverlay: React.FC = () => {
             <div className="relative z-10 flex flex-col flex-1 min-h-0">
               {rightTab === 'lyrics' ? (
                 <>
-                  <div className="flex items-center justify-between gap-2 pb-4 border-b border-white/10">
-                    <div>
-                      <h3 className="text-sm font-semibold text-[#F5F5F5]">
-                        {lyrics
-                          ? lyrics.isSynced
-                            ? 'Synced Lyrics'
-                            : 'Lyrics (Unsynced)'
-                          : 'Lyrics'}
-                      </h3>
-                      <p className="text-xs text-[#C0C0C0]">
-                        {lyrics ? lyrics.provider : 'LRCLIB synchronized lyrics'}
-                      </p>
+                  <div className="space-y-3 pb-4 border-b border-white/10">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-[#F5F5F5]">
+                          {lyrics
+                            ? lyrics.isSynced
+                              ? 'Synced Lyrics'
+                              : 'Lyrics (Unsynced)'
+                            : 'Lyrics'}
+                        </h3>
+                        <p className="text-xs text-[#C0C0C0]">
+                          {lyrics ? lyrics.provider : 'LRCLIB synchronized lyrics'}
+                        </p>
+                      </div>
+                      {lyrics?.isSynced && (
+                        <button
+                          type="button"
+                          onClick={() => setAutoScrollLyrics((s) => !s)}
+                          className={`px-3 py-1.5 rounded-full text-xs border transition-colors ${
+                            autoScrollLyrics
+                              ? 'border-white/25 text-[#F5F5F5] bg-white/10'
+                              : 'border-white/15 text-[#B5B5B5]'
+                          }`}
+                        >
+                          Auto-scroll {autoScrollLyrics ? 'On' : 'Off'}
+                        </button>
+                      )}
                     </div>
-                    {lyrics?.isSynced && (
-                      <button
-                        type="button"
-                        onClick={() => setAutoScrollLyrics((s) => !s)}
-                        className={`px-3 py-1.5 rounded-full text-xs border transition-colors ${
-                          autoScrollLyrics
-                            ? 'border-white/25 text-[#F5F5F5] bg-white/10'
-                            : 'border-white/15 text-[#B5B5B5]'
-                        }`}
-                      >
-                        Auto-scroll {autoScrollLyrics ? 'On' : 'Off'}
-                      </button>
+
+                    {/* 3-way lyrics transliteration toggle: Original / English letters / Both */}
+                    <div
+                      role="tablist"
+                      aria-label="Lyrics script display mode"
+                      data-testid="lyrics-script-toggle"
+                      className="grid grid-cols-3 gap-1 p-1 rounded-full bg-white/[0.08] border border-white/15"
+                    >
+                      {(
+                        [
+                          { id: 'original', label: 'Original' },
+                          { id: 'latin', label: 'English letters' },
+                          { id: 'both', label: 'Both' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = lyricsMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setLyricsMode(opt.id)}
+                            className={`min-h-[34px] px-2 rounded-full text-[11px] sm:text-xs font-medium transition-all ${
+                              active
+                                ? 'bg-white text-[#08080A] shadow-sm'
+                                : 'text-white/75 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {translitLoading && lyricsMode !== 'original' && (
+                      <div className="flex items-center gap-2 text-xs text-white/75">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Converting lyrics to English letters…</span>
+                      </div>
+                    )}
+                    {translitNotice && lyricsMode !== 'original' && !translitLoading && (
+                      <p className="text-xs text-[#FFB347]/90 bg-white/[0.06] border border-white/12 rounded-xl px-3 py-2">
+                        {translitNotice}
+                      </p>
                     )}
                   </div>
 
@@ -525,6 +657,10 @@ export const NowPlayingOverlay: React.FC = () => {
                         lyrics.lines.map((line, i) => {
                           const isCurrent = i === activeLyricIdx;
                           const isPast = activeLyricIdx >= 0 && i < activeLyricIdx;
+                          const romanized = activeTranslitLines?.[i]?.latin || line.text;
+                          const showDifferentBoth =
+                            lyricsMode === 'both' &&
+                            romanized.trim().toLowerCase() !== line.text.trim().toLowerCase();
                           return (
                             <button
                               key={`${line.timeSeconds}-${i}`}
@@ -539,20 +675,58 @@ export const NowPlayingOverlay: React.FC = () => {
                                     : 'text-base sm:text-lg text-white/60 hover:text-white/95'
                               }`}
                             >
-                              {line.text}
+                              {lyricsMode === 'latin' ? (
+                                <span>{romanized}</span>
+                              ) : lyricsMode === 'both' ? (
+                                <span className="block space-y-1">
+                                  <span className="block">{line.text}</span>
+                                  {showDifferentBoth && (
+                                    <span
+                                      className={`block font-normal ${
+                                        isCurrent
+                                          ? 'text-base sm:text-lg text-[#FFB347]'
+                                          : 'text-sm text-[#FFB347]/70'
+                                      }`}
+                                    >
+                                      {romanized}
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span>{line.text}</span>
+                              )}
                             </button>
                           );
                         })
                       ) : (
                         <div className="space-y-3.5">
-                          {lyrics.lines.map((line, i) => (
-                            <p
-                              key={`${line.timeSeconds}-${i}`}
-                              className="text-base sm:text-lg text-white/85 leading-relaxed"
-                            >
-                              {line.text}
-                            </p>
-                          ))}
+                          {lyrics.lines.map((line, i) => {
+                            const romanized = activeTranslitLines?.[i]?.latin || line.text;
+                            const showDifferentBoth =
+                              lyricsMode === 'both' &&
+                              romanized.trim().toLowerCase() !== line.text.trim().toLowerCase();
+                            return (
+                              <div
+                                key={`${line.timeSeconds}-${i}`}
+                                className="text-base sm:text-lg text-white/85 leading-relaxed"
+                              >
+                                {lyricsMode === 'latin' ? (
+                                  <p>{romanized}</p>
+                                ) : lyricsMode === 'both' ? (
+                                  <>
+                                    <p>{line.text}</p>
+                                    {showDifferentBoth && (
+                                      <p className="text-sm sm:text-base text-[#FFB347]/90 mt-0.5">
+                                        {romanized}
+                                      </p>
+                                    )}
+                                  </>
+                                ) : (
+                                  <p>{line.text}</p>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )
                     ) : (
