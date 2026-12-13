@@ -19,10 +19,11 @@ interface AuthFieldErrors {
   email?: string;
   password?: string;
   confirmPassword?: string;
+  inviteCode?: string;
 }
 
 export const AuthModal: React.FC = () => {
-  const { authModalOpen, setAuthModalOpen, login, register } = useAurixStore();
+  const { authModalOpen, setAuthModalOpen, login, register, signupPolicy } = useAurixStore();
 
   const [tab, setTab] = useState<AuthTab>('login');
 
@@ -37,6 +38,7 @@ export const AuthModal: React.FC = () => {
   const [email, setEmail] = useState('');
   const [registerPassword, setRegisterPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [honeypotWebsite, setHoneypotWebsite] = useState('');
   const [showRegisterPassword, setShowRegisterPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -55,6 +57,7 @@ export const AuthModal: React.FC = () => {
     setEmail('');
     setRegisterPassword('');
     setConfirmPassword('');
+    setInviteCode('');
     setHoneypotWebsite('');
     setShowRegisterPassword(false);
     setShowConfirmPassword(false);
@@ -139,6 +142,11 @@ export const AuthModal: React.FC = () => {
     e.preventDefault();
     if (submittingRef.current) return;
 
+    if (!signupPolicy.allowSignups) {
+      setFormError('New sign-ups are currently paused. Please try again later.');
+      return;
+    }
+
     const check = validateRegistrationInput(
       {
         displayName,
@@ -156,6 +164,11 @@ export const AuthModal: React.FC = () => {
       return;
     }
 
+    if (signupPolicy.requireInviteCode && !inviteCode.trim()) {
+      setFieldErrors({ inviteCode: 'Enter your invite code' });
+      return;
+    }
+
     submittingRef.current = true;
     setSubmitting(true);
     setFormError(null);
@@ -168,12 +181,20 @@ export const AuthModal: React.FC = () => {
         email: check.sanitized.email,
         password: check.sanitized.password,
         confirmPassword,
+        ...(signupPolicy.requireInviteCode ? { inviteCode: inviteCode.trim() } : {}),
         ...(honeypotWebsite ? { website: honeypotWebsite } : {}),
       });
       resetAllState();
     } catch (err) {
       if (err instanceof ApiError) {
-        const visibleFieldKeys = ['displayName', 'username', 'email', 'password', 'confirmPassword'] as const;
+        const visibleFieldKeys = [
+          'displayName',
+          'username',
+          'email',
+          'password',
+          'confirmPassword',
+          'inviteCode',
+        ] as const;
         const matchedVisibleField = Boolean(
           err.fieldErrors && visibleFieldKeys.some((k) => Boolean(err.fieldErrors?.[k]))
         );
@@ -357,7 +378,7 @@ export const AuthModal: React.FC = () => {
                   </p>
                 )}
                 <p className="mt-2 text-xs text-[#8E8E93]">
-                  Forgot password? Ask the admin to reset it.
+                  Forgot password? Contact support to reset it.
                 </p>
               </div>
 
@@ -398,6 +419,14 @@ export const AuthModal: React.FC = () => {
             </form>
           ) : (
             <form onSubmit={handleCreateAccountSubmit} noValidate className="space-y-4">
+              {!signupPolicy.allowSignups && (
+                <div
+                  role="status"
+                  className="rounded-xl bg-amber-500/10 border border-amber-400/30 px-3.5 py-2.5 text-xs text-amber-200"
+                >
+                  New account sign-ups are currently paused. Existing members can still sign in.
+                </div>
+              )}
               {/* 1. Display name */}
               <div>
                 <label htmlFor="signup-display-name" className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
@@ -586,6 +615,37 @@ export const AuthModal: React.FC = () => {
                 )}
               </div>
 
+              {signupPolicy.requireInviteCode && (
+                <div>
+                  <label htmlFor="signup-invite-code" className="block text-xs font-medium text-[#D4D4D4] mb-1.5">
+                    Invite code
+                  </label>
+                  <input
+                    id="signup-invite-code"
+                    name="inviteCode"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    maxLength={64}
+                    value={inviteCode}
+                    onChange={(e) => {
+                      setInviteCode(e.target.value);
+                      clearFieldError('inviteCode');
+                    }}
+                    aria-invalid={Boolean(fieldErrors.inviteCode)}
+                    aria-describedby={fieldErrors.inviteCode ? 'signup-invite-code-error' : undefined}
+                    placeholder="Enter invite code"
+                    className={`${inputBaseClass} ${inputBorderClass(fieldErrors.inviteCode)}`}
+                  />
+                  {fieldErrors.inviteCode && (
+                    <p id="signup-invite-code-error" role="alert" className="mt-1.5 text-xs text-red-300">
+                      {fieldErrors.inviteCode}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Hidden anti-bot honeypot field (never visible to real users) */}
               <div className="sr-only" aria-hidden="true">
                 <label htmlFor="signup-website">Website</label>
@@ -611,7 +671,7 @@ export const AuthModal: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || !signupPolicy.allowSignups}
                 className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#F5F5F5] text-[#080808] text-sm font-semibold hover:bg-white transition-colors disabled:opacity-55 disabled:cursor-not-allowed flex items-center justify-center gap-2"
               >
                 {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}

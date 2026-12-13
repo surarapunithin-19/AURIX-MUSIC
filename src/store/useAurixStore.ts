@@ -10,10 +10,12 @@ import {
   type PersistenceStatusInfo,
 } from '../services/api';
 import { shouldClearSessionOnStatus } from '../utils/embeddedSession';
+import { clearAllUserLocalCaches } from '../utils/userCacheCleanup';
 import { jamSyncService } from '../services/jamSyncService';
 import type {
   Album,
   Artist,
+  ConsolePanelDescriptor,
   FriendActivityItem,
   FriendRequest,
   HomeFeedResponse,
@@ -23,6 +25,9 @@ import type {
   NavSection,
   NotificationItem,
   Playlist,
+  PublicAnnouncement,
+  PublicMaintenanceState,
+  PublicSignupPolicy,
   SongOfTheDayRecord,
   Track,
   UserProfile,
@@ -112,8 +117,12 @@ interface AurixStore {
 
   notifications: NotificationItem[];
   friendRequests: FriendRequest[];
-  adminClaimed: boolean;
-  adminClaimEnabled: boolean;
+  consolePanel: ConsolePanelDescriptor | null;
+  consoleOpen: boolean;
+  featuredPicks: Track[];
+  announcement: PublicAnnouncement | null;
+  maintenance: PublicMaintenanceState | null;
+  signupPolicy: PublicSignupPolicy;
   supabaseConfigured: boolean;
   persistenceStatus: PersistenceStatusInfo | null;
   youtubeConfigured: boolean;
@@ -122,6 +131,8 @@ interface AurixStore {
   isSearchInputFocused: boolean;
 
   setNav: (nav: NavSection) => void;
+  openConsolePanel: () => void;
+  closeConsolePanel: () => void;
   setSearchInputFocused: (focused: boolean) => void;
   openArtist: (artistId: string, artistRecord?: Artist) => void;
   openPlaylist: (playlistId: string) => void;
@@ -169,6 +180,7 @@ interface AurixStore {
     password: string;
     confirmPassword?: string;
     accountType?: 'listener' | 'artist';
+    inviteCode?: string;
     website?: string;
   }) => Promise<void>;
   logout: () => Promise<void>;
@@ -365,8 +377,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
 
   notifications: initialCache?.notifications ?? [],
   friendRequests: initialCache?.friendRequests ?? [],
-  adminClaimed: Boolean(initialCache?.adminClaimed),
-  adminClaimEnabled: initialCache?.adminClaimEnabled !== false,
+  consolePanel: null,
+  consoleOpen: false,
+  featuredPicks: Array.isArray(initialCache?.featuredPicks) ? initialCache.featuredPicks : [],
+  announcement: initialCache?.announcement ?? null,
+  maintenance: initialCache?.maintenance ?? null,
+  signupPolicy: initialCache?.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
   supabaseConfigured: Boolean(initialCache?.supabaseConfigured),
   persistenceStatus: initialCache?.persistenceStatus ?? null,
   youtubeConfigured: Boolean(initialCache?.youtubeConfigured),
@@ -374,7 +390,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   toasts: [],
   isSearchInputFocused: false,
 
-  setNav: (nav) => set({ activeNav: nav, isSearchInputFocused: false }),
+  setNav: (nav) => set({ activeNav: nav, consoleOpen: false, isSearchInputFocused: false }),
+
+  openConsolePanel: () =>
+    set((s) => (s.consolePanel ? { consoleOpen: true, isSearchInputFocused: false } : s)),
+
+  closeConsolePanel: () => set({ consoleOpen: false }),
 
   setSearchInputFocused: (focused) => set({ isSearchInputFocused: focused }),
 
@@ -530,27 +551,41 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     }
 
     // Step 1: Always verify active session via GET /api/auth/me before showing Sign In.
-    // Never log out on network errors or 5xx responses — only on a genuine HTTP 401.
+    // Never log out on network errors, sleeping servers, or 5xx responses — ONLY on a genuine HTTP 401.
     let restoredUser: UserProfile | null | undefined = undefined;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let restoredPanel: ConsolePanelDescriptor | null | undefined = undefined;
+    const retryDelaysMs = [500, 1200];
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
       try {
         const me = await aurixApi.fetchMe();
         restoredUser = me.user;
+        restoredPanel = me.panel ?? null;
         if (me.expiresAt) {
           syncEmbeddedTokenExpiry(me.expiresAt);
         }
-        set({ user: me.user, authStatus: 'authenticated' });
+        set({
+          user: me.user,
+          authStatus: 'authenticated',
+          consolePanel: restoredPanel,
+        });
         break;
       } catch (err) {
         if (err instanceof ApiError && shouldClearSessionOnStatus(err.status)) {
           setAuthToken(null);
+          void clearAllUserLocalCaches();
           restoredUser = null;
-          set({ user: null, authStatus: 'guest' });
+          restoredPanel = null;
+          set({
+            user: null,
+            authStatus: 'guest',
+            consolePanel: null,
+            consoleOpen: false,
+          });
           break;
         }
-        // Network error or 5xx: retry once shortly, never clear session/token
-        if (attempt === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 450));
+        // Network error or 5xx (e.g., Render server waking up): quietly retry, never clear session/token
+        if (attempt < retryDelaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
         } else {
           set((state) => ({
             authStatus: state.user ? 'authenticated' : 'guest',
@@ -594,9 +629,22 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
             return true;
           });
         };
+        const nextPanel =
+          nextUser
+            ? (restoredPanel !== undefined ? restoredPanel : (data.panel ?? state.consolePanel ?? null))
+            : null;
+        const nextFeatured = Array.isArray(data.featuredPicks)
+          ? dedupeById(data.featuredPicks.filter((t) => isResolvableCatalogTrack(t)))
+          : [];
         return {
           authStatus: nextAuthStatus,
           user: nextUser,
+          consolePanel: nextPanel,
+          consoleOpen: nextPanel ? state.consoleOpen : false,
+          featuredPicks: nextFeatured,
+          announcement: data.announcement ?? null,
+          maintenance: data.maintenance ?? { enabled: false, message: '' },
+          signupPolicy: data.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
           tastePrefs: nextTastePrefs,
           notInterestedTrackIds: nextNotTracks,
           notInterestedArtists: nextNotArtists,
@@ -612,8 +660,6 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
           listeningHistory: Array.isArray(data.listeningHistory) ? data.listeningHistory : [],
           notifications: Array.isArray(data.notifications) ? data.notifications : [],
           friendRequests: Array.isArray(data.friendRequests) ? data.friendRequests : [],
-          adminClaimed: Boolean(data.adminClaimed),
-          adminClaimEnabled: data.adminClaimEnabled !== false,
           supabaseConfigured: Boolean(data.supabaseConfigured),
           persistenceStatus: data.persistenceStatus ?? state.persistenceStatus,
           youtubeConfigured: Boolean(data.youtubeConfigured),
@@ -849,17 +895,67 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   },
 
   login: async (identifier, password) => {
+    const prevUserId = get().user?.id ?? null;
     const res = await aurixApi.login({ identifier, password });
+    // Wipe previous account's memory, localStorage, and SW caches before hydrating the new account
+    if (prevUserId && prevUserId !== res.user.id) {
+      await clearAllUserLocalCaches();
+      set({
+        friends: [],
+        friendsActivity: [],
+        favourites: [],
+        libraryTrackIds: [],
+        likedPlaylists: [],
+        follows: [],
+        listeningHistory: [],
+        guestHistory: [],
+        notifications: [],
+        friendRequests: [],
+        playlists: [],
+        homeFeed: null,
+        songOfTheDay: null,
+        tastePrefs: { preferredArtists: [], onboardingCompleted: false },
+        notInterestedTrackIds: [],
+        notInterestedArtists: [],
+        consolePanel: null,
+        consoleOpen: false,
+      });
+    }
     await configureSessionAfterAuth(res.token, res.expiresAt);
-    set({ user: res.user, authStatus: 'authenticated', authModalOpen: false });
+    set({
+      user: res.user,
+      authStatus: 'authenticated',
+      authModalOpen: false,
+      consolePanel: res.panel ?? null,
+    });
     await get().bootstrap();
     get().pushToast(`Welcome back, ${res.user.displayName}`);
   },
 
   register: async (payload) => {
+    const prevUserId = get().user?.id ?? null;
     const res = await aurixApi.register(payload);
+    if (prevUserId && prevUserId !== res.user.id) {
+      await clearAllUserLocalCaches();
+    }
     await configureSessionAfterAuth(res.token, res.expiresAt);
-    set({ user: res.user, authStatus: 'authenticated', authModalOpen: false });
+    set({
+      user: res.user,
+      authStatus: 'authenticated',
+      authModalOpen: false,
+      consolePanel: res.panel ?? null,
+      friends: [],
+      friendsActivity: [],
+      favourites: [],
+      libraryTrackIds: [],
+      likedPlaylists: [],
+      follows: [],
+      listeningHistory: [],
+      guestHistory: [],
+      notifications: [],
+      friendRequests: [],
+      homeFeed: null,
+    });
     await get().bootstrap();
     get().pushToast(`Welcome to AURIX, ${res.user.displayName}`);
   },
@@ -871,17 +967,30 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       // Clear local session regardless
     }
     setAuthToken(null);
+    await clearAllUserLocalCaches();
     set({
+      activeNav: 'home',
       user: null,
       authStatus: 'guest',
+      consolePanel: null,
+      consoleOpen: false,
       friends: [],
       friendsActivity: [],
       favourites: [],
+      libraryTrackIds: [],
       likedPlaylists: [],
       follows: [],
       listeningHistory: [],
+      guestHistory: [],
       notifications: [],
       friendRequests: [],
+      playlists: [],
+      homeFeed: null,
+      songOfTheDay: null,
+      tastePrefs: { preferredArtists: [], onboardingCompleted: false },
+      notInterestedTrackIds: [],
+      notInterestedArtists: [],
+      recentSearches: ['Anirudh Ravichander', 'A.R. Rahman', 'Arijit Singh', 'Shreya Ghoshal'],
     });
     await get().bootstrap();
     get().pushToast('Signed out');
@@ -890,17 +999,29 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   clearExpiredSession: () => {
     if (!get().user) return;
     setAuthToken(null);
+    void clearAllUserLocalCaches();
     set({
+      activeNav: 'home',
       user: null,
       authStatus: 'guest',
+      consolePanel: null,
+      consoleOpen: false,
       friends: [],
       friendsActivity: [],
       favourites: [],
+      libraryTrackIds: [],
       likedPlaylists: [],
       follows: [],
       listeningHistory: [],
+      guestHistory: [],
       notifications: [],
       friendRequests: [],
+      playlists: [],
+      homeFeed: null,
+      songOfTheDay: null,
+      tastePrefs: { preferredArtists: [], onboardingCompleted: false },
+      notInterestedTrackIds: [],
+      notInterestedArtists: [],
     });
     get().pushToast('Your session expired. Please sign in again.', 'error');
   },

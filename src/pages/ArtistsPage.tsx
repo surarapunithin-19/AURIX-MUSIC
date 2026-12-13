@@ -314,7 +314,7 @@ export const ArtistsPage: React.FC = () => {
               <h2>Submit Authorized Release</h2>
             </div>
             <p className="text-xs text-[#A0A0A0]">
-              Every track submission undergoes rights verification and administrator moderation before entering the public stream catalog.
+              Every track submission undergoes rights verification and review team moderation before entering the public stream catalog.
             </p>
 
             {!user && (

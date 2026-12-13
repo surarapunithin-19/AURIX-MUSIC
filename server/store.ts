@@ -38,10 +38,22 @@ import { getCachedSignedAvatarUrlSync } from './avatarService.ts';
 import { hashPasswordBcrypt, verifyPasswordHash } from './authSecurity.ts';
 import { resolveServerMode } from './security.ts';
 import {
+  deleteAllSearchQueryCacheFromSupabase,
+  deleteBlockedContentFromSupabase,
+  deletePushSubscriptionFromSupabase,
+  deleteShareLinkFromSupabase,
+  deleteTrackVideoCacheEntryFromSupabase,
+  deleteUserFeedbackFromSupabase,
   deleteUserFromSupabase,
+  getMissingSupabaseEnvVars,
   incrementShareLinkOpenCountInSupabase,
+  insertAdminAuditLogToSupabase,
   isSupabaseConfigured,
+  loadAdminSettingsFromSupabase,
+  loadAllShareLinksFromSupabase,
   loadAppStateFromSupabase,
+  loadBlockedContentFromSupabase,
+  loadDailyMetricsFromSupabase,
   loadSearchQueryCacheFromSupabase,
   loadShareLinkByCodeFromSupabase,
   loadShareLinkBySongKeyFromSupabase,
@@ -49,13 +61,17 @@ import {
   loadTrackVideoCacheFromSupabase,
   loadTransliterationFromSupabase,
   loadUserByIdFromSupabase,
+  loadUserFeedbackFromSupabase,
   loadUserShareLinksFromSupabase,
   loadUsersFromSupabase,
   loadYouTubeDailyQuotaFromSupabase,
+  saveAdminSettingsToSupabase,
   saveAppStateToSupabase,
+  updateUserFeedbackStatusInSupabase,
+  upsertBlockedContentToSupabase,
+  upsertDailyMetricToSupabase,
   upsertFriendActivityToSupabase,
   upsertPushSubscriptionToSupabase,
-  deletePushSubscriptionFromSupabase,
   upsertSearchQueryCacheToSupabase,
   upsertShareLinkToSupabase,
   upsertSongOfTheDayToSupabase,
@@ -64,7 +80,15 @@ import {
   upsertUserFeedbackToSupabase,
   upsertUserToSupabase,
   upsertYouTubeDailyQuotaToSupabase,
+  type PersistedAdminSettings,
 } from './supabaseSync.ts';
+import {
+  buildBlockedTargetKey,
+  dailyMetrics,
+  type BlockedContentItem,
+  type DailyMetricPoint,
+} from './adminMetrics.ts';
+import { clearYouTubeSearchCaches } from './youtube.ts';
 import type {
   ShareLinkPersistenceAdapter,
   StoredSongShareLink,
@@ -82,20 +106,28 @@ export interface PersistenceStatus {
   mode: 'supabase' | 'local-dev' | 'memory-ephemeral';
   supabaseConfigured: boolean;
   accountsPersist: boolean;
+  storageBlocked: boolean;
   isProduction: boolean;
+  missingEnvVars: string[];
   warning: string | null;
 }
 
 export function evaluatePersistenceStatus(params: {
   isProduction: boolean;
   supabaseConfigured: boolean;
+  missingEnvVars?: string[];
 }): PersistenceStatus {
+  const missing =
+    params.missingEnvVars ??
+    (params.supabaseConfigured ? [] : ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']);
   if (params.supabaseConfigured) {
     return {
       mode: 'supabase',
       supabaseConfigured: true,
       accountsPersist: true,
+      storageBlocked: false,
       isProduction: params.isProduction,
+      missingEnvVars: [],
       warning: null,
     };
   }
@@ -104,16 +136,20 @@ export function evaluatePersistenceStatus(params: {
       mode: 'memory-ephemeral',
       supabaseConfigured: false,
       accountsPersist: false,
+      storageBlocked: true,
       isProduction: true,
+      missingEnvVars: missing,
       warning:
-        'Supabase is not configured in production (missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY). Accounts and sessions will not persist across restarts or deploys.',
+        `Supabase is not connected in production (missing ${missing.join(', ')}). New sign-ups are refused and accounts will not persist until Supabase is configured.`,
     };
   }
   return {
     mode: 'local-dev',
     supabaseConfigured: false,
     accountsPersist: true,
+    storageBlocked: false,
     isProduction: false,
+    missingEnvVars: missing,
     warning: null,
   };
 }
@@ -142,6 +178,9 @@ export interface DatabaseSchema {
   reports: ModerationReport[];
   adminAuditLogs: AdminAuditLog[];
   adminPasscodeHash: string | null;
+  adminSettings?: PersistedAdminSettings;
+  blockedContent?: BlockedContentItem[];
+  dailyMetricsHistory?: DailyMetricPoint[];
   matchedVideoCache: Record<string, Track>;
   searchQueryCache: Record<string, PersistedSearchCacheEntry>;
   youtubeDailyQuota: PersistedYouTubeQuotaState | null;
@@ -221,6 +260,24 @@ export function defaultPreferences(): UserPreferences {
   };
 }
 
+export function defaultAdminSettings(): PersistedAdminSettings {
+  return {
+    enforceAdminIpRule: true,
+    adminClaimedAt: null,
+    adminClaimedBy: null,
+    verifiedAdminUserIds: [],
+    allowSignups: true,
+    requireInviteCode: false,
+    inviteCode: '',
+    quotaGuardPercent: 80,
+    maintenanceMode: false,
+    maintenanceMessage: 'AURIX is getting a quick tune-up. Back soon!',
+    announcement: null,
+    pinnedTrackIds: [],
+    pinnedTracks: [],
+  };
+}
+
 export function createEmptyDatabase(): DatabaseSchema {
   return {
     users: [],
@@ -240,6 +297,9 @@ export function createEmptyDatabase(): DatabaseSchema {
     reports: [],
     adminAuditLogs: [],
     adminPasscodeHash: null,
+    adminSettings: defaultAdminSettings(),
+    blockedContent: [],
+    dailyMetricsHistory: [],
     matchedVideoCache: {},
     searchQueryCache: {},
     youtubeDailyQuota: null,
@@ -549,6 +609,15 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
       reports: schema.reports ?? [],
       adminAuditLogs: schema.adminAuditLogs ?? [],
       adminPasscodeHash: schema.adminPasscodeHash ?? null,
+      adminSettings: {
+        ...defaultAdminSettings(),
+        ...(schema.adminSettings ?? {}),
+        enforceAdminIpRule: schema.adminSettings?.enforceAdminIpRule !== false,
+      },
+      blockedContent: Array.isArray(schema.blockedContent) ? schema.blockedContent : [],
+      dailyMetricsHistory: Array.isArray(schema.dailyMetricsHistory)
+        ? schema.dailyMetricsHistory
+        : [],
       matchedVideoCache,
       searchQueryCache: schema.searchQueryCache ?? {},
       youtubeDailyQuota: schema.youtubeDailyQuota ?? null,
@@ -577,6 +646,12 @@ class AurixDatabase {
     if (this.data.youtubeDailyQuota) {
       youtubeQuota.hydrate(this.data.youtubeDailyQuota);
     }
+    if (this.data.adminSettings?.quotaGuardPercent) {
+      youtubeQuota.setQuotaGuardPercent(this.data.adminSettings.quotaGuardPercent);
+    }
+    if (this.data.dailyMetricsHistory) {
+      dailyMetrics.hydrate(this.data.dailyMetricsHistory);
+    }
     if (this.data.searchQueryCache) {
       sharedSearchCache.hydrate(this.data.searchQueryCache);
     }
@@ -593,27 +668,394 @@ class AurixDatabase {
   }
 
   public getPersistenceStatus(isProduction = IS_PRODUCTION_STORE): PersistenceStatus {
+    const missing = getMissingSupabaseEnvVars();
     return evaluatePersistenceStatus({
       isProduction,
-      supabaseConfigured: isSupabaseConfigured(),
+      supabaseConfigured: missing.length === 0,
+      missingEnvVars: missing,
     });
+  }
+
+  public getAdminSettings(): PersistedAdminSettings {
+    if (!this.data.adminSettings) {
+      this.data.adminSettings = defaultAdminSettings();
+    }
+    return {
+      ...defaultAdminSettings(),
+      ...this.data.adminSettings,
+      enforceAdminIpRule: this.data.adminSettings.enforceAdminIpRule !== false,
+    };
+  }
+
+  public async updateAdminSettings(
+    patch: Partial<PersistedAdminSettings>
+  ): Promise<PersistedAdminSettings> {
+    const next: PersistedAdminSettings = {
+      ...this.getAdminSettings(),
+      ...patch,
+    };
+    if (typeof next.quotaGuardPercent === 'number') {
+      next.quotaGuardPercent = youtubeQuota.setQuotaGuardPercent(next.quotaGuardPercent);
+    }
+    this.data.adminSettings = next;
+    if (isSupabaseConfigured()) {
+      await saveAdminSettingsToSupabase(next).catch(() => false);
+    }
+    this.save();
+    return next;
+  }
+
+  public getEnforceAdminIpRule(): boolean {
+    return this.getAdminSettings().enforceAdminIpRule !== false;
+  }
+
+  public async setEnforceAdminIpRule(enabled: boolean): Promise<boolean> {
+    const updated = await this.updateAdminSettings({ enforceAdminIpRule: Boolean(enabled) });
+    return updated.enforceAdminIpRule;
+  }
+
+  public isAdminClaimed(): boolean {
+    return Boolean(this.getAdminSettings().adminClaimedAt);
+  }
+
+  public getVerifiedAdminUserIds(): ReadonlySet<string> {
+    return new Set(this.getAdminSettings().verifiedAdminUserIds ?? []);
+  }
+
+  public async claimFirstAdmin(userId: string): Promise<boolean> {
+    const current = this.getAdminSettings();
+    if (current.adminClaimedAt) return false;
+    const user = this.data.users.find((u) => u.id === userId);
+    if (!user) return false;
+    const nextIds = Array.from(new Set([...(current.verifiedAdminUserIds ?? []), userId]));
+    if (!user.roles.includes('admin')) {
+      user.roles = [...user.roles, 'admin'];
+    }
+    await this.updateAdminSettings({
+      adminClaimedAt: new Date().toISOString(),
+      adminClaimedBy: userId,
+      verifiedAdminUserIds: nextIds,
+    });
+    await this.persistUser(user);
+    return true;
+  }
+
+  public async setUserAdminRole(userId: string, grant: boolean): Promise<boolean> {
+    const user = this.data.users.find((u) => u.id === userId);
+    if (!user) return false;
+    const current = this.getAdminSettings();
+    const idSet = new Set(current.verifiedAdminUserIds ?? []);
+    if (grant) {
+      idSet.add(userId);
+      if (!user.roles.includes('admin')) {
+        user.roles = [...user.roles, 'admin'];
+      }
+    } else {
+      idSet.delete(userId);
+      user.roles = user.roles.filter((r) => r !== 'admin');
+      if (user.roles.length === 0) user.roles = ['listener'];
+    }
+    await this.updateAdminSettings({
+      verifiedAdminUserIds: Array.from(idSet),
+    });
+    await this.persistUser(user);
+    return true;
+  }
+
+  public touchUserLastSeen(userId: string, nowIso = new Date().toISOString()): void {
+    const user = this.data.users.find((u) => u.id === userId);
+    if (!user) return;
+    const prevMs = user.lastSeenAt ? Date.parse(user.lastSeenAt) : 0;
+    const nextMs = Date.parse(nowIso);
+    user.lastSeenAt = nowIso;
+    if (!Number.isFinite(prevMs) || nextMs - prevMs >= 60_000) {
+      void this.persistUser(user).catch(() => {});
+    }
+  }
+
+  public getBlockedContent(): BlockedContentItem[] {
+    if (!Array.isArray(this.data.blockedContent)) {
+      this.data.blockedContent = [];
+    }
+    return this.data.blockedContent;
+  }
+
+  public async addBlockedContent(input: {
+    kind: 'song' | 'artist';
+    trackId?: string | null;
+    youtubeVideoId?: string | null;
+    title?: string | null;
+    artistName?: string | null;
+    reason?: string;
+    blockedBy?: string | null;
+  }): Promise<BlockedContentItem | null> {
+    const targetKey = buildBlockedTargetKey(input);
+    if (!targetKey) return null;
+    const list = this.getBlockedContent();
+    const existing = list.find((b) => b.targetKey === targetKey);
+    if (existing) return existing;
+    const item: BlockedContentItem = {
+      id: `blk-${crypto.randomUUID().slice(0, 8)}`,
+      kind: input.kind,
+      targetKey,
+      trackId: input.trackId ?? null,
+      youtubeVideoId: input.youtubeVideoId ?? null,
+      title: input.title ?? null,
+      artistName: input.artistName ?? null,
+      reason: String(input.reason || '').slice(0, 200),
+      blockedBy: input.blockedBy ?? null,
+      createdAt: new Date().toISOString(),
+    };
+    list.unshift(item);
+    if (isSupabaseConfigured()) {
+      await upsertBlockedContentToSupabase(item).catch(() => false);
+    }
+    this.save();
+    return item;
+  }
+
+  public async removeBlockedContent(id: string): Promise<BlockedContentItem | null> {
+    const list = this.getBlockedContent();
+    const idx = list.findIndex((b) => b.id === id);
+    if (idx < 0) return null;
+    const [removed] = list.splice(idx, 1);
+    if (isSupabaseConfigured()) {
+      await deleteBlockedContentFromSupabase(id).catch(() => false);
+    }
+    this.save();
+    return removed;
+  }
+
+  public getPinnedTracks(): Track[] {
+    const settings = this.getAdminSettings();
+    const pinned = Array.isArray(settings.pinnedTracks) ? settings.pinnedTracks : [];
+    return pinned.slice(0, 5);
+  }
+
+  public async pinTrack(track: Track): Promise<Track[]> {
+    const existing = this.getPinnedTracks().filter((t) => t.id !== track.id);
+    const next = [track, ...existing].slice(0, 5);
+    await this.updateAdminSettings({
+      pinnedTracks: next,
+      pinnedTrackIds: next.map((t) => t.id),
+    });
+    return next;
+  }
+
+  public async unpinTrack(trackId: string): Promise<Track[]> {
+    const next = this.getPinnedTracks().filter((t) => t.id !== trackId);
+    await this.updateAdminSettings({
+      pinnedTracks: next,
+      pinnedTrackIds: next.map((t) => t.id),
+    });
+    return next;
+  }
+
+  public async clearTrackVideoCacheEntry(query: string): Promise<number> {
+    const raw = String(query || '').trim().toLowerCase();
+    if (!raw) return 0;
+    const removedKeys: string[] = [];
+    for (const [key, track] of Object.entries(this.data.matchedVideoCache)) {
+      if (
+        key.toLowerCase() === raw ||
+        key.toLowerCase().includes(raw) ||
+        track.id.toLowerCase() === raw ||
+        String(track.youtubeVideoId || '').toLowerCase() === raw ||
+        track.title.toLowerCase().includes(raw)
+      ) {
+        removedKeys.push(key);
+        delete this.data.matchedVideoCache[key];
+      }
+    }
+    if (removedKeys.length > 0) {
+      if (isSupabaseConfigured()) {
+        await Promise.all(
+          removedKeys.map((k) => deleteTrackVideoCacheEntryFromSupabase(k).catch(() => false))
+        );
+      }
+      this.save();
+    }
+    return removedKeys.length;
+  }
+
+  public async clearAllSearchCaches(): Promise<void> {
+    sharedSearchCache.clear();
+    clearYouTubeSearchCaches();
+    this.data.searchQueryCache = {};
+    if (isSupabaseConfigured()) {
+      await deleteAllSearchQueryCacheFromSupabase().catch(() => false);
+    }
+    this.save();
+  }
+
+  public async updateFeedbackStatus(
+    id: string,
+    status: 'new' | 'done'
+  ): Promise<UserFeedbackEntry | null> {
+    if (!Array.isArray(this.data.userFeedback)) return null;
+    const item = this.data.userFeedback.find((f) => f.id === id);
+    if (!item) return null;
+    item.status = status;
+    item.resolvedAt = status === 'done' ? new Date().toISOString() : null;
+    if (isSupabaseConfigured()) {
+      await updateUserFeedbackStatusInSupabase(id, status, item.resolvedAt).catch(() => false);
+    }
+    this.save();
+    return item;
+  }
+
+  public async deleteFeedback(id: string): Promise<boolean> {
+    if (!Array.isArray(this.data.userFeedback)) return false;
+    const before = this.data.userFeedback.length;
+    this.data.userFeedback = this.data.userFeedback.filter((f) => f.id !== id);
+    if (this.data.userFeedback.length === before) return false;
+    if (isSupabaseConfigured()) {
+      await deleteUserFeedbackFromSupabase(id).catch(() => false);
+    }
+    this.save();
+    return true;
+  }
+
+  public async listAllShareLinks(): Promise<StoredSongShareLink[]> {
+    if (isSupabaseConfigured()) {
+      const remote = await loadAllShareLinksFromSupabase(500);
+      if (Array.isArray(remote)) {
+        if (!this.data.songShareLinks) this.data.songShareLinks = {};
+        for (const r of remote) {
+          this.data.songShareLinks[r.code] = r;
+        }
+        return remote;
+      }
+    }
+    return Object.values(this.data.songShareLinks ?? {}).sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+  }
+
+  public async deleteShareLink(code: string): Promise<boolean> {
+    const clean = String(code || '').trim();
+    if (!clean) return false;
+    const existed = Boolean(this.data.songShareLinks?.[clean]);
+    if (this.data.songShareLinks && clean in this.data.songShareLinks) {
+      delete this.data.songShareLinks[clean];
+    }
+    let remoteDeleted = false;
+    if (isSupabaseConfigured()) {
+      remoteDeleted = await deleteShareLinkFromSupabase(clean).catch(() => false);
+    }
+    if (existed || remoteDeleted) {
+      this.save();
+      return true;
+    }
+    return false;
+  }
+
+  public async deleteUserCascade(userId: string): Promise<boolean> {
+    const idx = this.data.users.findIndex((u) => u.id === userId);
+    if (idx < 0) return false;
+    this.data.users.splice(idx, 1);
+    delete this.data.favourites[userId];
+    delete this.data.likedPlaylists[userId];
+    delete this.data.follows[userId];
+    if (this.data.livePresence) delete this.data.livePresence[userId];
+    this.data.playlists = this.data.playlists.filter((p) => p.ownerId !== userId);
+    for (const pl of this.data.playlists) {
+      if (Array.isArray(pl.collaborators)) {
+        pl.collaborators = pl.collaborators.filter((c) => c.userId !== userId);
+      }
+    }
+    this.data.listeningHistory = this.data.listeningHistory.filter((h) => h.userId !== userId);
+    this.data.friendRequests = this.data.friendRequests.filter(
+      (fr) => fr.senderId !== userId && fr.receiverId !== userId
+    );
+    this.data.friendships = this.data.friendships.filter(
+      (f) => f.userA !== userId && f.userB !== userId
+    );
+    this.data.notifications = this.data.notifications.filter((n) => n.userId !== userId);
+    if (Array.isArray(this.data.pushSubscriptions)) {
+      this.data.pushSubscriptions = this.data.pushSubscriptions.filter((s) => s.userId !== userId);
+    }
+    if (Array.isArray(this.data.songOfTheDayHistory)) {
+      this.data.songOfTheDayHistory = this.data.songOfTheDayHistory.filter((s) => s.userId !== userId);
+    }
+    for (const room of this.data.jamRooms) {
+      room.participants = room.participants.filter((p) => p.userId !== userId);
+      if (room.hostId === userId) {
+        room.isActive = false;
+      }
+    }
+    const settings = this.getAdminSettings();
+    if (settings.verifiedAdminUserIds?.includes(userId)) {
+      await this.updateAdminSettings({
+        verifiedAdminUserIds: settings.verifiedAdminUserIds.filter((id) => id !== userId),
+      });
+    }
+    await this.removeUser(userId);
+    return true;
+  }
+
+  public syncTodayDailyMetrics(): void {
+    const today = dailyMetrics.getToday();
+    this.data.dailyMetricsHistory = dailyMetrics.exportAll();
+    if (isSupabaseConfigured()) {
+      void upsertDailyMetricToSupabase(today).catch(() => {});
+    }
   }
 
   public async hydrateFromSupabase(): Promise<boolean> {
     if (!isSupabaseConfigured()) return false;
     try {
       const todayKey = getYouTubeQuotaDateKey();
-      const [remoteUsers, remoteState, remoteVideoCache, remoteQuota] = await Promise.all([
+      const [
+        remoteUsers,
+        remoteState,
+        remoteVideoCache,
+        remoteQuota,
+        remoteAdminSettings,
+        remoteBlocked,
+        remoteDailyMetrics,
+        remoteFeedback,
+      ] = await Promise.all([
         loadUsersFromSupabase(),
         loadAppStateFromSupabase(),
         loadTrackVideoCacheFromSupabase(),
         loadYouTubeDailyQuotaFromSupabase(todayKey),
+        loadAdminSettingsFromSupabase(),
+        loadBlockedContentFromSupabase(),
+        loadDailyMetricsFromSupabase(30),
+        loadUserFeedbackFromSupabase(),
       ]);
+
+      const mergedAdminSettings: PersistedAdminSettings = {
+        ...defaultAdminSettings(),
+        ...((remoteState as Partial<DatabaseSchema> | null)?.adminSettings ?? {}),
+        ...(remoteAdminSettings ?? {}),
+      };
+      mergedAdminSettings.enforceAdminIpRule = mergedAdminSettings.enforceAdminIpRule !== false;
 
       const merged: DatabaseSchema = {
         ...createEmptyDatabase(),
         ...(IS_PRODUCTION_STORE ? {} : this.data),
         ...(remoteState ?? {}),
+        adminSettings: mergedAdminSettings,
+        blockedContent:
+          remoteBlocked.length > 0
+            ? remoteBlocked
+            : Array.isArray((remoteState as Partial<DatabaseSchema> | null)?.blockedContent)
+              ? ((remoteState as Partial<DatabaseSchema>).blockedContent as BlockedContentItem[])
+              : [],
+        dailyMetricsHistory:
+          remoteDailyMetrics.length > 0
+            ? remoteDailyMetrics
+            : Array.isArray((remoteState as Partial<DatabaseSchema> | null)?.dailyMetricsHistory)
+              ? ((remoteState as Partial<DatabaseSchema>).dailyMetricsHistory as DailyMetricPoint[])
+              : [],
+        userFeedback:
+          remoteFeedback.length > 0
+            ? remoteFeedback
+            : Array.isArray((remoteState as Partial<DatabaseSchema> | null)?.userFeedback)
+              ? ((remoteState as Partial<DatabaseSchema>).userFeedback as UserFeedbackEntry[])
+              : [],
         matchedVideoCache: {
           ...(remoteState?.matchedVideoCache ?? {}),
           ...remoteVideoCache,
@@ -651,6 +1093,10 @@ class AurixDatabase {
       const { cleaned, changed } = sanitizePersistedCatalog(merged);
       this.data = cleaned;
       youtubeQuota.hydrate(cleaned.youtubeDailyQuota);
+      if (cleaned.adminSettings?.quotaGuardPercent) {
+        youtubeQuota.setQuotaGuardPercent(cleaned.adminSettings.quotaGuardPercent);
+      }
+      dailyMetrics.hydrate(cleaned.dailyMetricsHistory);
       sharedSearchCache.hydrate(cleaned.searchQueryCache);
       this.supabaseHydrated = true;
       if (changed || !remoteState) {
@@ -884,7 +1330,10 @@ class AurixDatabase {
     this.scheduleSupabaseSync();
   }
 
-  public sanitizeUser(u: StoredUser): UserProfile {
+  public sanitizeUser(
+    u: StoredUser,
+    options?: { isOwnerAdmin?: boolean }
+  ): UserProfile {
     const {
       passwordHash: _ignoredPw,
       previousAvatarId: _ignoredPrevAvatar,
@@ -902,8 +1351,17 @@ class AurixDatabase {
       resolvedAvatarUrl = formatBuiltInAvatarUrl(u.avatarId);
     }
 
+    // Never trust a DB/stored 'admin' role flag: only the server-side owner allowlist grants isAdmin.
+    const safeRoles: UserProfile['roles'] = (profile.roles ?? ['listener']).filter((r) => r !== 'admin');
+    if (options?.isOwnerAdmin) {
+      safeRoles.push('admin');
+    }
+
     return {
       ...profile,
+      roles: safeRoles.length > 0 ? safeRoles : ['listener'],
+      emailVerified: u.emailVerified !== false,
+      isAdmin: Boolean(options?.isOwnerAdmin),
       avatarUrl: resolvedAvatarUrl,
       avatarId: u.avatarId ?? null,
     };
@@ -941,7 +1399,8 @@ class AurixDatabase {
     action: string,
     targetType: string,
     targetId: string,
-    details: string
+    details: string,
+    extra?: { ipAddress?: string | null; outcome?: 'allowed' | 'blocked' }
   ): AdminAuditLog {
     const log: AdminAuditLog = {
       id: `audit-${crypto.randomUUID().slice(0, 8)}`,
@@ -951,11 +1410,48 @@ class AurixDatabase {
       targetType,
       targetId,
       details,
+      ipAddress: extra?.ipAddress ?? null,
+      outcome: extra?.outcome ?? 'allowed',
       createdAt: new Date().toISOString(),
     };
     this.data.adminAuditLogs.unshift(log);
     if (this.data.adminAuditLogs.length > 200) {
       this.data.adminAuditLogs.length = 200;
+    }
+    if (isSupabaseConfigured()) {
+      void insertAdminAuditLogToSupabase(log).catch(() => {});
+    }
+    this.save();
+    return log;
+  }
+
+  public addBlockedAdminAuditLog(params: {
+    user?: StoredUser | null;
+    clientIp: string;
+    path: string;
+    reason: string;
+  }): AdminAuditLog {
+    const actorLabel = params.user ? `@${params.user.username}` : 'Anonymous';
+    const safePath = String(params.path || '/api/admin').slice(0, 120);
+    const safeIp = params.clientIp || 'unknown';
+    const log: AdminAuditLog = {
+      id: `audit-${crypto.randomUUID().slice(0, 8)}`,
+      adminId: params.user?.id ?? 'anonymous',
+      adminName: actorLabel,
+      action: 'ADMIN_ACCESS_BLOCKED',
+      targetType: 'admin_route',
+      targetId: safePath,
+      details: `Blocked ${actorLabel} from IP ${safeIp} (${params.reason})`,
+      ipAddress: safeIp,
+      outcome: 'blocked',
+      createdAt: new Date().toISOString(),
+    };
+    this.data.adminAuditLogs.unshift(log);
+    if (this.data.adminAuditLogs.length > 200) {
+      this.data.adminAuditLogs.length = 200;
+    }
+    if (isSupabaseConfigured()) {
+      void insertAdminAuditLogToSupabase(log).catch(() => {});
     }
     this.save();
     return log;

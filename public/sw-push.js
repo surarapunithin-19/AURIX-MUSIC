@@ -68,3 +68,17 @@ self.addEventListener('notificationclick', (event) => {
     })
   );
 });
+
+self.addEventListener('message', (event) => {
+  if (!event.data || event.data.type !== 'AURIX_CLEAR_USER_CACHE') return;
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((name) => !name.startsWith('workbox-precache'))
+          .map((name) => caches.delete(name))
+      )
+    )
+  );
+});
+

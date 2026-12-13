@@ -60,6 +60,7 @@ export const HomePage: React.FC = () => {
   const {
     user,
     tracks,
+    featuredPicks,
     jamRooms,
     favourites,
     listeningHistory,
@@ -261,6 +262,36 @@ export const HomePage: React.FC = () => {
 
       {/* Song of the Day */}
       <SongOfTheDayCard />
+
+      {/* Featured Picks (curated pins) */}
+      {featuredPicks.length > 0 && (
+        <motion.section
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.22 }}
+          aria-labelledby="featured-picks-heading"
+          data-testid="featured-picks-section"
+          className="space-y-3"
+        >
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[#FFB347]" />
+            <h2 id="featured-picks-heading" className="text-lg font-semibold text-[#F5F5F7]">
+              Featured picks
+            </h2>
+          </div>
+          <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
+            {featuredPicks.map((track, idx) => (
+              <TrackRow
+                key={`featured-${track.id}`}
+                track={track}
+                index={idx}
+                queueContext={featuredPicks}
+                subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
+              />
+            ))}
+          </div>
+        </motion.section>
+      )}
 
       {/* Live Friends Activity (signed-in listeners) */}
       {user && (

@@ -7,7 +7,8 @@ const BCRYPT_ROUNDS = 12;
 const DUMMY_BCRYPT_HASH = '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7e9J8uK8dU2z2F3L7X8O2H6T8W0W2aG';
 
 export const SESSION_COOKIE_NAME = 'aurix_session';
-export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 365; // 365 days rolling
+export const ADMIN_UNLOCK_TTL_MS = 1000 * 60 * 30; // 30 minutes after passcode or password re-entry
 export const AUTH_FAILURE_WINDOW_MS = 10 * 60_000; // 10 minutes
 export const AUTH_LOCKOUT_MS = 15 * 60_000; // 15 minutes
 export const AUTH_MAX_FAILURES = 5;

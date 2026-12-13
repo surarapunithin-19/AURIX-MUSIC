@@ -47,6 +47,7 @@ export function parseYouTubeApiKeys(
 export class YouTubeApiKeyPool {
   private dateKey: string;
   private exhaustedKeys = new Set<string>();
+  private unitsByKey = new Map<string, number>();
 
   constructor(nowMs = Date.now()) {
     this.dateKey = getYouTubeQuotaDateKey(nowMs);
@@ -57,6 +58,7 @@ export class YouTubeApiKeyPool {
     if (this.dateKey !== today) {
       this.dateKey = today;
       this.exhaustedKeys.clear();
+      this.unitsByKey.clear();
     }
   }
 
@@ -72,6 +74,43 @@ export class YouTubeApiKeyPool {
       }
     }
     return null;
+  }
+
+  public recordKeyUsage(key: string, units: number, nowMs = Date.now()): void {
+    this.ensureCurrentDate(nowMs);
+    if (!key) return;
+    const prev = this.unitsByKey.get(key) ?? 0;
+    this.unitsByKey.set(key, prev + Math.max(0, Math.round(units)));
+  }
+
+  public getKeyStatuses(
+    keys: readonly string[],
+    nowMs = Date.now()
+  ): Array<{
+    label: string;
+    index: number;
+    unitsUsed: number;
+    dailyLimit: number;
+    percentUsed: number;
+    exhausted: boolean;
+    active: boolean;
+  }> {
+    this.ensureCurrentDate(nowMs);
+    const activeEntry = this.getNextAvailableKey(keys, nowMs);
+    return keys.map((k, idx) => {
+      const exhausted = this.exhaustedKeys.has(k);
+      const used = this.unitsByKey.get(k) ?? 0;
+      const unitsUsed = exhausted ? Math.max(used, DAILY_YOUTUBE_QUOTA_TOTAL) : used;
+      return {
+        label: `Key ${idx + 1}`,
+        index: idx,
+        unitsUsed,
+        dailyLimit: DAILY_YOUTUBE_QUOTA_TOTAL,
+        percentUsed: Math.min(100, Math.round((unitsUsed / DAILY_YOUTUBE_QUOTA_TOTAL) * 1000) / 10),
+        exhausted,
+        active: activeEntry?.index === idx,
+      };
+    });
   }
 
   public markKeyExhausted(key: string, nowMs = Date.now()): void {
@@ -102,6 +141,7 @@ export class YouTubeApiKeyPool {
   public resetForTest(nowMs = Date.now()): void {
     this.dateKey = getYouTubeQuotaDateKey(nowMs);
     this.exhaustedKeys.clear();
+    this.unitsByKey.clear();
   }
 }
 
@@ -122,6 +162,7 @@ export interface YouTubeQuotaStatus {
   unitsUsed: number;
   softLimit: number;
   dailyLimit: number;
+  quotaGuardPercent: number;
   remainingSearchUnits: number;
   searchCalls: number;
   videosCalls: number;
@@ -184,7 +225,8 @@ export function normalizeSearchCacheKey(query: string, scope = 'global'): string
 
 export class YouTubeQuotaManager {
   private state: PersistedYouTubeQuotaState;
-  private readonly softLimit: number;
+  private softLimit: number;
+  private quotaGuardPercent: number;
   private readonly hardLimit: number;
   private onChange?: (state: PersistedYouTubeQuotaState) => void;
 
@@ -195,6 +237,7 @@ export class YouTubeQuotaManager {
     onChange?: (state: PersistedYouTubeQuotaState) => void;
   }) {
     this.softLimit = options?.softLimit ?? DAILY_SEARCH_SOFT_LIMIT;
+    this.quotaGuardPercent = Math.round((this.softLimit / DAILY_YOUTUBE_QUOTA_TOTAL) * 100);
     this.hardLimit = options?.hardLimit ?? DAILY_HARD_LIMIT;
     this.onChange = options?.onChange;
     const nowMs = options?.nowMs ?? Date.now();
@@ -207,6 +250,17 @@ export class YouTubeQuotaManager {
       exhaustedByApi: false,
       updatedAt: new Date(nowMs).toISOString(),
     };
+  }
+
+  public setQuotaGuardPercent(percent: number): number {
+    const clamped = Math.max(10, Math.min(95, Math.round(Number(percent) || 80)));
+    this.quotaGuardPercent = clamped;
+    this.softLimit = Math.round((DAILY_YOUTUBE_QUOTA_TOTAL * clamped) / 100);
+    return clamped;
+  }
+
+  public getQuotaGuardPercent(): number {
+    return this.quotaGuardPercent;
   }
 
   public setOnChange(cb: (state: PersistedYouTubeQuotaState) => void): void {
@@ -293,18 +347,21 @@ export class YouTubeQuotaManager {
     return this.getStatus(nowMs);
   }
 
-  public getStatus(nowMs = Date.now()): YouTubeQuotaStatus {
+  public getStatus(nowMs = Date.now(), keyCount = 1): YouTubeQuotaStatus {
     this.ensureCurrentDate(nowMs);
+    const effectiveDailyLimit = DAILY_YOUTUBE_QUOTA_TOTAL * Math.max(1, keyCount);
+    const effectiveSoftLimit = this.softLimit * Math.max(1, keyCount);
     const quotaLimited =
-      this.state.exhaustedByApi || this.state.unitsUsed >= this.softLimit;
+      this.state.exhaustedByApi || this.state.unitsUsed >= effectiveSoftLimit;
     return {
       dateKey: this.state.dateKey,
       unitsUsed: this.state.unitsUsed,
-      softLimit: this.softLimit,
-      dailyLimit: DAILY_YOUTUBE_QUOTA_TOTAL,
+      softLimit: effectiveSoftLimit,
+      dailyLimit: effectiveDailyLimit,
+      quotaGuardPercent: this.quotaGuardPercent,
       remainingSearchUnits: quotaLimited
         ? 0
-        : Math.max(0, this.softLimit - this.state.unitsUsed),
+        : Math.max(0, effectiveSoftLimit - this.state.unitsUsed),
       searchCalls: this.state.searchCalls,
       videosCalls: this.state.videosCalls,
       playlistCalls: this.state.playlistCalls,
@@ -405,6 +462,10 @@ export class SharedSearchQueryCache {
       }
     }
     return out;
+  }
+
+  public size(): number {
+    return this.entries.size;
   }
 
   public clear(): void {

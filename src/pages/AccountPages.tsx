@@ -3,16 +3,19 @@ import {
   Bell,
   Camera,
   Check,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
   KeyRound,
+  Laptop,
   Loader2,
   LogOut,
   MessageSquare,
   Play,
   Search,
   Share2,
+  SlidersHorizontal,
   Smartphone,
   Star,
   Trash2,
@@ -21,14 +24,19 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { ApiError, aurixApi, configureSessionAfterAuth, setAuthToken } from '../services/api';
+import {
+  ApiError,
+  aurixApi,
+  configureSessionAfterAuth,
+  setAuthToken,
+} from '../services/api';
 import {
   disablePushNotifications,
   enablePushNotifications,
   getPushSupportState,
 } from '../services/pushClient';
 import { useAurixStore } from '../store/useAurixStore';
-import type { UserPreferences } from '../types/aurix';
+import type { DeviceSessionSummary, UserPreferences } from '../types/aurix';
 import { validateDisplayName, validatePassword } from '../utils/authValidation';
 import { formatOpenedByFriendsLabel, formatReadableShortLink } from '../utils/songShareLink';
 import { isWakeLockSupported } from '../utils/wakeLock';
@@ -56,6 +64,8 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
     setKeepScreenOn,
     removeFriend,
     setNav,
+    consolePanel,
+    openConsolePanel,
     clearListeningHistory,
     setUser,
     setAuthModalOpen,
@@ -124,6 +134,25 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
   >([]);
   const [loadingSharedSongs, setLoadingSharedSongs] = useState(false);
 
+  // Signed-in devices state (Profile > Devices)
+  const [deviceSessions, setDeviceSessions] = useState<DeviceSessionSummary[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [revokingAllDevices, setRevokingAllDevices] = useState(false);
+
+  const formatLastActive = (iso: string): string => {
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return 'Recently active';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 60) return 'Active just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `Last active ${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `Last active ${diffHr}h ago`;
+    const diffDays = Math.floor(diffHr / 24);
+    return `Last active ${diffDays}d ago`;
+  };
+
   useEffect(() => {
     if (user) {
       setDisplayName(user.displayName);
@@ -146,6 +175,20 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
       .finally(() => {
         if (!controller.signal.aborted) setLoadingSharedSongs(false);
       });
+
+    setLoadingDevices(true);
+    void aurixApi
+      .fetchSessions(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setDeviceSessions(Array.isArray(res.sessions) ? res.sessions : []);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingDevices(false);
+      });
+
     return () => controller.abort();
   }, [mode, user?.id]);
 
@@ -1382,6 +1425,126 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
           )}
         </div>
 
+        {/* Signed-In Devices */}
+        <div
+          data-testid="profile-devices-section"
+          className="lg:col-span-12 liquid-glass rounded-2xl p-6 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Laptop className="w-4 h-4 text-[#FFB347]" />
+              <div>
+                <h2 className="text-sm font-semibold text-[#F5F5F5]">Devices</h2>
+                <p className="text-xs text-[#8E8E98]">
+                  Each signed-in device stays active for 12 months with rolling renewal.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="sign-out-everywhere-btn"
+              disabled={revokingAllDevices}
+              onClick={async () => {
+                if (revokingAllDevices) return;
+                setRevokingAllDevices(true);
+                try {
+                  await aurixApi.revokeAllSessions();
+                  await logout();
+                  pushToast('Signed out from all devices');
+                } catch (err) {
+                  pushToast(
+                    err instanceof Error ? err.message : 'Unable to sign out everywhere',
+                    'error'
+                  );
+                } finally {
+                  setRevokingAllDevices(false);
+                }
+              }}
+              className="glass-tap min-h-[40px] px-3.5 py-2 rounded-xl bg-red-500/15 border border-red-400/35 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-50"
+            >
+              {revokingAllDevices ? 'Signing out…' : 'Sign out everywhere'}
+            </button>
+          </div>
+
+          {loadingDevices ? (
+            <div className="flex items-center gap-2 py-3 text-xs text-[#A0A0A0]">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading signed-in devices…</span>
+            </div>
+          ) : deviceSessions.length === 0 ? (
+            <p className="text-xs text-[#A0A0A0]">
+              Only your current browser session is active.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/[0.08]">
+              {deviceSessions.map((sess) => {
+                const isMobile = /iPhone|iPad|Android/i.test(sess.deviceName);
+                return (
+                  <div
+                    key={sess.id}
+                    data-testid={`device-session-row-${sess.id}`}
+                    className="py-3 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-white/[0.08] border border-white/12 flex items-center justify-center text-[#E5E5EA] shrink-0">
+                        {isMobile ? (
+                          <Smartphone className="w-4 h-4" />
+                        ) : (
+                          <Laptop className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="text-xs font-medium text-[#F5F5F5] truncate">
+                            {sess.deviceName}
+                          </p>
+                          {sess.isCurrent && (
+                            <span
+                              data-testid="current-device-badge"
+                              className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-[10px] font-semibold text-emerald-200"
+                            >
+                              This device
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#8E8E98] mt-0.5">
+                          {formatLastActive(sess.lastActiveAt)}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={revokingSessionId === sess.id}
+                      onClick={async () => {
+                        setRevokingSessionId(sess.id);
+                        try {
+                          const res = await aurixApi.revokeSession(sess.id);
+                          if (res.revokedCurrent) {
+                            await logout();
+                          } else {
+                            setDeviceSessions((prev) => prev.filter((item) => item.id !== sess.id));
+                            pushToast(`Signed out ${sess.deviceName}`);
+                          }
+                        } catch (err) {
+                          pushToast(
+                            err instanceof Error ? err.message : 'Unable to sign out device',
+                            'error'
+                          );
+                        } finally {
+                          setRevokingSessionId(null);
+                        }
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#171717] border border-white/12 text-xs text-[#E5E5EA] hover:bg-white/10 disabled:opacity-50 shrink-0"
+                    >
+                      {revokingSessionId === sess.id ? 'Signing out…' : 'Sign out'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Change Password */}
         <form
           onSubmit={handleChangePasswordSubmit}
@@ -1629,6 +1792,23 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
           )}
         </div>
       </div>
+
+      {consolePanel && (
+        <div className="pt-2">
+          <button
+            type="button"
+            data-testid="profile-private-panel-entry"
+            onClick={() => openConsolePanel()}
+            className="glass-tap w-full flex items-center justify-between gap-3 px-4 py-3.5 rounded-2xl liquid-glass border border-white/15 hover:border-white/28 text-left transition-colors"
+          >
+            <span className="flex items-center gap-2.5 text-sm font-medium text-[#E5E5EA]">
+              <SlidersHorizontal className="w-4 h-4 text-[#A0A0AA]" />
+              <span>{consolePanel.label}</span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-[#8E8E98]" />
+          </button>
+        </div>
+      )}
 
       <AvatarPickerModal
         open={avatarPickerOpen}

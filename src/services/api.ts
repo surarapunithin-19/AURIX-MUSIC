@@ -1,8 +1,9 @@
 import type {
-  AdminAuditLog,
   AiPlaylistResult,
   Album,
   Artist,
+  ConsolePanelDescriptor,
+  DeviceSessionSummary,
   FriendActivityItem,
   FriendRequest,
   HomeFeedResponse,
@@ -13,6 +14,9 @@ import type {
   NotificationItem,
   Playlist,
   PlaylistCollaborator,
+  PublicAnnouncement,
+  PublicMaintenanceState,
+  PublicSignupPolicy,
   RecommendationResult,
   SongOfTheDayRecord,
   Track,
@@ -21,12 +25,11 @@ import type {
   UserFeedbackEntry,
   UserPreferences,
   UserProfile,
-  YouTubeQuotaStatusSummary,
 } from '../types/aurix';
 import type { ListeningStatsSummary, StatsTimeframe } from '../utils/listeningStats';
 import {
   clearEmbeddedSessionToken,
-  isRunningInIframe,
+  isBlockedCookieLikelyEnvironment,
   loadEmbeddedSessionToken,
   resolveFetchCredentials,
   saveEmbeddedSessionToken,
@@ -38,23 +41,21 @@ export interface PersistenceStatusInfo {
   mode: 'supabase' | 'local-dev' | 'memory-ephemeral';
   supabaseConfigured: boolean;
   accountsPersist: boolean;
+  storageBlocked?: boolean;
   isProduction: boolean;
+  missingEnvVars?: string[];
   warning: string | null;
 }
 
-// Normal tabs & installed PWAs rely on HttpOnly 30-day session cookies (never localStorage).
-// Inside an embedded iframe where third-party/sandboxed cookies may be blocked, we fall back
-// to an expiring signed Bearer token stored in localStorage.
+// Primary auth uses a 365-day HttpOnly rolling session cookie.
+// Whenever cookies are blocked or stripped (embedded previews, iPhone PWAs, in-app browsers),
+// we also persist the device token in localStorage and send it via Authorization: Bearer.
 let authToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
 
 if (typeof window !== 'undefined') {
-  if (isRunningInIframe()) {
-    const saved = loadEmbeddedSessionToken();
-    authToken = saved?.token ?? null;
-  } else {
-    clearEmbeddedSessionToken();
-  }
+  const saved = loadEmbeddedSessionToken();
+  authToken = saved?.token ?? null;
 }
 
 export function setAuthToken(token: string | null): void {
@@ -73,7 +74,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 export function syncEmbeddedTokenExpiry(expiresAt: number): void {
-  if (typeof window === 'undefined' || !isRunningInIframe()) return;
+  if (typeof window === 'undefined') return;
   if (authToken && Number.isFinite(expiresAt) && expiresAt > Date.now()) {
     saveEmbeddedSessionToken(authToken, expiresAt);
   }
@@ -181,43 +182,33 @@ async function request<T>(path: string, options: InternalRequestOptions = {}): P
 }
 
 /**
- * Verifies whether the HttpOnly session cookie stuck after login/register/password change.
- * - Normal browser/PWA tab: keeps cookie-only auth (no localStorage token).
- * - Embedded iframe with blocked cookies: persists the signed expiring Bearer token in localStorage.
+ * Verifies whether the 365-day HttpOnly session cookie stuck after login/register/password change.
+ * - Normal browser tab where cookie sticks: uses cookie-only auth (clears localStorage fallback).
+ * - Blocked-cookie environments (iframes, iPhone PWAs, in-app browsers, or failed cookie probe):
+ *   persists the device token in localStorage (kept hashed server-side) and sends it via Authorization header.
  */
 export async function configureSessionAfterAuth(
   token: string,
   expiresAt?: number
 ): Promise<void> {
-  const effectiveExpiry = expiresAt ?? Date.now() + 1000 * 60 * 60 * 24 * 30;
-  if (!isRunningInIframe()) {
-    clearEmbeddedSessionToken();
-    try {
-      await aurixApi.fetchMe({ skipBearer: true });
-      authToken = null;
-      return;
-    } catch (err) {
-      // If cookie was not sent (e.g., cross-origin dev setup), keep token in memory only (never localStorage)
-      if (err instanceof ApiError && err.status === 401) {
-        authToken = token;
-      } else {
-        authToken = null;
-      }
-      return;
-    }
-  }
+  const effectiveExpiry = expiresAt ?? Date.now() + 1000 * 60 * 60 * 24 * 365;
+  const keepFallbackToken = isBlockedCookieLikelyEnvironment();
 
-  // Inside an iframe: test if cookies work first; only fall back to localStorage Bearer if blocked
   try {
     await aurixApi.fetchMe({ skipBearer: true });
-    clearEmbeddedSessionToken();
-    authToken = null;
+    if (keepFallbackToken) {
+      authToken = token;
+      saveEmbeddedSessionToken(token, effectiveExpiry);
+    } else {
+      clearEmbeddedSessionToken();
+      authToken = null;
+    }
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       authToken = token;
       saveEmbeddedSessionToken(token, effectiveExpiry);
     } else {
-      // Transient network error while probing — keep token available in embedded fallback
+      // Transient network error while probing — preserve device token fallback so user stays signed in
       authToken = token;
       saveEmbeddedSessionToken(token, effectiveExpiry);
     }
@@ -236,7 +227,9 @@ export interface FriendSummary {
 
 export interface CatalogPayload {
   currentUser?: UserProfile | null;
+  panel?: ConsolePanelDescriptor | null;
   tracks: Track[];
+  featuredPicks?: Track[];
   albums: Album[];
   artists: Artist[];
   playlists: Playlist[];
@@ -248,8 +241,9 @@ export interface CatalogPayload {
   listeningHistory: ListeningHistoryEntry[];
   notifications: NotificationItem[];
   friendRequests: FriendRequest[];
-  adminClaimed: boolean;
-  adminClaimEnabled?: boolean;
+  announcement?: PublicAnnouncement | null;
+  maintenance?: PublicMaintenanceState;
+  signupPolicy?: PublicSignupPolicy;
   supabaseConfigured?: boolean;
   persistenceStatus?: PersistenceStatusInfo;
   youtubeConfigured?: boolean;
@@ -274,10 +268,32 @@ export const aurixApi = {
       user: UserProfile;
       authMethod: 'cookie' | 'bearer';
       expiresAt: number;
+      sessionId?: string | null;
+      panel?: ConsolePanelDescriptor | null;
     }>('/api/auth/me', {
       cache: 'no-store',
       skipBearer: options?.skipBearer,
       skipUnauthorizedHandler: true,
+    });
+  },
+
+  fetchSessions(signal?: AbortSignal) {
+    return request<{ sessions: DeviceSessionSummary[] }>('/api/auth/sessions', {
+      cache: 'no-store',
+      signal,
+    });
+  },
+
+  revokeSession(sessionId: string) {
+    return request<{ ok: boolean; revokedCurrent: boolean }>(
+      `/api/auth/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  revokeAllSessions() {
+    return request<{ ok: boolean }>('/api/auth/sessions/revoke-all', {
+      method: 'POST',
     });
   },
 
@@ -288,8 +304,8 @@ export const aurixApi = {
         throw new Error('Invalid catalog payload received from server.');
       }
       try {
-        // Cache only public catalog data offline, never user credentials/profile
-        const { currentUser: _ignored, ...publicCatalog } = data;
+        // Cache only public catalog data offline, never user credentials/profile/private descriptors
+        const { currentUser: _ignored, panel: _ignoredPanel, ...publicCatalog } = data;
         localStorage.setItem(OFFLINE_CATALOG_KEY, JSON.stringify(publicCatalog));
       } catch {
         // Ignore storage quota errors
@@ -318,16 +334,29 @@ export const aurixApi = {
     password: string;
     confirmPassword?: string;
     accountType?: 'listener' | 'artist';
+    inviteCode?: string;
     website?: string;
   }) {
-    return request<{ token: string; expiresAt?: number; user: UserProfile }>('/api/auth/register', {
+    return request<{
+      token: string;
+      expiresAt?: number;
+      sessionId?: string;
+      user: UserProfile;
+      panel?: ConsolePanelDescriptor | null;
+    }>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
   login(payload: { identifier: string; password: string }) {
-    return request<{ token: string; expiresAt?: number; user: UserProfile }>('/api/auth/login', {
+    return request<{
+      token: string;
+      expiresAt?: number;
+      sessionId?: string;
+      user: UserProfile;
+      panel?: ConsolePanelDescriptor | null;
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -854,80 +883,6 @@ export const aurixApi = {
     return request<{ report: ModerationReport }>('/api/reports', {
       method: 'POST',
       body: JSON.stringify(payload),
-    });
-  },
-
-  claimAdmin(passcode: string) {
-    return request<{ user: UserProfile }>('/api/admin/claim', {
-      method: 'POST',
-      body: JSON.stringify({ passcode }),
-    });
-  },
-
-  fetchAdminOverview() {
-    return request<{
-      stats: {
-        totalUsers: number;
-        activeUsers: number;
-        totalTracks: number;
-        pendingTracks: number;
-        totalArtists: number;
-        totalAlbums: number;
-        totalPlaylists: number;
-        activeJamRooms: number;
-        openReports: number;
-        totalPlays: number;
-      };
-      users: UserProfile[];
-      tracks: Track[];
-      reports: ModerationReport[];
-      jamRooms: JamRoom[];
-      auditLogs: AdminAuditLog[];
-      youtubeConfigured?: boolean;
-      youtubeStatus?: {
-        configured: boolean;
-        ok: boolean | null;
-        status?: number;
-        reason?: string;
-        message?: string;
-      };
-      youtubeQuota?: YouTubeQuotaStatusSummary;
-      supabaseConfigured?: boolean;
-      persistenceStatus?: PersistenceStatusInfo;
-    }>('/api/admin/overview');
-  },
-
-  adminSetTrackStatus(trackId: string, status: 'approved' | 'rejected' | 'pending') {
-    return request<{ track: Track }>(`/api/admin/tracks/${encodeURIComponent(trackId)}/status`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    });
-  },
-
-  adminSuspendUser(userId: string, suspend: boolean) {
-    return request<{ user: UserProfile }>(`/api/admin/users/${encodeURIComponent(userId)}/suspend`, {
-      method: 'POST',
-      body: JSON.stringify({ suspend }),
-    });
-  },
-
-  adminResetUserPassword(userId: string, newPassword: string) {
-    return request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, {
-      method: 'POST',
-      body: JSON.stringify({ newPassword }),
-    });
-  },
-
-  adminResolveReport(reportId: string, status: 'resolved' | 'dismissed') {
-    return request<{ report: ModerationReport }>(
-      `/api/admin/reports/${encodeURIComponent(reportId)}/resolve`,
-      { method: 'POST', body: JSON.stringify({ status }) }
-    );
-  },
-
-  adminCloseJamRoom(roomId: string) {
-    return request<{ ok: boolean }>(`/api/admin/jam/${encodeURIComponent(roomId)}/close`, {
-      method: 'POST',
     });
   },
 

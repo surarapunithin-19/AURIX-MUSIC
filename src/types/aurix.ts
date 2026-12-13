@@ -37,11 +37,23 @@ export interface UserProfile {
   notInterestedTrackIds?: string[];
   notInterestedArtists?: string[];
   roles: UserRole[];
+  emailVerified?: boolean;
+  isAdmin?: boolean;
   isSuspended: boolean;
   isOnline: boolean;
   currentTrackId?: string | null;
   preferences: UserPreferences;
+  lastSeenAt?: string;
   createdAt: string;
+}
+
+export interface DeviceSessionSummary {
+  id: string;
+  deviceName: string;
+  createdAt: string;
+  lastActiveAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
 }
 
 export interface Artist {
@@ -322,6 +334,8 @@ export interface AdminAuditLog {
   targetType: string;
   targetId: string;
   details: string;
+  ipAddress?: string | null;
+  outcome?: 'allowed' | 'blocked';
   createdAt: string;
 }
 
@@ -339,8 +353,7 @@ export type NavSection =
   | 'jam'
   | 'profile'
   | 'settings'
-  | 'notifications'
-  | 'admin';
+  | 'notifications';
 
 export interface TopArtistSummary {
   artistId: string;
@@ -463,8 +476,35 @@ export interface UserFeedbackEntry {
   category: 'bug' | 'feature' | 'playback' | 'general';
   message: string;
   rating: number | null;
+  status?: 'new' | 'done';
+  resolvedAt?: string | null;
   createdAt: string;
 }
+
+export interface ConsolePanelDescriptor {
+  path: string;
+  scriptUrl: string;
+  cssUrl?: string;
+  label: string;
+}
+
+export interface PublicAnnouncement {
+  id: string;
+  message: string;
+  startsAt?: string | null;
+  endsAt?: string | null;
+}
+
+export interface PublicMaintenanceState {
+  enabled: boolean;
+  message: string;
+}
+
+export interface PublicSignupPolicy {
+  allowSignups: boolean;
+  requireInviteCode: boolean;
+}
+
 
 
 

@@ -18,6 +18,8 @@ interface BrowserWindowLike {
   top?: unknown;
   location?: { origin?: string };
   localStorage?: StorageLike;
+  navigator?: { userAgent?: string; standalone?: boolean };
+  matchMedia?: (query: string) => { matches: boolean };
 }
 
 function getGlobalWindow(): BrowserWindowLike | null {
@@ -34,6 +36,26 @@ export function isRunningInIframe(win?: { self?: unknown; top?: unknown } | null
     // Accessing window.top across origins throws SecurityError when embedded in an iframe.
     return true;
   }
+}
+
+/**
+ * Returns true in environments where HttpOnly cookies are frequently stripped or blocked:
+ * embedded iframes, iOS/iPadOS standalone PWAs, and social in-app WebViews.
+ */
+export function isBlockedCookieLikelyEnvironment(win?: BrowserWindowLike | null): boolean {
+  const target = win !== undefined ? win : getGlobalWindow();
+  if (!target) return false;
+  if (isRunningInIframe(target)) return true;
+  const ua = String(target.navigator?.userAgent || '');
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isStandalone =
+    Boolean(target.navigator?.standalone) ||
+    Boolean(target.matchMedia?.('(display-mode: standalone)')?.matches);
+  if (isIos && isStandalone) return true;
+  if (/FBAN|FBAV|Instagram|Snapchat|Line\/|MicroMessenger|Twitter|; wv\)/i.test(ua)) {
+    return true;
+  }
+  return false;
 }
 
 export function resolveFetchCredentials(

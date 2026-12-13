@@ -48,12 +48,20 @@ import {
   ShareLinkCreationRateLimiter,
 } from './server/shareLinks.ts';
 import {
-  evaluateAdminClaim,
   resolveServerMode,
   resolveSessionSecret,
   resolveSubdirWithFallback,
 } from './server/security.ts';
-import { aurixDb, hashSecret, verifySecret, type StoredUser } from './server/store.ts';
+import { registerAdminRoutes } from './server/adminRoutes.ts';
+import {
+  dailyMetrics,
+  filterBlockedTracks,
+  getActiveAnnouncement,
+  isArtistBlocked,
+  isTrackBlocked,
+  serverErrorLog,
+} from './server/adminMetrics.ts';
+import { aurixDb, type StoredUser } from './server/store.ts';
 import {
   isSupabaseConfigured,
   loadValidSessionsFromSupabase,
@@ -130,7 +138,7 @@ const auth = createAuthManager({
   allowedOrigins,
   isProduction: IS_PRODUCTION,
 });
-const { attachOptionalAuth, requireAuth, requireAdmin } = auth;
+const { attachOptionalAuth, requireAuth } = auth;
 
 // Lightweight sliding-window rate limiter with periodic cleanup
 const rateBuckets = new Map<string, number[]>();
@@ -195,14 +203,23 @@ function isSafeMediaUrl(url: string): boolean {
 }
 
 async function startServer() {
+  if (IS_PRODUCTION && !process.env.ADMIN_USERNAMES?.trim() && !process.env.ADMIN_EMAILS?.trim()) {
+    console.warn(
+      '[AURIX] WARNING: Neither ADMIN_USERNAMES nor ADMIN_EMAILS is set in production. Admin routes will return 404 to all users until configured.'
+    );
+  }
   if (IS_PRODUCTION && !process.env.ADMIN_PASSCODE?.trim()) {
     console.warn(
-      '[AURIX] WARNING: ADMIN_PASSCODE is not set in production. The /api/admin/claim endpoint is disabled.'
+      '[AURIX] WARNING: ADMIN_PASSCODE is not set in production. Set ADMIN_PASSCODE for an extra passcode prompt on top of the owner allowlist.'
     );
   }
 
   const persistenceStatus = aurixDb.getPersistenceStatus(IS_PRODUCTION);
-  if (persistenceStatus.warning) {
+  if (persistenceStatus.storageBlocked) {
+    console.error(
+      `\x1b[31m[AURIX CRITICAL STORAGE ERROR] ${persistenceStatus.warning} Missing: ${persistenceStatus.missingEnvVars.join(', ')}. New sign-ups are REFUSED until Supabase is configured.\x1b[0m`
+    );
+  } else if (persistenceStatus.warning) {
     console.warn(`[AURIX] WARNING: ${persistenceStatus.warning}`);
   }
 
@@ -263,6 +280,13 @@ async function startServer() {
   // Serve static audio and icons with Range support for instant HTML5 Audio seeking
   app.use(express.static(publicDir, { acceptRanges: true }));
 
+  // Public robots.txt — intentionally excludes any private paths
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send('User-agent: *\nAllow: /\nDisallow: /api/\n');
+  });
+
   // ------------------------------------------------------------------
   // 1. HEALTH & CATALOG BOOTSTRAP
   // ------------------------------------------------------------------
@@ -283,9 +307,14 @@ async function startServer() {
     if (req.user) {
       await ensureFreshSignedAvatarUrl(req.user);
     }
-    const approvedTracks = state.tracks.filter(
-      (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+    const blockedContent = aurixDb.getBlockedContent();
+    const approvedTracks = filterBlockedTracks(
+      state.tracks.filter(
+        (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+      ),
+      blockedContent
     );
+    const visibleArtists = state.artists.filter((a) => !isArtistBlocked(a.name, blockedContent));
     const visiblePlaylists = state.playlists.filter((p) => canViewPlaylist(p, userId));
     const activeRooms = state.jamRooms.filter((r) => r.isActive && (r.isPublic || (userId && r.hostId === userId)));
 
@@ -316,11 +345,30 @@ async function startServer() {
           : null,
     }));
 
+    const adminCheck = req.user ? auth.evaluateAdminForRequest(req, req.user) : null;
+    const panel = auth.buildPanelDescriptor(Boolean(adminCheck?.allowed));
+    const adminSettings = aurixDb.getAdminSettings();
+    const activeAnnouncement = getActiveAnnouncement(adminSettings.announcement);
+    const featuredPicks = filterBlockedTracks(aurixDb.getPinnedTracks(), blockedContent);
+
     res.json({
-      currentUser: req.user ? aurixDb.sanitizeUser(req.user) : null,
+      currentUser: req.user
+        ? aurixDb.sanitizeUser(req.user, { isOwnerAdmin: Boolean(adminCheck?.allowed) })
+        : null,
+      ...(panel ? { panel, adminPath: panel.path } : {}),
       tracks: approvedTracks,
-      albums: state.albums,
-      artists: state.artists,
+      featuredPicks,
+      announcement: activeAnnouncement,
+      maintenance: {
+        enabled: Boolean(adminSettings.maintenanceMode),
+        message: adminSettings.maintenanceMessage || 'AURIX is getting a quick tune-up. Back soon!',
+      },
+      signupPolicy: {
+        allowSignups: adminSettings.allowSignups !== false,
+        requireInviteCode: Boolean(adminSettings.requireInviteCode),
+      },
+      albums: state.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
+      artists: visibleArtists,
       playlists: visiblePlaylists,
       jamRooms: activeRooms,
       friends,
@@ -336,8 +384,6 @@ async function startServer() {
       friendRequests: userId
         ? state.friendRequests.filter((r) => r.receiverId === userId || r.senderId === userId)
         : [],
-      adminClaimed: Boolean(process.env.ADMIN_PASSCODE?.trim() || state.adminPasscodeHash),
-      adminClaimEnabled: Boolean(process.env.ADMIN_PASSCODE?.trim()) || !IS_PRODUCTION,
       supabaseConfigured: isSupabaseConfigured(),
       persistenceStatus: aurixDb.getPersistenceStatus(IS_PRODUCTION),
       youtubeConfigured: isYouTubeConfigured(),
@@ -366,23 +412,30 @@ async function startServer() {
       });
     }
 
+    const blockedContent = aurixDb.getBlockedContent();
     const cacheKey = normalizeSearchCacheKey(term, 'global');
     const cached = await aurixDb.getSharedSearchCache(cacheKey);
     if (cached && cached.songs.length > 0) {
-      const hydrated = cached.songs.map((song) => {
-        if (isPlayableYouTubeTrack(song)) return song;
-        const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
-        return match
-          ? {
-              ...match,
-              title: song.title,
-              artistName: song.artistName,
-              albumTitle: song.albumTitle || match.albumTitle,
-              coverUrl: song.coverUrl || match.coverUrl,
-              needsVideoResolution: false,
-            }
-          : song;
-      });
+      dailyMetrics.recordSearch();
+      dailyMetrics.recordCacheHit();
+      aurixDb.syncTodayDailyMetrics();
+      const hydrated = filterBlockedTracks(
+        cached.songs.map((song) => {
+          if (isPlayableYouTubeTrack(song)) return song;
+          const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
+          return match
+            ? {
+                ...match,
+                title: song.title,
+                artistName: song.artistName,
+                albumTitle: song.albumTitle || match.albumTitle,
+                coverUrl: song.coverUrl || match.coverUrl,
+                needsVideoResolution: false,
+              }
+            : song;
+        }),
+        blockedContent
+      );
       res.setHeader('Cache-Control', 'private, max-age=300');
       return res.json({
         tracks: hydrated,
@@ -394,6 +447,10 @@ async function startServer() {
       });
     }
 
+    dailyMetrics.recordSearch();
+    dailyMetrics.recordCacheMiss();
+    aurixDb.syncTodayDailyMetrics();
+
     // Zero YouTube quota: search iTunes Search API + hydrate any permanently cached YouTube video IDs
     const itunesRes = await searchItunesCatalog(term, {
       country: 'in',
@@ -401,7 +458,7 @@ async function startServer() {
       getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
     });
     const ranked = rankTrackSearchMatches(itunesRes.songs, term);
-    const tracks = ranked.length > 0 ? ranked : itunesRes.songs;
+    const tracks = filterBlockedTracks(ranked.length > 0 ? ranked : itunesRes.songs, blockedContent);
 
     if (tracks.length > 0) {
       aurixDb.saveSharedSearchCache(cacheKey, {
@@ -441,44 +498,56 @@ async function startServer() {
       });
     }
 
-    const approvedLocalTracks = aurixDb.state.tracks.filter(
-      (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+    const blockedContent = aurixDb.getBlockedContent();
+    const approvedLocalTracks = filterBlockedTracks(
+      aurixDb.state.tracks.filter(
+        (t) => t.approvalStatus === 'approved' && isFullLengthAudioTrack(t)
+      ),
+      blockedContent
     );
     const cacheKey = normalizeSearchCacheKey(term, 'global');
 
     // Hydrate cached search results with any newly resolved permanent YouTube video IDs
     const hydrateSongs = (songs: Track[]): Track[] =>
-      songs.map((song) => {
-        if (isPlayableYouTubeTrack(song)) return song;
-        const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
-        if (!match) return song;
-        return {
-          ...match,
-          title: song.title,
-          artistName: song.artistName,
-          albumTitle: song.albumTitle || match.albumTitle,
-          coverUrl: song.coverUrl || match.coverUrl,
-          needsVideoResolution: false,
-        };
-      });
+      filterBlockedTracks(
+        songs.map((song) => {
+          if (isPlayableYouTubeTrack(song)) return song;
+          const match = aurixDb.getCachedVideoMatch(song.title, song.artistName);
+          if (!match) return song;
+          return {
+            ...match,
+            title: song.title,
+            artistName: song.artistName,
+            albumTitle: song.albumTitle || match.albumTitle,
+            coverUrl: song.coverUrl || match.coverUrl,
+            needsVideoResolution: false,
+          };
+        }),
+        blockedContent
+      );
 
     const cachedSearch = await aurixDb.getSharedSearchCache(cacheKey);
     if (cachedSearch) {
+      dailyMetrics.recordSearch();
+      dailyMetrics.recordCacheHit();
+      aurixDb.syncTodayDailyMetrics();
       const mergedCached = mergeAndDedupeGlobalSearch({
         query: term,
         localTracks: approvedLocalTracks,
         itunesTracks: hydrateSongs(cachedSearch.songs),
-        localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS],
-        itunesArtists: cachedSearch.artists,
-        localAlbums: aurixDb.state.albums,
-        itunesAlbums: cachedSearch.albums,
+        localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS].filter(
+          (a) => !isArtistBlocked(a.name, blockedContent)
+        ),
+        itunesArtists: cachedSearch.artists.filter((a) => !isArtistBlocked(a.name, blockedContent)),
+        localAlbums: aurixDb.state.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
+        itunesAlbums: cachedSearch.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
       });
       res.setHeader('Cache-Control', 'private, max-age=300');
       return res.json({
         query: term,
-        songs: mergedCached.songs,
-        artists: mergedCached.artists,
-        albums: mergedCached.albums,
+        songs: filterBlockedTracks(mergedCached.songs, blockedContent),
+        artists: mergedCached.artists.filter((a) => !isArtistBlocked(a.name, blockedContent)),
+        albums: mergedCached.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
         supabaseConfigured,
         youtubeConfigured,
         fromCache: true,
@@ -486,6 +555,10 @@ async function startServer() {
         notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       });
     }
+
+    dailyMetrics.recordSearch();
+    dailyMetrics.recordCacheMiss();
+    aurixDb.syncTodayDailyMetrics();
 
     // NEVER call YouTube search.list here — query iTunes Search API + Supabase + local catalog (0 YouTube quota)
     const [supabaseTracks, itunesResult] = await Promise.all([
@@ -502,12 +575,14 @@ async function startServer() {
     const merged = mergeAndDedupeGlobalSearch({
       query: term,
       localTracks: approvedLocalTracks,
-      supabaseTracks,
-      itunesTracks: itunesResult.songs,
-      localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS],
-      itunesArtists: itunesResult.artists,
-      localAlbums: aurixDb.state.albums,
-      itunesAlbums: itunesResult.albums,
+      supabaseTracks: filterBlockedTracks(supabaseTracks, blockedContent),
+      itunesTracks: filterBlockedTracks(itunesResult.songs, blockedContent),
+      localArtists: [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS].filter(
+        (a) => !isArtistBlocked(a.name, blockedContent)
+      ),
+      itunesArtists: itunesResult.artists.filter((a) => !isArtistBlocked(a.name, blockedContent)),
+      localAlbums: aurixDb.state.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
+      itunesAlbums: itunesResult.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
     });
 
     if (merged.songs.length > 0 || merged.artists.length > 0 || merged.albums.length > 0) {
@@ -521,9 +596,9 @@ async function startServer() {
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.json({
       query: term,
-      songs: merged.songs,
-      artists: merged.artists,
-      albums: merged.albums,
+      songs: filterBlockedTracks(merged.songs, blockedContent),
+      artists: merged.artists.filter((a) => !isArtistBlocked(a.name, blockedContent)),
+      albums: merged.albums.filter((a) => !isArtistBlocked(a.artistName, blockedContent)),
       supabaseConfigured,
       youtubeConfigured,
       fromCache: false,
@@ -551,6 +626,28 @@ async function startServer() {
       return res.status(400).json({ error: 'Invalid track details.' });
     }
 
+    if (
+      isTrackBlocked(
+        {
+          id: parsed.data.youtubeVideoId ? `yt-${parsed.data.youtubeVideoId}` : '',
+          title: parsed.data.title,
+          artistName: parsed.data.artistName,
+          youtubeVideoId: parsed.data.youtubeVideoId,
+        },
+        aurixDb.getBlockedContent()
+      )
+    ) {
+      return res.status(404).json({
+        track: null,
+        candidates: [],
+        fromCache: false,
+        quotaLimited: false,
+        reason: 'no_embeddable',
+        notice: 'This song is unavailable.',
+        youtubeUrl: '',
+      });
+    }
+
     const safeCover =
       parsed.data.coverUrl && /^https:\/\//i.test(parsed.data.coverUrl)
         ? parsed.data.coverUrl
@@ -570,6 +667,7 @@ async function startServer() {
       sharedCached.youtubeVideoId &&
       !excludeSet.has(sharedCached.youtubeVideoId)
     ) {
+      dailyMetrics.recordCacheHit();
       const merged: Track = {
         ...sharedCached,
         title: parsed.data.title || sharedCached.title,
@@ -592,6 +690,8 @@ async function startServer() {
         }),
       });
     }
+
+    dailyMetrics.recordCacheMiss();
 
     const resolved = await resolveSingleTrackYouTubeVideo(
       {
@@ -980,12 +1080,16 @@ async function startServer() {
     const cached = await aurixDb.getSharedSearchCache(cacheKey);
     const quotaStatus = youtubeQuota.getStatus();
 
+    const blockedContent = aurixDb.getBlockedContent();
     if (cached && cached.songs.length > 0) {
-      const hydrated = cached.songs.map((s) => {
-        if (isPlayableYouTubeTrack(s)) return s;
-        const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
-        return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
-      });
+      const hydrated = filterBlockedTracks(
+        cached.songs.map((s) => {
+          if (isPlayableYouTubeTrack(s)) return s;
+          const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
+          return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
+        }),
+        blockedContent
+      );
       res.setHeader('Cache-Control', 'private, max-age=300');
       return res.json({
         tracks: hydrated.slice(0, limit),
@@ -1011,7 +1115,10 @@ async function startServer() {
           if (aurixDb.ensureTracksCached(resolved) > 0) aurixDb.save();
         },
       });
-      tracks = trending.tracks.filter((t) => isResolvableCatalogTrack(t)).slice(0, limit);
+      tracks = filterBlockedTracks(
+        trending.tracks.filter((t) => isResolvableCatalogTrack(t)),
+        blockedContent
+      ).slice(0, limit);
     }
 
     if (tracks.length < limit) {
@@ -1021,7 +1128,7 @@ async function startServer() {
         getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
       });
       const seen = new Set(tracks.map((t) => `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`));
-      for (const t of regionalRes.tracks) {
+      for (const t of filterBlockedTracks(regionalRes.tracks, blockedContent)) {
         if (!isResolvableCatalogTrack(t)) continue;
         const k = `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`;
         if (!seen.has(k)) {
@@ -1056,12 +1163,16 @@ async function startServer() {
 
     const cacheKey = normalizeSearchCacheKey(`${mode}:${genre}`, 'explore-discover');
     const cached = await aurixDb.getSharedSearchCache(cacheKey);
+    const blockedContent = aurixDb.getBlockedContent();
     if (cached && cached.songs.length > 0) {
-      const hydrated = cached.songs.map((s) => {
-        if (isPlayableYouTubeTrack(s)) return s;
-        const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
-        return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
-      });
+      const hydrated = filterBlockedTracks(
+        cached.songs.map((s) => {
+          if (isPlayableYouTubeTrack(s)) return s;
+          const m = aurixDb.getCachedVideoMatch(s.title, s.artistName);
+          return m ? { ...m, title: s.title, artistName: s.artistName, coverUrl: s.coverUrl || m.coverUrl, needsVideoResolution: false } : s;
+        }),
+        blockedContent
+      );
       res.setHeader('Cache-Control', 'private, max-age=300');
       return res.json({
         tracks: hydrated.slice(0, limit),
@@ -1092,7 +1203,10 @@ async function startServer() {
           if (aurixDb.ensureTracksCached(resolved) > 0) aurixDb.save();
         },
       });
-      tracks = trending.tracks.filter((t) => isResolvableCatalogTrack(t)).slice(0, limit);
+      tracks = filterBlockedTracks(
+        trending.tracks.filter((t) => isResolvableCatalogTrack(t)),
+        blockedContent
+      ).slice(0, limit);
     }
 
     if (tracks.length < limit) {
@@ -1103,7 +1217,7 @@ async function startServer() {
         getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
       });
       const seen = new Set(tracks.map((t) => `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`));
-      for (const t of discoverRes.tracks) {
+      for (const t of filterBlockedTracks(discoverRes.tracks, blockedContent)) {
         if (!isResolvableCatalogTrack(t)) continue;
         const k = `${t.title.toLowerCase()}::${t.artistName.toLowerCase()}`;
         if (!seen.has(k)) {
@@ -1195,9 +1309,11 @@ async function startServer() {
       }
     }
 
+    const blockedList = aurixDb.getBlockedContent();
     const mergedMap = new Map<string, (typeof localMatches)[number]>();
     for (const a of [...localMatches, ...itunesArtists]) {
       if (isExcludedRegionText(`${a.name} ${a.bio} ${(a.genres || []).join(' ')}`)) continue;
+      if (isArtistBlocked(a.name, blockedList)) continue;
       const dedupeKey = a.name.toLowerCase().trim();
       if (!mergedMap.has(dedupeKey)) {
         mergedMap.set(dedupeKey, a);
@@ -1228,12 +1344,24 @@ async function startServer() {
       req.query.name || matchedArtist?.name || artistId.replace(/^yt-art-/, '').replace(/-/g, ' ')
     ).trim();
 
-    const localTracks = aurixDb.state.tracks.filter(
-      (t) =>
-        t.approvalStatus === 'approved' &&
-        isFullLengthAudioTrack(t) &&
-        (t.artistId === artistId ||
-          (artistName && t.artistName.toLowerCase().includes(artistName.toLowerCase())))
+    const blockedList = aurixDb.getBlockedContent();
+    if (artistName && isArtistBlocked(artistName, blockedList)) {
+      return res.json({
+        tracks: [],
+        quotaLimited: quotaStatus.quotaLimited,
+        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
+      });
+    }
+
+    const localTracks = filterBlockedTracks(
+      aurixDb.state.tracks.filter(
+        (t) =>
+          t.approvalStatus === 'approved' &&
+          isFullLengthAudioTrack(t) &&
+          (t.artistId === artistId ||
+            (artistName && t.artistName.toLowerCase().includes(artistName.toLowerCase())))
+      ),
+      blockedList
     );
 
     if (localTracks.length > 0 && !artistId.startsWith('yt-art-')) {
@@ -1290,9 +1418,10 @@ async function startServer() {
       combined.push(t);
     }
 
+    const visibleCombined = filterBlockedTracks(combined, blockedList);
     res.setHeader('Cache-Control', 'private, max-age=300');
     return res.json({
-      tracks: combined.slice(0, 24),
+      tracks: visibleCombined.slice(0, 24),
       quotaLimited: quotaStatus.quotaLimited,
       notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
     });
@@ -1379,6 +1508,8 @@ async function startServer() {
       preferredArtists,
     });
 
+    const blockedContent = aurixDb.getBlockedContent();
+    const blockedSig = blockedContent.map((b) => b.id).slice(0, 20).join(',');
     const sig = [
       industry,
       preferredArtists.join('|'),
@@ -1388,6 +1519,7 @@ async function startServer() {
       notInterestedArtists.slice(0, 12).join('|'),
       String(tasteProfile.qualifiedPlays),
       String(likedTrackIds.length),
+      blockedSig,
     ].join('::');
     const cacheKey = `${uid}:${sig}`;
 
@@ -1397,7 +1529,7 @@ async function startServer() {
     }
 
     const trendingRes = await fetchIndustryTrendingFeed(industry, {
-      cachedCatalog: aurixDb.state.tracks,
+      cachedCatalog: filterBlockedTracks(aurixDb.state.tracks, blockedContent),
       userTopArtists: tasteProfile.topArtists,
       getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
       onMatchedVideo: (title, artist, track) => {
@@ -1412,7 +1544,7 @@ async function startServer() {
       },
     });
 
-    const trendingIndia = trendingRes.tracks
+    const trendingIndia = filterBlockedTracks(trendingRes.tracks, blockedContent)
       .filter((t) => !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists))
       .slice(0, 20);
 
@@ -1421,7 +1553,10 @@ async function startServer() {
 
     if (hasSeededTaste) {
       const candidateMap = new Map<string, Track>();
-      for (const t of [...aurixDb.state.tracks, ...trendingRes.tracks]) {
+      for (const t of filterBlockedTracks(
+        [...aurixDb.state.tracks, ...trendingRes.tracks],
+        blockedContent
+      )) {
         if (
           isFourIndustryTrack(t) &&
           !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists) &&
@@ -1611,9 +1746,14 @@ async function startServer() {
     if (dbTrack && qualified && !earlySkip) {
       dbTrack.playCount += 1;
     }
+    if (!earlySkip) {
+      dailyMetrics.recordPlay();
+      aurixDb.syncTodayDailyMetrics();
+    }
 
     if (req.user) {
       req.user.currentTrackId = trackId;
+      aurixDb.touchUserLastSeen(req.user.id);
       aurixDb.state.listeningHistory.unshift({
         id: `hist-${crypto.randomUUID().slice(0, 8)}`,
         userId: req.user.id,
@@ -2273,134 +2413,13 @@ async function startServer() {
     res.status(201).json({ report });
   });
 
-  // Admin Claim / Passcode Verification (disabled in production if ADMIN_PASSCODE is unset)
-  app.post('/api/admin/claim', requireAuth, rateLimit(8, 60_000), async (req: AuthedRequest, res) => {
-    const passcode = String(req.body?.passcode || '');
-    const evaluation = evaluateAdminClaim({
-      isProduction: IS_PRODUCTION,
-      envPasscode: process.env.ADMIN_PASSCODE,
-      storedHash: aurixDb.state.adminPasscodeHash,
-      providedPasscode: passcode,
-      verifyHash: verifySecret,
-    });
-    if (!evaluation.allowed) {
-      return res.status(evaluation.status ?? 403).json({ error: evaluation.error || 'Admin access denied.' });
-    }
-    if (evaluation.mode === 'bootstrap') {
-      aurixDb.state.adminPasscodeHash = hashSecret(passcode.trim());
-    }
-
-    if (!req.user!.roles.includes('admin')) {
-      req.user!.roles.push('admin');
-    }
-    await aurixDb.persistUser(req.user!);
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      'ADMIN_ACCESS_GRANTED',
-      'user',
-      req.user!.id,
-      'Verified administrator privileges.'
-    );
-    res.json({ user: aurixDb.sanitizeUser(req.user!) });
-  });
-
-  app.get('/api/admin/overview', requireAdmin, (_req: AuthedRequest, res) => {
-    const s = aurixDb.state;
-    const totalPlays = s.tracks.reduce((sum, t) => sum + t.playCount, 0);
-    res.json({
-      stats: {
-        totalUsers: s.users.length,
-        activeUsers: s.users.filter((u) => u.isOnline && !u.isSuspended).length,
-        totalTracks: s.tracks.length,
-        pendingTracks: s.tracks.filter((t) => t.approvalStatus === 'pending').length,
-        totalArtists: s.artists.length,
-        totalAlbums: s.albums.length,
-        totalPlaylists: s.playlists.length,
-        activeJamRooms: s.jamRooms.filter((r) => r.isActive).length,
-        openReports: s.reports.filter((r) => r.status === 'open').length,
-        totalPlays,
-      },
-      users: s.users.map((u) => aurixDb.sanitizeUser(u)),
-      tracks: s.tracks,
-      reports: s.reports,
-      jamRooms: s.jamRooms.filter((r) => r.isActive),
-      auditLogs: s.adminAuditLogs.slice(0, 40),
-      youtubeConfigured: isYouTubeConfigured(),
-      youtubeStatus: getYouTubeDiagnostic(),
-      youtubeQuota: youtubeQuota.getStatus(),
-      supabaseConfigured: isSupabaseConfigured(),
-      persistenceStatus: aurixDb.getPersistenceStatus(IS_PRODUCTION),
-    });
-  });
-
-  app.post('/api/admin/tracks/:id/status', requireAdmin, (req: AuthedRequest, res) => {
-    const status = req.body?.status;
-    if (!['approved', 'rejected', 'pending'].includes(status)) {
-      return res.status(400).json({ error: 'Invalid status.' });
-    }
-    const track = aurixDb.state.tracks.find((t) => t.id === req.params.id);
-    if (!track) return res.status(404).json({ error: 'Track not found.' });
-    track.approvalStatus = status;
-    track.rights.verified = status === 'approved';
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      `TRACK_${String(status).toUpperCase()}`,
-      'track',
-      track.id,
-      `${track.title} by ${track.artistName}`
-    );
-    res.json({ track });
-  });
-
-  app.post('/api/admin/users/:id/suspend', requireAdmin, async (req: AuthedRequest, res) => {
-    const target = aurixDb.state.users.find((u) => u.id === req.params.id);
-    if (!target) return res.status(404).json({ error: 'User not found.' });
-    if (target.id === req.user!.id) {
-      return res.status(400).json({ error: 'Cannot suspend your own admin account.' });
-    }
-    target.isSuspended = Boolean(req.body?.suspend);
-    await aurixDb.persistUser(target);
-    if (target.isSuspended) {
-      await auth.revokeUserSessions(target.id);
-    }
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      target.isSuspended ? 'USER_SUSPENDED' : 'USER_RESTORED',
-      'user',
-      target.id,
-      target.email
-    );
-    res.json({ user: aurixDb.sanitizeUser(target) });
-  });
-
-  app.post('/api/admin/reports/:id/resolve', requireAdmin, (req: AuthedRequest, res) => {
-    const report = aurixDb.state.reports.find((r) => r.id === req.params.id);
-    if (!report) return res.status(404).json({ error: 'Report not found.' });
-    const status = req.body?.status === 'dismissed' ? 'dismissed' : 'resolved';
-    report.status = status;
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      `REPORT_${status.toUpperCase()}`,
-      report.targetType,
-      report.targetId,
-      report.reason
-    );
-    res.json({ report });
-  });
-
-  app.post('/api/admin/jam/:id/close', requireAdmin, (req: AuthedRequest, res) => {
-    const room = aurixDb.state.jamRooms.find((r) => r.id === req.params.id);
-    if (!room) return res.status(404).json({ error: 'Room not found.' });
-    room.isActive = false;
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      'JAM_ROOM_CLOSED',
-      'jam_room',
-      room.id,
-      room.name
-    );
-    broadcastRoomState(room.id);
-    res.json({ ok: true });
+  // Owner-only admin routes (allowlist + optional IP rule + passcode unlock; returns 404 to non-admins)
+  registerAdminRoutes(app, {
+    auth,
+    rateLimit,
+    isProduction: IS_PRODUCTION,
+    sessionSecretFromEnv: resolvedSessionSecret.fromEnv,
+    broadcastRoomState,
   });
 
   // Always return structured JSON (never HTML) for errors on /api/* routes
@@ -2411,6 +2430,7 @@ async function startServer() {
       });
     }
     console.error('[AURIX API] Unhandled error:', err);
+    serverErrorLog.record('api', err);
     if (res.headersSent) return;
     return res.status(500).json({
       error: 'Something went wrong on our end. Please try again.',
@@ -2501,6 +2521,28 @@ async function startServer() {
 
   const trackOgRateLimit = rateLimit(60, 60_000);
 
+  const evaluatePrivateRouteAccess = (req: AuthedRequest): {
+    isAdminLikePath: boolean;
+    shouldReturn404: boolean;
+  } => {
+    const configuredAdminPath = auth.getAdminPath();
+    const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+    const hittingDefaultAdmin =
+      normalizedPath === '/admin' || normalizedPath.startsWith('/admin/');
+    const hittingConfiguredAdmin =
+      normalizedPath === configuredAdminPath ||
+      normalizedPath.startsWith(`${configuredAdminPath}/`);
+
+    if (hittingDefaultAdmin) {
+      return { isAdminLikePath: true, shouldReturn404: true };
+    }
+    if (hittingConfiguredAdmin) {
+      const allowed = auth.evaluateAdminForRequest(req, req.user ?? null).allowed;
+      return { isAdminLikePath: true, shouldReturn404: !allowed };
+    }
+    return { isAdminLikePath: false, shouldReturn404: false };
+  };
+
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
@@ -2513,6 +2555,37 @@ async function startServer() {
         watch: disableHmr ? null : {},
       },
       appType: 'spa',
+    });
+
+    // Gate /admin and private ADMIN_PATH in dev mode too (returns HTTP 404 + noindex to non-admins)
+    app.use(async (req: AuthedRequest, res, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/@')) {
+        return next();
+      }
+      const configuredAdminPath = auth.getAdminPath();
+      const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+      const matchesPrivate =
+        normalizedPath === '/admin' ||
+        normalizedPath.startsWith('/admin/') ||
+        normalizedPath === configuredAdminPath ||
+        normalizedPath.startsWith(`${configuredAdminPath}/`);
+      if (!matchesPrivate) return next();
+
+      const resolved = await auth.resolveSessionFromRequest(req);
+      req.user = resolved.user;
+      const access = evaluatePrivateRouteAccess(req);
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      res.setHeader('Cache-Control', 'no-store');
+      const devIndexPath = path.join(process.cwd(), 'index.html');
+      if (!fs.existsSync(devIndexPath)) {
+        return res.status(access.shouldReturn404 ? 404 : 200).send('Not found');
+      }
+      const rawHtml = fs.readFileSync(devIndexPath, 'utf-8');
+      const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+      return res
+        .status(access.shouldReturn404 ? 404 : 200)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(transformed);
     });
 
     app.get('/s/:code', trackOgRateLimit, async (req, res, next) => {
@@ -2602,7 +2675,7 @@ async function startServer() {
         },
       })
     );
-    app.get('*', (req, res) => {
+    app.get('*', attachOptionalAuth, (req: AuthedRequest, res) => {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ error: 'API route not found.' });
       }
@@ -2611,7 +2684,14 @@ async function startServer() {
           error: 'Frontend bundle not built yet. Run "npm run build" and restart the server.',
         });
       }
+      const access = evaluatePrivateRouteAccess(req);
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (access.isAdminLikePath) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      }
+      if (access.shouldReturn404) {
+        res.status(404);
+      }
       res.sendFile(indexHtmlPath);
     });
   }

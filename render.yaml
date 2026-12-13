@@ -5,7 +5,7 @@ services:
     plan: free
     buildCommand: npm install && npm run build
     startCommand: npm run start
-    healthCheckPath: /api/catalog
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
         value: "20"
@@ -17,7 +17,17 @@ services:
         sync: false
       - key: YOUTUBE_API_KEY
         sync: false
+      - key: YOUTUBE_API_KEYS
+        sync: false
+      - key: ADMIN_USERNAMES
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
       - key: ADMIN_PASSCODE
+        sync: false
+      - key: ADMIN_PATH
+        sync: false
+      - key: ADMIN_IPS
         sync: false
       - key: APP_URL
         sync: false

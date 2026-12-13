@@ -121,14 +121,35 @@ import {
   YouTubeQuotaManager,
 } from '../../server/youtubeQuota';
 import {
-  evaluateAdminClaim,
+  evaluateOwnerAdminAccess,
+  extractTrustedClientIp,
   hashSessionToken,
+  normalizeAdminPath,
+  parseDeviceNameFromUserAgent,
+  resolvePrivateAdminPath,
   resolveServerMode,
   resolveSessionSecret,
   resolveSubdirWithFallback,
   signSessionToken,
+  verifyAdminPasscode,
   verifySessionTokenSignature,
 } from '../../server/security';
+import { registerAdminRoutes } from '../../server/adminRoutes';
+import {
+  buildDailyStatsCsv,
+  buildUsersCsv,
+  filterBlockedTracks,
+  generateTemporaryPassword,
+  getActiveAnnouncement,
+  isArtistBlocked,
+  isTrackBlocked,
+  maskJamRoomCode,
+  sanitizeServerErrorMessage,
+} from '../../server/adminMetrics';
+import {
+  clearAllUserLocalCaches,
+  USER_SCOPED_LOCAL_STORAGE_KEYS,
+} from '../../src/utils/userCacheCleanup';
 import { toStableUuid } from '../../server/supabaseSync';
 import { resolveApiUrl, resolveJamWebSocketUrl } from '../../src/utils/endpoints';
 import {
@@ -178,6 +199,7 @@ import {
   validateUsername,
 } from '../../src/utils/authValidation';
 import {
+  ADMIN_UNLOCK_TTL_MS,
   AuthRateLimiter,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
@@ -187,7 +209,11 @@ import {
   SignupQuotaLimiter,
   verifyPasswordHash,
 } from '../../server/authSecurity';
-import { createAuthManager, registerAuthRoutes } from '../../server/authRoutes';
+import {
+  createAuthManager,
+  registerAuthRoutes,
+  type SessionPersistenceAdapter,
+} from '../../server/authRoutes';
 import {
   aurixDb,
   createEmptyDatabase,
@@ -846,36 +872,90 @@ test('signSessionToken and verifySessionTokenSignature validate HMAC tokens serv
   assert.equal(hashSessionToken(token).length, 64);
 });
 
-test('evaluateAdminClaim disables admin claim in production when ADMIN_PASSCODE is unset', () => {
-  const prodDisabled = evaluateAdminClaim({
-    isProduction: true,
-    envPasscode: '',
-    storedHash: null,
-    providedPasscode: 'secret123',
-    verifyHash: () => false,
-  });
-  assert.equal(prodDisabled.allowed, false);
-  assert.equal(prodDisabled.status, 403);
+test('evaluateOwnerAdminAccess enforces env allowlist only (never DB roles) and optional IP rule', () => {
+  const env = {
+    ADMIN_USERNAMES: 'Owner_One, second_owner ',
+    ADMIN_EMAILS: 'owner@aurix.app',
+    ADMIN_IPS: '203.0.113.5, 198.51.100.20',
+  };
 
-  const prodAllowed = evaluateAdminClaim({
-    isProduction: true,
-    envPasscode: 'ultra-secret-pass',
-    storedHash: null,
-    providedPasscode: 'ultra-secret-pass',
-    verifyHash: () => false,
+  // Non-allowlisted user is ALWAYS denied even if DB roles contain 'admin'
+  const dbAdminOnly = evaluateOwnerAdminAccess({
+    user: { id: 'usr-imp', username: 'impostor', email: 'impostor@example.com' },
+    env,
+    clientIp: '203.0.113.5',
+    enforceIpRule: false,
   });
-  assert.equal(prodAllowed.allowed, true);
-  assert.equal(prodAllowed.mode, 'env');
+  assert.equal(dbAdminOnly.allowed, false);
+  assert.equal(dbAdminOnly.isAllowlisted, false);
+  assert.equal(dbAdminOnly.reason, 'not_in_allowlist');
 
-  const devBootstrap = evaluateAdminClaim({
-    isProduction: false,
-    envPasscode: '',
-    storedHash: null,
-    providedPasscode: 'local-dev-pass',
-    verifyHash: () => false,
+  // Allowlisted username (case-insensitive) succeeds when IP rule is off
+  const byUsername = evaluateOwnerAdminAccess({
+    user: { id: 'usr-own1', username: 'owner_one', email: 'other@example.com' },
+    env,
+    clientIp: '192.0.2.99',
+    enforceIpRule: false,
   });
-  assert.equal(devBootstrap.allowed, true);
-  assert.equal(devBootstrap.mode, 'bootstrap');
+  assert.equal(byUsername.allowed, true);
+  assert.equal(byUsername.isAllowlisted, true);
+
+  // Allowlisted email succeeds when IP matches
+  const byEmailIpMatch = evaluateOwnerAdminAccess({
+    user: { id: 'usr-own2', username: 'different', email: 'OWNER@AURIX.APP', emailVerified: true },
+    env,
+    clientIp: '::ffff:203.0.113.5',
+    enforceIpRule: true,
+  });
+  assert.equal(byEmailIpMatch.allowed, true);
+  assert.equal(byEmailIpMatch.isAllowlisted, true);
+
+  // Allowlisted owner from non-listed IP is blocked when IP rule is ON
+  const ipBlocked = evaluateOwnerAdminAccess({
+    user: { id: 'usr-own1', username: 'owner_one', email: 'owner@aurix.app' },
+    env,
+    clientIp: '192.0.2.99',
+    enforceIpRule: true,
+  });
+  assert.equal(ipBlocked.allowed, false);
+  assert.equal(ipBlocked.ipBlocked, true);
+  assert.equal(ipBlocked.reason, 'ip_not_allowed');
+
+  // Empty allowlist denies everyone
+  const unsetEnv = evaluateOwnerAdminAccess({
+    user: { id: 'usr-own1', username: 'owner_one', email: 'owner@aurix.app' },
+    env: {},
+    clientIp: '203.0.113.5',
+    enforceIpRule: false,
+  });
+  assert.equal(unsetEnv.allowed, false);
+  assert.equal(unsetEnv.reason, 'not_in_allowlist');
+
+  // Passcode verifier + helpers
+  assert.equal(
+    verifyAdminPasscode({ envPasscode: 'ultra-secret-pass', providedPasscode: 'ultra-secret-pass' }).ok,
+    true
+  );
+  assert.equal(
+    verifyAdminPasscode({ envPasscode: 'ultra-secret-pass', providedPasscode: 'wrong-pass' }).ok,
+    false
+  );
+  assert.equal(verifyAdminPasscode({ envPasscode: '', providedPasscode: 'anything' }).ok, false);
+  assert.equal(normalizeAdminPath('/ops-9f4c'), '/ops-9f4c');
+  assert.equal(normalizeAdminPath(''), '/admin');
+  assert.equal(
+    parseDeviceNameFromUserAgent(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+    ),
+    'Safari on iPhone'
+  );
+  assert.equal(
+    parseDeviceNameFromUserAgent(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36'
+    ),
+    'Chrome on Android'
+  );
+  assert.equal(extractTrustedClientIp({ ip: '::ffff:203.0.113.42' }), '203.0.113.42');
 });
 
 test('toStableUuid maps string IDs deterministically to valid UUIDs', () => {
@@ -1541,7 +1621,7 @@ test('Auth routes support open registration without invite code, reject duplicat
     const cookieHeader = okRegRes.headers.get('set-cookie') || '';
     assert.match(cookieHeader, /aurix_session=/);
     assert.match(cookieHeader, /HttpOnly/);
-    assert.match(cookieHeader, /Max-Age=2592000/);
+    assert.match(cookieHeader, /Max-Age=31536000/);
     const okRegJson = (await okRegRes.json()) as { token: string; user: { id: string; username: string; email: string } };
     assert.equal(okRegJson.user.username, 'rhea_music');
     assert.equal(okRegJson.user.email, 'rhea@example.com');
@@ -1612,7 +1692,7 @@ test('Auth routes support open registration without invite code, reject duplicat
       });
       assert.equal(badLogin.status, 401);
       const badLoginJson = (await badLogin.json()) as { error: string };
-      assert.equal(badLoginJson.error, 'Wrong username or password');
+      assert.equal(badLoginJson.error, 'Wrong password');
     }
 
     const lockedLogin = await fetch(`${baseUrl}/api/auth/login`, {
@@ -2782,7 +2862,7 @@ test('resolveSessionSecret uses env secret when set and derives deterministic no
   assert.ok(devA.warning);
 });
 
-test('Session cookie header sets 30-day persistent HttpOnly SameSite=Lax Path=/ attributes and Secure behind HTTPS', () => {
+test('Session cookie header sets 365-day persistent HttpOnly SameSite=Lax Path=/ attributes and Secure behind HTTPS', () => {
   const nowMs = Date.UTC(2026, 0, 1, 0, 0, 0);
   const header = buildSessionCookieHeader({
     token: 'abc.def',
@@ -2791,8 +2871,8 @@ test('Session cookie header sets 30-day persistent HttpOnly SameSite=Lax Path=/ 
   });
   assert.match(header, /aurix_session=abc\.def/);
   assert.match(header, /Path=\//);
-  assert.match(header, /Max-Age=2592000/);
-  assert.match(header, /Expires=Sat, 31 Jan 2026 00:00:00 GMT/);
+  assert.match(header, /Max-Age=31536000/);
+  assert.match(header, /Expires=Fri, 01 Jan 2027 00:00:00 GMT/);
   assert.match(header, /HttpOnly/);
   assert.match(header, /SameSite=Lax/);
   assert.match(header, /Secure/);
@@ -2924,7 +3004,7 @@ test('HTTP login persistence survives server restart, extends sliding 30-day exp
     assert.match(setCookie, /HttpOnly/);
     assert.match(setCookie, /SameSite=Lax/);
     assert.match(setCookie, /Path=\//);
-    assert.match(setCookie, /Max-Age=2592000/);
+    assert.match(setCookie, /Max-Age=31536000/);
     assert.match(setCookie, /Expires=/);
     assert.match(setCookie, /Secure/, 'Expected Secure attribute behind X-Forwarded-Proto: https');
 
@@ -5562,11 +5642,1137 @@ test('Search view mode separates typing suggestions from results, computes keybo
   assert.equal(artistFirst[1].subtitle, 'Song · Anirudh Ravichander');
 });
 
+test('Accounts and 365-day rolling sessions survive simulated Supabase server restart, 30 days of inactivity, username/email login, and per-device/all-device revocation', async () => {
+  const usersBackup = [...aurixDb.state.users];
+  const notifBackup = [...aurixDb.state.notifications];
+  const fixedSecret = 'test-fixed-365d-session-secret-0123456789abcdef0123456789abcdef';
 
+  // Simulated remote Supabase sessions table surviving process restarts
+  const remoteSessions = new Map<string, {
+    id: string;
+    tokenHash: string;
+    userId: string;
+    authMode: 'cookie' | 'bearer';
+    deviceName: string;
+    userAgent: string;
+    ipAddress: string | null;
+    createdAt: number;
+    expiresAt: number;
+    lastActiveAt: number;
+    adminUnlockedUntil?: number | null;
+  }>();
 
+  const makeRemoteAdapter = (): SessionPersistenceAdapter => ({
+    isRemoteActive: () => true,
+    saveSession: async (session) => {
+      remoteSessions.set(session.tokenHash, { ...session });
+      return true;
+    },
+    touchSession: async (tokenHash, expiresAtMs, lastActiveAtMs, extra) => {
+      const existing = remoteSessions.get(tokenHash);
+      if (!existing) return;
+      existing.expiresAt = expiresAtMs;
+      existing.lastActiveAt = lastActiveAtMs;
+      if (extra?.adminUnlockedUntil !== undefined) existing.adminUnlockedUntil = extra.adminUnlockedUntil;
+      if (extra?.ipAddress !== undefined) existing.ipAddress = extra.ipAddress;
+    },
+    findSession: async (tokenHash) => {
+      const s = remoteSessions.get(tokenHash);
+      if (!s || s.expiresAt <= Date.now()) return null;
+      return { ...s };
+    },
+    loadUserSessions: async (userId) =>
+      [...remoteSessions.values()].filter((s) => s.userId === userId).map((s) => ({ ...s })),
+    deleteSession: async (tokenHash) => {
+      remoteSessions.delete(tokenHash);
+    },
+    deleteUserSessions: async (userId) => {
+      for (const [k, s] of remoteSessions.entries()) {
+        if (s.userId === userId) remoteSessions.delete(k);
+      }
+    },
+  });
 
+  const startInstance = async () => {
+    const app = express();
+    app.set('trust proxy', 1);
+    app.use(express.json());
+    const auth = createAuthManager({
+      sessionSecret: fixedSecret,
+      allowedOrigins: new Set(['https://aurix.onrender.com']),
+      isProduction: true,
+      isStorageReady: () => true,
+      sessionStore: makeRemoteAdapter(),
+    });
+    registerAuthRoutes(app, auth);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    return { app, auth, server, baseUrl: `http://127.0.0.1:${port}` };
+  };
 
+  let inst1: Awaited<ReturnType<typeof startInstance>> | null = null;
+  let inst2: Awaited<ReturnType<typeof startInstance>> | null = null;
 
+  try {
+    inst1 = await startInstance();
+    const suffix = `${Date.now().toString(36).slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+    const username = `longlived_${suffix}`;
+    const email = `longlived_${suffix}@example.com`;
 
+    // 1. Register on Device A (iPhone Safari)
+    const regRes = await fetch(`${inst1.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        'X-Forwarded-Proto': 'https',
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      },
+      body: JSON.stringify({
+        displayName: 'Long Lived User',
+        username,
+        email,
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const regJson = (await regRes.json()) as { token: string; expiresAt: number; user: { id: string; username: string } };
+    const setCookie = regRes.headers.get('set-cookie') || '';
+    const deviceACookie = setCookie.split(';')[0];
+    assert.match(setCookie, /Max-Age=31536000/);
 
+    // 2. Sign in on Device B (Chrome on Android) using UPPERCASE username with whitespace
+    const loginByUsername = await fetch(`${inst1.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      },
+      body: JSON.stringify({ identifier: `  ${username.toUpperCase()}  `, password: 'StrongPassword1' }),
+    });
+    assert.equal(loginByUsername.status, 200);
+    const deviceBJson = (await loginByUsername.json()) as { token: string };
 
+    // 3. Sign in using UPPERCASE email + verify specific login error messages
+    const loginByEmail = await fetch(`${inst1.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: ` ${email.toUpperCase()} `, password: 'StrongPassword1' }),
+    });
+    assert.equal(loginByEmail.status, 200);
+    const deviceCJson = (await loginByEmail.json()) as { token: string };
+
+    const missingAcct = await fetch(`${inst1.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'nobody_exists_here_999', password: 'StrongPassword1' }),
+    });
+    assert.equal(missingAcct.status, 401);
+    assert.equal(
+      ((await missingAcct.json()) as { error: string }).error,
+      'No account found for that username or email'
+    );
+
+    const wrongPw = await fetch(`${inst1.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: email, password: 'WrongPassword99' }),
+    });
+    assert.equal(wrongPw.status, 401);
+    assert.equal(((await wrongPw.json()) as { error: string }).error, 'Wrong password');
+
+    // 4. Simulate server restart (fresh Express + empty in-memory activeSessions map)
+    await new Promise<void>((resolve) => inst1!.server.close(() => resolve()));
+    inst1 = null;
+
+    inst2 = await startInstance();
+    assert.equal(inst2.auth.activeSessions.size, 0, 'Fresh instance starts with empty in-memory sessions');
+
+    // Session restores transparently from remote Supabase adapter
+    const meAfterRestart = await fetch(`${inst2.baseUrl}/api/auth/me`, {
+      headers: { Cookie: deviceACookie },
+    });
+    assert.equal(meAfterRestart.status, 200);
+    const meJson = (await meAfterRestart.json()) as { user: { id: string; username: string }; sessionId: string };
+    assert.equal(meJson.user.id, regJson.user.id);
+    assert.ok(meJson.sessionId);
+
+    // 5. After 30 days of inactivity, session is STILL valid and rolling extension advances expiry to +365 days
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+    const futureNow = Date.now() + thirtyDaysMs;
+    const resolved30d = await inst2.auth.resolveSessionFromRequest(
+      { headers: { cookie: deviceACookie } } as express.Request,
+      futureNow,
+      { forceExtend: true }
+    );
+    assert.ok(resolved30d.user, 'Session must remain valid after 30 days of inactivity');
+    assert.equal(resolved30d.shouldRefreshCookie, true);
+    assert.equal(resolved30d.expiresAt, futureNow + SESSION_TTL_MS);
+
+    // 6. List active devices & revoke a single device (Device B)
+    const listRes = await fetch(`${inst2.baseUrl}/api/auth/sessions`, {
+      headers: { Cookie: deviceACookie },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      sessions: Array<{ id: string; deviceName: string; isCurrent: boolean }>;
+    };
+    assert.equal(listJson.sessions.length, 3);
+    assert.ok(listJson.sessions.some((s) => s.isCurrent && s.deviceName === 'Safari on iPhone'));
+    const androidSession = listJson.sessions.find((s) => s.deviceName === 'Chrome on Android');
+    assert.ok(androidSession);
+
+    const revokeSingle = await fetch(`${inst2.baseUrl}/api/auth/sessions/${androidSession!.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: deviceACookie, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(revokeSingle.status, 200);
+
+    // Device B now gets 401, while Device A & Device C remain signed in
+    const deviceBMe = await fetch(`${inst2.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${deviceBJson.token}` },
+    });
+    assert.equal(deviceBMe.status, 401);
+
+    const deviceCMe = await fetch(`${inst2.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${deviceCJson.token}` },
+    });
+    assert.equal(deviceCMe.status, 200);
+
+    // 7. Sign out everywhere revokes ALL remaining sessions (both Device A & Device C -> 401)
+    const revokeAll = await fetch(`${inst2.baseUrl}/api/auth/sessions/revoke-all`, {
+      method: 'POST',
+      headers: { Cookie: deviceACookie, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(revokeAll.status, 200);
+
+    const deviceAAfterRevokeAll = await fetch(`${inst2.baseUrl}/api/auth/me`, {
+      headers: { Cookie: deviceACookie },
+    });
+    assert.equal(deviceAAfterRevokeAll.status, 401);
+
+    const deviceCAfterRevokeAll = await fetch(`${inst2.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${deviceCJson.token}` },
+    });
+    assert.equal(deviceCAfterRevokeAll.status, 401);
+  } finally {
+    if (inst1) await new Promise<void>((resolve) => inst1!.server.close(() => resolve()));
+    if (inst2) await new Promise<void>((resolve) => inst2!.server.close(() => resolve()));
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.notifications = notifBackup;
+    aurixDb.save();
+  }
+});
+
+test('Production without Supabase blocks sign-ups and sign-ins with 503 and creates zero accounts', async () => {
+  const usersBackup = [...aurixDb.state.users];
+  const initialCount = aurixDb.state.users.length;
+  const app = express();
+  app.use(express.json());
+
+  const auth = createAuthManager({
+    sessionSecret: 'test-prod-storage-guard-secret-0123456789abcdef0123456789',
+    allowedOrigins: new Set(),
+    isProduction: true,
+    isStorageReady: () => false,
+  });
+  registerAuthRoutes(app, auth);
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Blocked Prod User',
+        username: 'blocked_prod_user',
+        email: 'blocked_prod@example.com',
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(regRes.status, 503);
+    const regJson = (await regRes.json()) as { error: string };
+    assert.equal(regJson.error, "Server storage isn't connected yet. Please try again later.");
+    assert.equal(aurixDb.state.users.length, initialCount, 'No account may be created when Supabase is disconnected in production');
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'blocked_prod_user', password: 'StrongPassword1' }),
+    });
+    assert.equal(loginRes.status, 503);
+    const loginJson = (await loginRes.json()) as { error: string };
+    assert.equal(loginJson.error, "Server storage isn't connected yet");
+
+    // Persistence status reports storageBlocked = true
+    const status = evaluatePersistenceStatus({ isProduction: true, supabaseConfigured: false });
+    assert.equal(status.storageBlocked, true);
+    assert.equal(status.accountsPersist, false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    aurixDb.state.users = usersBackup;
+    aurixDb.save();
+  }
+});
+
+test('Owner admin allowlist, optional ADMIN_IPS toggle, passcode unlock, 404 stealth denial, and blocked audit logs work end-to-end', async () => {
+  const usersBackup = [...aurixDb.state.users];
+  const auditBackup = [...aurixDb.state.adminAuditLogs];
+  const ipRuleBackup = aurixDb.getEnforceAdminIpRule();
+  const suffix = `${Date.now().toString(36).slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+  const ownerUsername = `owner_${suffix}`;
+  const regularUsername = `member_${suffix}`;
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json());
+
+  const adminEnv: NodeJS.ProcessEnv = {
+    ADMIN_USERNAMES: ownerUsername,
+    ADMIN_EMAILS: '',
+    ADMIN_IPS: '203.0.113.55',
+    ADMIN_PASSCODE: 'owner-unlock-9876',
+    ADMIN_PATH: '/ops-secret',
+  };
+
+  const auth = createAuthManager({
+    sessionSecret: 'test-admin-owner-secret-0123456789abcdef0123456789abcdef',
+    allowedOrigins: new Set(),
+    isProduction: false,
+    env: adminEnv,
+  });
+  registerAuthRoutes(app, auth);
+  registerAdminRoutes(app, {
+    auth,
+    rateLimit: () => (_req, _res, next) => next(),
+    isProduction: false,
+    sessionSecretFromEnv: true,
+    broadcastRoomState: () => {},
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Turn IP rule ON initially
+    aurixDb.setEnforceAdminIpRule(true);
+
+    // Register owner & regular user (owner registers from their allowlisted IP while IP rule is ON)
+    const ownerReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        'X-Forwarded-For': '203.0.113.55',
+      },
+      body: JSON.stringify({
+        displayName: 'AURIX Owner',
+        username: ownerUsername,
+        email: `${ownerUsername}@example.com`,
+        password: 'OwnerPassword1',
+        confirmPassword: 'OwnerPassword1',
+      }),
+    });
+    assert.equal(ownerReg.status, 201);
+    const ownerJson = (await ownerReg.json()) as { token: string; user: { id: string; isAdmin?: boolean } };
+    assert.equal(ownerJson.user.isAdmin, true);
+
+    const memberReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Regular Listener',
+        username: regularUsername,
+        email: `${regularUsername}@example.com`,
+        password: 'MemberPassword1',
+        confirmPassword: 'MemberPassword1',
+      }),
+    });
+    assert.equal(memberReg.status, 201);
+    const memberJson = (await memberReg.json()) as { token: string; user: { id: string; isAdmin?: boolean } };
+    assert.equal(memberJson.user.isAdmin, false);
+
+    // Even if someone injects 'admin' into the DB user row, server allowlist STILL blocks them with 404
+    const dbMember = aurixDb.state.users.find((u) => u.id === memberJson.user.id);
+    assert.ok(dbMember);
+    dbMember!.roles = ['listener', 'admin'];
+
+    const memberStatus = await fetch(`${baseUrl}/api/admin/status`, {
+      headers: {
+        Authorization: `Bearer ${memberJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+    });
+    assert.equal(memberStatus.status, 404);
+
+    const memberOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        Authorization: `Bearer ${memberJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+    });
+    assert.equal(memberOverview.status, 404);
+
+    // Confirm blocked attempt was recorded in audit log with zero secrets
+    const blockedLog = aurixDb.state.adminAuditLogs.find(
+      (log) => log.outcome === 'blocked' && log.adminId === memberJson.user.id
+    );
+    assert.ok(blockedLog, 'Blocked non-owner admin attempt must be logged');
+    assert.equal(blockedLog!.ipAddress, '203.0.113.55');
+
+    // Owner from NON-listed IP is blocked with 404 while IP rule is ON
+    const ownerWrongIp = await fetch(`${baseUrl}/api/admin/status`, {
+      headers: {
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '198.51.100.77',
+      },
+    });
+    assert.equal(ownerWrongIp.status, 404);
+
+    // Owner from LISTED IP succeeds on /api/admin/status, sees passcodeRequired = true & unlocked = false
+    const ownerRightIpStatus = await fetch(`${baseUrl}/api/admin/status`, {
+      headers: {
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+    });
+    assert.equal(ownerRightIpStatus.status, 200);
+    const statusBody = (await ownerRightIpStatus.json()) as {
+      isAdmin: boolean;
+      passcodeRequired: boolean;
+      unlocked: boolean;
+      adminPath: string;
+    };
+    assert.equal(statusBody.isAdmin, true);
+    assert.equal(statusBody.passcodeRequired, true);
+    assert.equal(statusBody.unlocked, false);
+    assert.equal(statusBody.adminPath, '/ops-secret');
+
+    // Overview requires passcode unlock first (403 with passcodeRequired: true)
+    const lockedOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+    });
+    assert.equal(lockedOverview.status, 403);
+    const lockedBody = (await lockedOverview.json()) as { requiresPasscode?: boolean };
+    assert.equal(lockedBody.requiresPasscode, true);
+
+    // Unlock with ADMIN_PASSCODE
+    const unlockRes = await fetch(`${baseUrl}/api/admin/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+      body: JSON.stringify({ passcode: 'owner-unlock-9876' }),
+    });
+    assert.equal(unlockRes.status, 200);
+
+    // Now overview returns 200
+    const unlockedOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+    });
+    assert.equal(unlockedOverview.status, 200);
+
+    // Owner toggles IP rule OFF -> owner can now access admin from a mobile/different IP
+    const toggleOff = await fetch(`${baseUrl}/api/admin/settings/ip-rule`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '203.0.113.55',
+      },
+      body: JSON.stringify({ enforceIpRule: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+
+    const ownerMobileIp = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        Authorization: `Bearer ${ownerJson.token}`,
+        'X-Forwarded-For': '198.51.100.77',
+      },
+    });
+    assert.equal(ownerMobileIp.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.adminAuditLogs = auditBackup;
+    aurixDb.setEnforceAdminIpRule(ipRuleBackup);
+    aurixDb.save();
+  }
+});
+
+test('clearAllUserLocalCaches wipes localStorage, sessionStorage, runtime Service Worker caches (preserving precache), and notifies SW controller', async () => {
+  const lsMap = new Map<string, string>();
+  const ssMap = new Map<string, string>();
+  for (const key of USER_SCOPED_LOCAL_STORAGE_KEYS) {
+    lsMap.set(key, '{"user":"alice"}');
+  }
+  lsMap.set('aurix_reduce_effects_v1', '1'); // UI preference should survive sign-out
+  ssMap.set('aurix_pending_share_code_v1', 'abc12345');
+
+  const swCaches = new Map<string, boolean>([
+    ['workbox-precache-v2-https://aurix.app/', true],
+    ['aurix-runtime-api-v1', true],
+    ['aurix-artwork-cache-v1', true],
+  ]);
+  const swMessages: unknown[] = [];
+
+  const result = await clearAllUserLocalCaches({
+    localStorage: {
+      getItem: (k) => lsMap.get(k) ?? null,
+      setItem: (k, v) => void lsMap.set(k, v),
+      removeItem: (k) => void lsMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => ssMap.get(k) ?? null,
+      setItem: (k, v) => void ssMap.set(k, v),
+      removeItem: (k) => void ssMap.delete(k),
+    },
+    cacheStorage: {
+      keys: async () => [...swCaches.keys()],
+      delete: async (name) => swCaches.delete(name),
+    },
+    swController: {
+      postMessage: (msg) => swMessages.push(msg),
+    },
+  });
+
+  // Every user-scoped localStorage key was removed; non-user UI preference preserved
+  for (const key of USER_SCOPED_LOCAL_STORAGE_KEYS) {
+    assert.equal(lsMap.has(key), false, `${key} should be cleared`);
+  }
+  assert.equal(lsMap.get('aurix_reduce_effects_v1'), '1');
+  assert.equal(ssMap.size, 0);
+
+  // Runtime caches deleted; static workbox precache preserved
+  assert.deepEqual(result.deletedSwCaches.sort(), ['aurix-artwork-cache-v1', 'aurix-runtime-api-v1']);
+  assert.equal(swCaches.has('workbox-precache-v2-https://aurix.app/'), true);
+
+  // Active service worker was messaged to purge caches
+  assert.equal(result.notifiedServiceWorker, true);
+  assert.deepEqual(swMessages, [{ type: 'AURIX_CLEAR_USER_CACHE' }]);
+});
+
+test('Admin security & metrics pure helpers sanitize secrets, derive non-obvious private path, mask Jam codes, and exclude PII from CSV', () => {
+  // 1. Secret sanitization
+  const dirty =
+    'Request failed key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig password=SuperSecret123';
+  const cleaned = sanitizeServerErrorMessage(dirty);
+  assert.equal(cleaned.includes('AIzaSy'), false);
+  assert.equal(cleaned.includes('eyJhbGci'), false);
+  assert.equal(cleaned.includes('SuperSecret123'), false);
+  assert.equal(cleaned.includes('[REDACTED'), true);
+
+  // 2. Private admin path never falls back to /admin
+  const derivedDefault = resolvePrivateAdminPath(undefined, 'seed-secret-0123456789');
+  assert.match(derivedDefault, /^\/x-[a-f0-9]{12}$/);
+  assert.notEqual(derivedDefault, '/admin');
+
+  const derivedFromObvious = resolvePrivateAdminPath('/admin', 'seed-secret-0123456789');
+  assert.equal(derivedFromObvious, derivedDefault);
+
+  const customPath = resolvePrivateAdminPath('/ops-private-99', 'seed-secret-0123456789');
+  assert.equal(customPath, '/ops-private-99');
+
+  // 3. Re-auth unlock TTL is 30 minutes
+  assert.equal(ADMIN_UNLOCK_TTL_MS, 30 * 60 * 1000);
+
+  // 4. Jam code masking & temp password complexity
+  assert.equal(maskJamRoomCode('AURX-01'), 'AU••••01');
+  assert.equal(maskJamRoomCode('AB'), '••••');
+  const tempPw = generateTemporaryPassword(14);
+  assert.equal(tempPw.length, 14);
+  assert.match(tempPw, /[A-Z]/);
+  assert.match(tempPw, /[a-z]/);
+  assert.match(tempPw, /[0-9]/);
+
+  // 5. Scheduled announcement window
+  const now = Date.parse('2026-06-15T12:00:00.000Z');
+  assert.equal(
+    getActiveAnnouncement(
+      { id: 'a1', message: 'Future notice', startsAt: '2026-06-15T14:00:00.000Z', endsAt: null },
+      now
+    ),
+    null
+  );
+  assert.equal(
+    getActiveAnnouncement(
+      { id: 'a2', message: 'Expired notice', startsAt: null, endsAt: '2026-06-15T10:00:00.000Z' },
+      now
+    ),
+    null
+  );
+  const active = getActiveAnnouncement(
+    { id: 'a3', message: 'Active maintenance window', startsAt: '2026-06-15T11:00:00.000Z', endsAt: '2026-06-15T13:00:00.000Z' },
+    now
+  );
+  assert.ok(active);
+  assert.equal(active!.message, 'Active maintenance window');
+
+  // 6. Blocked song/artist matching
+  const blocked = [
+    {
+      id: 'blk-1',
+      kind: 'artist' as const,
+      targetKey: 'artist:spam artist',
+      artistName: 'Spam Artist',
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 'blk-2',
+      kind: 'song' as const,
+      targetKey: 'song:yt:abc12345678',
+      youtubeVideoId: 'abc12345678',
+      title: 'Blocked Single',
+      artistName: 'Good Singer',
+      createdAt: new Date().toISOString(),
+    },
+  ];
+  assert.equal(isArtistBlocked('Spam Artist feat. Guest', blocked), true);
+  assert.equal(isArtistBlocked('A.R. Rahman', blocked), false);
+  const sampleTracks = [
+    { id: 't1', title: 'Clean Song', artistName: 'A.R. Rahman', youtubeVideoId: 'clean111111' },
+    { id: 't2', title: 'Bad Collab', artistName: 'Spam Artist', youtubeVideoId: 'spam2222222' },
+    { id: 't3', title: 'Blocked Single', artistName: 'Good Singer', youtubeVideoId: 'abc12345678' },
+  ];
+  assert.equal(isTrackBlocked(sampleTracks[2], blocked), true);
+  const filtered = filterBlockedTracks(sampleTracks, blocked);
+  assert.deepEqual(
+    filtered.map((t) => t.id),
+    ['t1']
+  );
+
+  // 7. Users CSV contains zero email or password columns & neutralizes CSV formula injection
+  const usersCsv = buildUsersCsv([
+    {
+      id: 'u-1',
+      displayName: '=CMD()',
+      username: 'alice',
+      roleLabel: 'listener',
+      isSuspended: false,
+      joinedAt: '2026-01-01T00:00:00.000Z',
+      lastSeenAt: '2026-01-02T00:00:00.000Z',
+      playsCount: 12,
+    },
+  ]);
+  assert.equal(usersCsv.toLowerCase().includes('email'), false);
+  assert.equal(usersCsv.toLowerCase().includes('password'), false);
+  assert.equal(usersCsv.includes("'=CMD()"), true);
+
+  const statsCsv = buildDailyStatsCsv([
+    { dateKey: '2026-06-15', plays: 42, searches: 11, quotaUnits: 500, cacheHits: 9, cacheMisses: 1 },
+  ]);
+  assert.equal(statsCsv.includes('2026-06-15,42,11,500,9,1,90'), true);
+});
+
+test('First-admin claim locks permanently, non-admins get 404 everywhere, unlock supports password + lockout, and all admin controls work end-to-end', async () => {
+  const usersBackup = structuredClone(aurixDb.state.users);
+  const auditBackup = structuredClone(aurixDb.state.adminAuditLogs);
+  const blockedBackup = structuredClone(aurixDb.state.blockedContent);
+  const feedbackBackup = structuredClone(aurixDb.state.userFeedback);
+  const shareLinksBackup = structuredClone(aurixDb.state.songShareLinks);
+  const jamRoomsBackup = structuredClone(aurixDb.state.jamRooms);
+  const adminSettingsBackup = structuredClone(aurixDb.state.adminSettings);
+
+  const suffix = `${Date.now().toString(36).slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+  const firstUser = `first_${suffix}`;
+  const secondUser = `second_${suffix}`;
+  const thirdUser = `third_${suffix}`;
+  const claimPasscode = 'FirstOwnerClaim#2026';
+
+  // Ensure a clean claim state for this test (no existing claimed admin in users list)
+  aurixDb.state.users = [];
+  aurixDb.state.adminAuditLogs = [];
+  aurixDb.state.blockedContent = [];
+  aurixDb.state.adminSettings = {
+    ...(aurixDb.state.adminSettings ?? { enforceAdminIpRule: false }),
+    adminClaimedAt: null,
+    adminClaimedBy: null,
+    verifiedAdminUserIds: [],
+    allowSignups: true,
+    requireInviteCode: false,
+    inviteCode: '',
+    quotaGuardPercent: 80,
+    announcement: { id: null, message: '', startsAt: null, endsAt: null },
+    maintenanceMode: false,
+    maintenanceMessage: 'Back soon',
+    pinnedTrackIds: [],
+    pinnedTracks: [],
+  };
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json());
+
+  const adminEnv: NodeJS.ProcessEnv = {
+    ADMIN_USERNAMES: '',
+    ADMIN_EMAILS: '',
+    ADMIN_IPS: '',
+    ADMIN_PASSCODE: claimPasscode,
+    ADMIN_PATH: '/x-test-panel-42',
+  };
+
+  const auth = createAuthManager({
+    sessionSecret: 'test-claim-secret-0123456789abcdef0123456789abcdef',
+    allowedOrigins: new Set(),
+    isProduction: false,
+    env: adminEnv,
+  });
+  registerAuthRoutes(app, auth);
+  registerAdminRoutes(app, {
+    auth,
+    rateLimit: () => (_req, _res, next) => next(),
+    isProduction: false,
+    sessionSecretFromEnv: true,
+    broadcastRoomState: () => {},
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Signed-out visitor receives 404 + X-Robots-Tag + Cache-Control: no-store on all admin routes & private console assets
+    for (const ep of [
+      '/api/admin/overview',
+      '/api/admin/users',
+      '/api/admin/quota',
+      '/api/admin/content',
+      '/api/admin/feedback',
+      '/api/admin/jams',
+      '/api/admin/health',
+      '/api/admin/audit-logs',
+      '/api/console-assets/bundle.js',
+    ]) {
+      const res = await fetch(`${baseUrl}${ep}`);
+      assert.equal(res.status, 404, `Signed-out GET ${ep} must return 404`);
+      assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive');
+      assert.match(res.headers.get('cache-control') || '', /no-store/i);
+    }
+
+    // 2. Register two regular users
+    const reg1 = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'First Owner',
+        username: firstUser,
+        email: `${firstUser}@example.com`,
+        password: 'OwnerAccountPass1',
+        confirmPassword: 'OwnerAccountPass1',
+      }),
+    });
+    assert.equal(reg1.status, 201);
+    const u1 = (await reg1.json()) as { token: string; user: { id: string }; panel?: { path: string; label: string } };
+    assert.equal(u1.panel, undefined, 'Unclaimed user must not receive panel descriptor');
+
+    const reg2 = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Regular User',
+        username: secondUser,
+        email: `${secondUser}@example.com`,
+        password: 'RegularUserPass1',
+        confirmPassword: 'RegularUserPass1',
+      }),
+    });
+    assert.equal(reg2.status, 201);
+    const u2 = (await reg2.json()) as { token: string; user: { id: string } };
+
+    // 3. First user claims admin using ADMIN_PASSCODE -> succeeds once
+    const claim1 = await fetch(`${baseUrl}/api/admin/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ passcode: claimPasscode }),
+    });
+    assert.equal(claim1.status, 200);
+    const claim1Json = (await claim1.json()) as { ok: boolean; panel?: { path: string; label: string } };
+    assert.equal(claim1Json.ok, true);
+    assert.equal(claim1Json.panel?.path, '/x-test-panel-42');
+
+    // 4. Second user trying to claim with the exact same valid passcode gets 404 forever
+    const claim2 = await fetch(`${baseUrl}/api/admin/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u2.token}`,
+      },
+      body: JSON.stringify({ passcode: claimPasscode }),
+    });
+    assert.equal(claim2.status, 404);
+
+    // 5. Non-admin gets 404 on admin routes AND console assets
+    const u2Overview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${u2.token}` },
+    });
+    assert.equal(u2Overview.status, 404);
+    const u2Asset = await fetch(`${baseUrl}/api/console-assets/bundle.js`, {
+      headers: { Authorization: `Bearer ${u2.token}` },
+    });
+    assert.equal(u2Asset.status, 404);
+
+    // 6. Admin can lock and re-unlock with their OWN account password (not just ADMIN_PASSCODE)
+    const lockFirst = await fetch(`${baseUrl}/api/admin/lock`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u1.token}`, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(lockFirst.status, 200);
+
+    const lockedOverviewCheck = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${u1.token}` },
+    });
+    assert.equal(lockedOverviewCheck.status, 403);
+
+    const unlockWithPw = await fetch(`${baseUrl}/api/admin/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        'X-Forwarded-For': '203.0.113.10',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ password: 'OwnerAccountPass1' }),
+    });
+    assert.equal(unlockWithPw.status, 200);
+
+    // 7. Users list hides email by default; reveal-email returns email and writes audit log
+    const usersRes = await fetch(`${baseUrl}/api/admin/users?q=${encodeURIComponent(secondUser)}`, {
+      headers: { Authorization: `Bearer ${u1.token}` },
+    });
+    assert.equal(usersRes.status, 200);
+    const usersJson = (await usersRes.json()) as {
+      items: Array<{ id: string; username: string; emailMasked: string; email?: string }>;
+    };
+    assert.equal(usersJson.items.length, 1);
+    assert.equal(usersJson.items[0].email, undefined, 'Raw email must not be exposed in default list');
+    assert.ok(usersJson.items[0].emailMasked.includes('••'));
+
+    const revealRes = await fetch(`${baseUrl}/api/admin/users/${u2.user.id}/reveal-email`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u1.token}`, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(revealRes.status, 200);
+    const revealJson = (await revealRes.json()) as { email: string };
+    assert.equal(revealJson.email, `${secondUser}@example.com`);
+
+    // 8. Reset password generates one-time temp password and revokes user's active sessions
+    const resetRes = await fetch(`${baseUrl}/api/admin/users/${u2.user.id}/reset-password`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u1.token}`, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as { temporaryPassword: string };
+    assert.ok(resetJson.temporaryPassword.length >= 12);
+
+    const u2AfterReset = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${u2.token}` },
+    });
+    assert.equal(u2AfterReset.status, 401, 'Old session token must be revoked after admin password reset');
+
+    // 9. Signup controls: invite code enforcement + disabling sign-ups
+    const inviteOn = await fetch(`${baseUrl}/api/admin/signup-settings`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ allowSignups: true, requireInviteCode: true, inviteCode: 'VIP-AURIX-26' }),
+    });
+    assert.equal(inviteOn.status, 200);
+
+    const missingInvite = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'No Invite',
+        username: thirdUser,
+        email: `${thirdUser}@example.com`,
+        password: 'ThirdUserPass1',
+        confirmPassword: 'ThirdUserPass1',
+      }),
+    });
+    assert.equal(missingInvite.status, 403);
+
+    const validInvite = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Invited User',
+        username: thirdUser,
+        email: `${thirdUser}@example.com`,
+        password: 'ThirdUserPass1',
+        confirmPassword: 'ThirdUserPass1',
+        inviteCode: 'VIP-AURIX-26',
+      }),
+    });
+    assert.equal(validInvite.status, 201);
+
+    // 10. Content blocking, Featured picks (max 5), and Share link revocation
+    const blockRes = await fetch(`${baseUrl}/api/admin/content/block`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ kind: 'artist', artistName: 'Blocked Artist Demo', reason: 'Rights' }),
+    });
+    assert.equal(blockRes.status, 201);
+
+    // Pin 5 featured tracks -> all succeed, 6th hits 5-pin cap
+    for (let i = 1; i <= 5; i += 1) {
+      const p = await fetch(`${baseUrl}/api/admin/content/pins`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'AURIX-App',
+          Authorization: `Bearer ${u1.token}`,
+        },
+        body: JSON.stringify({
+          track: {
+            id: `pin-track-${i}`,
+            title: `Featured Track ${i}`,
+            artistName: `Artist ${i}`,
+            youtubeVideoId: `pinVid0000${i}`,
+          },
+        }),
+      });
+      assert.equal(p.status, 200);
+    }
+    const pin6 = await fetch(`${baseUrl}/api/admin/content/pins`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({
+        track: {
+          id: 'pin-track-6',
+          title: 'Featured Track 6',
+          artistName: 'Artist 6',
+          youtubeVideoId: 'pinVid00006',
+        },
+      }),
+    });
+    assert.equal(pin6.status, 200);
+    const pin6Json = (await pin6.json()) as { pinned: Array<{ id: string }> };
+    assert.equal(pin6Json.pinned.length, 5, 'Featured picks must stay capped at 5 tracks');
+
+    // 11. Notices: announcement validation (>200 chars rejected) + valid banner + maintenance toggle
+    const tooLong = await fetch(`${baseUrl}/api/admin/announcement`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ message: 'x'.repeat(201) }),
+    });
+    assert.equal(tooLong.status, 400);
+
+    const validBanner = await fetch(`${baseUrl}/api/admin/announcement`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ message: 'Audio quality upgraded!' }),
+    });
+    assert.equal(validBanner.status, 200);
+
+    // 12. Jam monitor masks code and closes room
+    aurixDb.state.jamRooms.push({
+      id: 'jam-test-1',
+      name: 'Test Jam Room',
+      roomCode: 'AURX-99',
+      hostId: u1.user.id,
+      hostName: 'First Owner',
+      isPublic: false,
+      allowParticipantControls: false,
+      isActive: true,
+      playback: {
+        currentTrackId: null,
+        isPlaying: false,
+        positionSeconds: 0,
+        startedAtMs: Date.now(),
+        serverTimeMs: Date.now(),
+      },
+      participants: [
+        {
+          userId: u1.user.id,
+          displayName: 'First Owner',
+          username: firstUser,
+          avatarUrl: '',
+          isHost: true,
+          joinedAt: new Date().toISOString(),
+        },
+        {
+          userId: u2.user.id,
+          displayName: 'Regular User',
+          username: secondUser,
+          avatarUrl: '',
+          isHost: false,
+          joinedAt: new Date().toISOString(),
+        },
+      ],
+      queue: [],
+      messages: [],
+      skipVotes: [],
+      createdAt: new Date().toISOString(),
+    });
+    const jamsRes = await fetch(`${baseUrl}/api/admin/jams`, {
+      headers: { Authorization: `Bearer ${u1.token}` },
+    });
+    assert.equal(jamsRes.status, 200);
+    const jamsJson = (await jamsRes.json()) as { items: Array<{ id: string; maskedCode: string; code?: string }> };
+    const jamEntry = jamsJson.items.find((j) => j.id === 'jam-test-1');
+    assert.ok(jamEntry);
+    assert.equal(jamEntry!.maskedCode, 'AU••••99');
+    assert.equal(jamEntry!.code, undefined, 'Unmasked Jam code must never be returned');
+
+    const closeJam = await fetch(`${baseUrl}/api/admin/jam/jam-test-1/close`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u1.token}`, 'X-Requested-With': 'AURIX-App' },
+    });
+    assert.equal(closeJam.status, 200);
+    const closedRoom = aurixDb.state.jamRooms.find((r) => r.id === 'jam-test-1');
+    assert.equal(Boolean(closedRoom?.isActive), false);
+
+    // 13. Users CSV export has NO email addresses or passwords
+    const csvRes = await fetch(`${baseUrl}/api/admin/export/users.csv`, {
+      headers: { Authorization: `Bearer ${u1.token}` },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.equal(csvText.includes('@example.com'), false, 'Users CSV must never expose emails');
+    assert.equal(csvText.includes(resetJson.temporaryPassword), false);
+
+    // 14. Audit logs record actions and NEVER leak passcodes, passwords, or temp passwords
+    const auditRes = await fetch(`${baseUrl}/api/admin/audit-logs`, {
+      headers: { Authorization: `Bearer ${u1.token}` },
+    });
+    assert.equal(auditRes.status, 200);
+    const auditText = await auditRes.text();
+    assert.equal(auditText.includes('USER_EMAIL_REVEALED'), true);
+    assert.equal(auditText.includes('USER_PASSWORD_RESET'), true);
+    assert.equal(auditText.includes(claimPasscode), false, 'Audit log must never store ADMIN_PASSCODE');
+    assert.equal(auditText.includes('OwnerAccountPass1'), false, 'Audit log must never store passwords');
+    assert.equal(auditText.includes(resetJson.temporaryPassword), false, 'Audit log must never store temp passwords');
+
+    // 15. Re-auth rate limit: 5 failed unlock attempts trigger 15-minute 429 lockout
+    await fetch(`${baseUrl}/api/admin/lock`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u1.token}`, 'X-Requested-With': 'AURIX-App' },
+    });
+    let hit429 = false;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const bad = await fetch(`${baseUrl}/api/admin/unlock`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'AURIX-App',
+          'X-Forwarded-For': '198.51.100.88',
+          Authorization: `Bearer ${u1.token}`,
+        },
+        body: JSON.stringify({ passcode: 'wrong-passcode-attempt' }),
+      });
+      if (bad.status === 429) hit429 = true;
+      else assert.equal(bad.status, 403);
+    }
+    const lockedOut = await fetch(`${baseUrl}/api/admin/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'AURIX-App',
+        'X-Forwarded-For': '198.51.100.88',
+        Authorization: `Bearer ${u1.token}`,
+      },
+      body: JSON.stringify({ passcode: claimPasscode }),
+    });
+    assert.equal(lockedOut.status, 429);
+    assert.equal(hit429 || lockedOut.status === 429, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.adminAuditLogs = auditBackup;
+    aurixDb.state.blockedContent = blockedBackup;
+    aurixDb.state.userFeedback = feedbackBackup;
+    aurixDb.state.songShareLinks = shareLinksBackup;
+    aurixDb.state.jamRooms = jamRoomsBackup;
+    aurixDb.state.adminSettings = adminSettingsBackup;
+    aurixDb.save();
+  }
+});
+
+test('Public production bundle and PWA precache contain zero admin dashboard code, routes, or strings', () => {
+  const distAssetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+  const distAdminDir = path.resolve(process.cwd(), 'dist-admin');
+  const swFile = path.resolve(process.cwd(), 'dist', 'sw.js');
+
+  if (!fs.existsSync(distAssetsDir) || !fs.existsSync(distAdminDir)) {
+    // Only assert bundle contents when a production build exists on disk
+    return;
+  }
+
+  assert.equal(fs.existsSync(path.join(distAdminDir, 'bundle.js')), true, 'Isolated dist-admin/bundle.js must exist');
+  assert.equal(fs.existsSync(path.join(distAdminDir, 'bundle.css')), true, 'Isolated dist-admin/bundle.css must exist');
+
+  const jsFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.js'));
+  assert.ok(jsFiles.length > 0, 'Public dist/assets should contain JS bundles');
+
+  const forbidden = [
+    '/api/admin/',
+    'ConsoleApp',
+    'AdminPage',
+    'ADMIN_PASSCODE',
+    'quota-guard',
+    'reveal-email',
+    'export/users.csv',
+  ];
+
+  for (const file of jsFiles) {
+    const content = fs.readFileSync(path.join(distAssetsDir, file), 'utf8');
+    for (const token of forbidden) {
+      assert.equal(
+        content.includes(token),
+        false,
+        `Public bundle ${file} must NOT contain admin token "${token}"`
+      );
+    }
+  }
+
+  if (fs.existsSync(swFile)) {
+    const swContent = fs.readFileSync(swFile, 'utf8');
+    assert.equal(swContent.includes('dist-admin'), false, 'PWA SW must never precache dist-admin');
+    assert.equal(swContent.includes('console-assets'), false, 'PWA SW must never precache console-assets');
+    assert.equal(swContent.includes('/api/admin'), false, 'PWA SW must never reference /api/admin');
+  }
+});

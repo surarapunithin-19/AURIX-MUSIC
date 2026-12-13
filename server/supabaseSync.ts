@@ -25,6 +25,11 @@ import type {
   PersistedYouTubeQuotaState,
 } from './youtubeQuota.ts';
 import type { StoredSongShareLink } from './shareLinks.ts';
+import type {
+  AnnouncementConfig,
+  BlockedContentItem,
+  DailyMetricPoint,
+} from './adminMetrics.ts';
 
 export interface SupabaseSyncResult {
   configured: boolean;
@@ -53,10 +58,21 @@ function isValidSupabaseUrl(raw: string): boolean {
   }
 }
 
+export function getMissingSupabaseEnvVars(env: NodeJS.ProcessEnv = process.env): string[] {
+  const missing: string[] = [];
+  const url = env.SUPABASE_URL?.trim() || '';
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  if (!url || !isValidSupabaseUrl(url)) {
+    missing.push('SUPABASE_URL');
+  }
+  if (!serviceKey) {
+    missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  }
+  return missing;
+}
+
 export function isSupabaseConfigured(): boolean {
-  const url = process.env.SUPABASE_URL?.trim() || '';
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
-  return Boolean(url && serviceKey && isValidSupabaseUrl(url));
+  return getMissingSupabaseEnvVars().length === 0;
 }
 
 /**
@@ -308,11 +324,33 @@ export interface PersistedDatabaseSnapshot {
 }
 
 export interface PersistedSessionRow {
+  id: string;
   tokenHash: string;
   userId: string;
   authMode: 'cookie' | 'bearer';
+  deviceName: string;
+  userAgent: string;
+  ipAddress: string | null;
+  createdAt: number;
   expiresAt: number;
   lastActiveAt: number;
+  adminUnlockedUntil?: number | null;
+}
+
+export interface PersistedAdminSettings {
+  enforceAdminIpRule: boolean;
+  adminClaimedAt?: string | null;
+  adminClaimedBy?: string | null;
+  verifiedAdminUserIds?: string[];
+  allowSignups?: boolean;
+  requireInviteCode?: boolean;
+  inviteCode?: string;
+  quotaGuardPercent?: number;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  announcement?: AnnouncementConfig | null;
+  pinnedTrackIds?: string[];
+  pinnedTracks?: Track[];
 }
 
 function getSupabaseCredentials(): { baseUrl: string; serviceKey: string } | null {
@@ -394,10 +432,12 @@ interface SupabaseUserTableRow {
   not_interested_track_ids?: string[] | null;
   not_interested_artists?: string[] | null;
   roles?: string[] | null;
+  email_verified?: boolean | null;
   is_suspended?: boolean | null;
   is_online?: boolean | null;
   current_track_id?: string | null;
   preferences?: Partial<UserPreferences> | null;
+  last_seen_at?: string | null;
   created_at?: string | null;
 }
 
@@ -458,10 +498,12 @@ function mapSupabaseRowToUser(row: SupabaseUserTableRow): PersistedUserRecord | 
       ? row.not_interested_artists.map(String)
       : [],
     roles: roles.length > 0 ? roles : ['listener'],
+    emailVerified: row.email_verified !== false,
     isSuspended: Boolean(row.is_suspended),
     isOnline: Boolean(row.is_online),
     currentTrackId: row.current_track_id ? String(row.current_track_id) : null,
     preferences: defaultUserPreferencesRow(row.preferences),
+    lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : row.created_at ? String(row.created_at) : new Date().toISOString(),
     createdAt: row.created_at ? String(row.created_at) : new Date().toISOString(),
   };
 }
@@ -489,6 +531,7 @@ function mapUserToSupabaseRow(u: PersistedUserRecord) {
     is_online: Boolean(u.isOnline),
     current_track_id: u.currentTrackId ?? null,
     preferences: u.preferences,
+    last_seen_at: u.lastSeenAt || new Date().toISOString(),
     created_at: u.createdAt || new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
@@ -528,12 +571,23 @@ export async function loadUserByIdFromSupabase(
 
 export async function upsertUserToSupabase(user: PersistedUserRecord): Promise<boolean> {
   if (!isSupabaseConfigured()) return false;
+  const fullRow = mapUserToSupabaseRow(user);
   const resp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [mapUserToSupabaseRow(user)],
+    body: [fullRow],
   });
   if (resp && resp.ok) {
+    return true;
+  }
+  // Fallback if migration 0011 (last_seen_at) has not been applied yet
+  const { last_seen_at: _ignoredLastSeen, ...legacyRow } = fullRow;
+  const fallbackResp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: [legacyRow],
+  });
+  if (fallbackResp && fallbackResp.ok) {
     return true;
   }
   if (resp && resp.status >= 400) {
@@ -695,28 +749,87 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
   return Boolean(snapshotResp && snapshotResp.ok);
 }
 
+interface RawSupabaseSessionRow {
+  session_id?: string | null;
+  token_hash?: string;
+  user_id?: string;
+  auth_mode?: string;
+  device_name?: string | null;
+  user_agent?: string | null;
+  ip_address?: string | null;
+  created_at?: string | null;
+  expires_at?: string;
+  last_active_at?: string | null;
+  admin_unlocked_until?: string | null;
+}
+
+function mapRawSessionRow(r: RawSupabaseSessionRow): PersistedSessionRow | null {
+  if (!r.token_hash || !r.user_id || !r.expires_at) return null;
+  const expiresAt = new Date(String(r.expires_at)).getTime();
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  const now = Date.now();
+  const createdAt = r.created_at ? new Date(String(r.created_at)).getTime() || now : now;
+  const lastActiveAt = r.last_active_at ? new Date(String(r.last_active_at)).getTime() || now : now;
+  const adminUnlockedUntil = r.admin_unlocked_until
+    ? new Date(String(r.admin_unlocked_until)).getTime() || null
+    : null;
+  return {
+    id: r.session_id ? String(r.session_id) : `sess-${String(r.token_hash).slice(0, 16)}`,
+    tokenHash: String(r.token_hash),
+    userId: String(r.user_id),
+    authMode: r.auth_mode === 'bearer' ? 'bearer' : 'cookie',
+    deviceName: r.device_name ? String(r.device_name) : 'Unknown device',
+    userAgent: r.user_agent ? String(r.user_agent) : '',
+    ipAddress: r.ip_address ? String(r.ip_address) : null,
+    createdAt,
+    expiresAt,
+    lastActiveAt,
+    adminUnlockedUntil,
+  };
+}
+
 export async function saveSessionToSupabase(
-  tokenHash: string,
-  userId: string,
-  expiresAtMs: number,
-  authMode: 'cookie' | 'bearer' = 'cookie',
-  lastActiveAtMs = Date.now()
+  session: PersistedSessionRow
 ): Promise<boolean> {
   if (!isSupabaseConfigured()) return false;
+  const fullPayload = {
+    token_hash: session.tokenHash,
+    session_id: session.id,
+    user_id: session.userId,
+    auth_mode: session.authMode,
+    device_name: session.deviceName,
+    user_agent: session.userAgent.slice(0, 220),
+    ip_address: session.ipAddress ?? null,
+    created_at: new Date(session.createdAt).toISOString(),
+    expires_at: new Date(session.expiresAt).toISOString(),
+    last_active_at: new Date(session.lastActiveAt).toISOString(),
+    admin_unlocked_until: session.adminUnlockedUntil
+      ? new Date(session.adminUnlockedUntil).toISOString()
+      : null,
+  };
+
   const resp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: [fullPayload],
+  });
+  if (resp && resp.ok) return true;
+
+  // Backward-compatible fallback if migration 0010 columns are not applied yet
+  const baseResp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: [
       {
-        token_hash: tokenHash,
-        user_id: userId,
-        auth_mode: authMode,
-        expires_at: new Date(expiresAtMs).toISOString(),
-        last_active_at: new Date(lastActiveAtMs).toISOString(),
+        token_hash: session.tokenHash,
+        user_id: session.userId,
+        auth_mode: session.authMode,
+        expires_at: new Date(session.expiresAt).toISOString(),
+        last_active_at: new Date(session.lastActiveAt).toISOString(),
       },
     ],
   });
-  if (resp && resp.ok) return true;
+  if (baseResp && baseResp.ok) return true;
 
   // Fallback to legacy user_sessions table if migration 0006 has not been applied yet
   const legacyResp = await supabaseRestRequest('/rest/v1/user_sessions?on_conflict=token_hash', {
@@ -724,16 +837,16 @@ export async function saveSessionToSupabase(
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: [
       {
-        token_hash: tokenHash,
-        user_id: toStableUuid(userId),
-        user_key: userId,
-        expires_at: new Date(expiresAtMs).toISOString(),
+        token_hash: session.tokenHash,
+        user_id: toStableUuid(session.userId),
+        user_key: session.userId,
+        expires_at: new Date(session.expiresAt).toISOString(),
       },
     ],
   });
   if (!legacyResp || !legacyResp.ok) {
     console.warn(
-      '[AURIX] Failed to persist session to Supabase. Run migration 0006_persistent_users_and_sessions.sql.'
+      '[AURIX] Failed to persist session to Supabase. Run migrations 0006 and 0010.'
     );
     return false;
   }
@@ -743,10 +856,34 @@ export async function saveSessionToSupabase(
 export async function touchSessionInSupabase(
   tokenHash: string,
   expiresAtMs: number,
-  lastActiveAtMs = Date.now()
+  lastActiveAtMs = Date.now(),
+  extra?: { adminUnlockedUntil?: number | null; ipAddress?: string | null }
 ): Promise<boolean> {
   if (!isSupabaseConfigured()) return false;
+  const patchBody: Record<string, unknown> = {
+    expires_at: new Date(expiresAtMs).toISOString(),
+    last_active_at: new Date(lastActiveAtMs).toISOString(),
+  };
+  if (extra && extra.adminUnlockedUntil !== undefined) {
+    patchBody.admin_unlocked_until = extra.adminUnlockedUntil
+      ? new Date(extra.adminUnlockedUntil).toISOString()
+      : null;
+  }
+  if (extra && extra.ipAddress !== undefined) {
+    patchBody.ip_address = extra.ipAddress;
+  }
+
   const resp = await supabaseRestRequest(
+    `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: patchBody,
+    }
+  );
+  if (resp && resp.ok) return true;
+
+  const baseResp = await supabaseRestRequest(
     `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
     {
       method: 'PATCH',
@@ -757,7 +894,7 @@ export async function touchSessionInSupabase(
       },
     }
   );
-  if (resp && resp.ok) return true;
+  if (baseResp && baseResp.ok) return true;
 
   const legacyResp = await supabaseRestRequest(
     `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
@@ -778,33 +915,13 @@ export async function findSessionInSupabase(
   if (!isSupabaseConfigured() || !tokenHash) return null;
   const nowIso = encodeURIComponent(new Date().toISOString());
   const resp = await supabaseRestRequest(
-    `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=token_hash,user_id,auth_mode,expires_at,last_active_at&limit=1`
+    `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=*&limit=1`
   );
   if (resp && resp.ok) {
     try {
-      const rows = (await resp.json()) as Array<{
-        token_hash?: string;
-        user_id?: string;
-        auth_mode?: string;
-        expires_at?: string;
-        last_active_at?: string;
-      }>;
+      const rows = (await resp.json()) as RawSupabaseSessionRow[];
       const r = Array.isArray(rows) ? rows[0] : undefined;
-      if (r?.token_hash && r.user_id && r.expires_at) {
-        const expiresAt = new Date(String(r.expires_at)).getTime();
-        if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
-          return {
-            tokenHash: String(r.token_hash),
-            userId: String(r.user_id),
-            authMode: r.auth_mode === 'bearer' ? 'bearer' : 'cookie',
-            expiresAt,
-            lastActiveAt: r.last_active_at
-              ? new Date(String(r.last_active_at)).getTime() || Date.now()
-              : Date.now(),
-          };
-        }
-      }
-      return null;
+      return r ? mapRawSessionRow(r) : null;
     } catch {
       return null;
     }
@@ -826,9 +943,14 @@ export async function findSessionInSupabase(
       const expiresAt = new Date(String(r.expires_at)).getTime();
       if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
         return {
+          id: `sess-${String(r.token_hash).slice(0, 16)}`,
           tokenHash: String(r.token_hash),
           userId: String(r.user_key),
           authMode: 'cookie',
+          deviceName: 'Unknown device',
+          userAgent: '',
+          ipAddress: null,
+          createdAt: Date.now(),
           expiresAt,
           lastActiveAt: Date.now(),
         };
@@ -844,30 +966,15 @@ export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionR
   if (!isSupabaseConfigured()) return [];
   const nowIso = encodeURIComponent(new Date().toISOString());
   const resp = await supabaseRestRequest(
-    `/rest/v1/sessions?expires_at=gt.${nowIso}&select=token_hash,user_id,auth_mode,expires_at,last_active_at&limit=1000`
+    `/rest/v1/sessions?expires_at=gt.${nowIso}&select=*&limit=2000`
   );
   if (resp && resp.ok) {
     try {
-      const rows = (await resp.json()) as Array<{
-        token_hash?: string;
-        user_id?: string;
-        auth_mode?: string;
-        expires_at?: string;
-        last_active_at?: string;
-      }>;
+      const rows = (await resp.json()) as RawSupabaseSessionRow[];
       if (Array.isArray(rows)) {
         return rows
-          .filter((r) => r.token_hash && r.user_id && r.expires_at)
-          .map((r) => ({
-            tokenHash: String(r.token_hash),
-            userId: String(r.user_id),
-            authMode: (r.auth_mode === 'bearer' ? 'bearer' : 'cookie') as 'cookie' | 'bearer',
-            expiresAt: new Date(String(r.expires_at)).getTime(),
-            lastActiveAt: r.last_active_at
-              ? new Date(String(r.last_active_at)).getTime() || Date.now()
-              : Date.now(),
-          }))
-          .filter((r) => Number.isFinite(r.expiresAt) && r.expiresAt > Date.now());
+          .map(mapRawSessionRow)
+          .filter((r): r is PersistedSessionRow => Boolean(r));
       }
     } catch {
       return [];
@@ -889,15 +996,40 @@ export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionR
     return rows
       .filter((r) => r.token_hash && r.user_key && r.expires_at)
       .map((r) => ({
+        id: `sess-${String(r.token_hash).slice(0, 16)}`,
         tokenHash: String(r.token_hash),
         userId: String(r.user_key),
         authMode: 'cookie' as const,
+        deviceName: 'Unknown device',
+        userAgent: '',
+        ipAddress: null,
+        createdAt: Date.now(),
         expiresAt: new Date(String(r.expires_at)).getTime(),
         lastActiveAt: Date.now(),
       }))
       .filter((r) => Number.isFinite(r.expiresAt) && r.expiresAt > Date.now());
   } catch {
     return [];
+  }
+}
+
+export async function loadUserSessionsFromSupabase(
+  userId: string
+): Promise<PersistedSessionRow[] | null> {
+  if (!isSupabaseConfigured() || !userId) return null;
+  const nowIso = encodeURIComponent(new Date().toISOString());
+  const resp = await supabaseRestRequest(
+    `/rest/v1/sessions?user_id=eq.${encodeURIComponent(userId)}&expires_at=gt.${nowIso}&select=*&order=last_active_at.desc&limit=100`
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as RawSupabaseSessionRow[];
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map(mapRawSessionRow)
+      .filter((r): r is PersistedSessionRow => Boolean(r));
+  } catch {
+    return null;
   }
 }
 
@@ -923,6 +1055,71 @@ export async function deleteUserSessionsFromSupabase(userId: string): Promise<vo
       method: 'DELETE',
     }),
   ]);
+}
+
+export async function loadAdminSettingsFromSupabase(): Promise<PersistedAdminSettings | null> {
+  if (!isSupabaseConfigured()) return null;
+  const resp = await supabaseRestRequest(
+    '/rest/v1/admin_settings?setting_key=eq.security&select=value&limit=1',
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{ value?: Partial<PersistedAdminSettings> }>;
+    const val = Array.isArray(rows) ? rows[0]?.value : undefined;
+    if (val && typeof val === 'object') {
+      return {
+        ...val,
+        enforceAdminIpRule: val.enforceAdminIpRule !== false,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAdminSettingsToSupabase(
+  settings: PersistedAdminSettings
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const resp = await supabaseRestRequest('/rest/v1/admin_settings?on_conflict=setting_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        setting_key: 'security',
+        value: settings,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function insertAdminAuditLogToSupabase(log: AdminAuditLog): Promise<boolean> {
+  if (!isSupabaseConfigured() || !log.id) return false;
+  const resp = await supabaseRestRequest('/rest/v1/admin_audit_logs?on_conflict=id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: log.id,
+        admin_id: log.adminId,
+        admin_name: log.adminName,
+        action: log.action,
+        target_type: log.targetType,
+        target_id: log.targetId,
+        details: log.details,
+        ip_address: log.ipAddress ?? null,
+        outcome: log.outcome === 'blocked' ? 'blocked' : 'allowed',
+        created_at: log.createdAt,
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,12 +1617,270 @@ export async function upsertUserFeedbackToSupabase(entry: UserFeedbackEntry): Pr
         category: entry.category,
         message: entry.message,
         rating: entry.rating,
+        status: entry.status ?? 'new',
+        resolved_at: entry.resolvedAt ?? null,
         created_at: entry.createdAt,
+      },
+    ],
+  });
+  if (resp && resp.ok) return true;
+  const fallbackResp = await supabaseRestRequest('/rest/v1/user_feedback', {
+    method: 'POST',
+    prefer: 'return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: entry.id,
+        user_id: entry.userId,
+        category: entry.category,
+        message: entry.message,
+        rating: entry.rating,
+        created_at: entry.createdAt,
+      },
+    ],
+  });
+  return Boolean(fallbackResp && fallbackResp.ok);
+}
+
+// ---------------------------------------------------------------------------
+// MIGRATION 0011 ADMIN DASHBOARD CONTROLS & METRICS HELPERS
+// ---------------------------------------------------------------------------
+
+export async function loadBlockedContentFromSupabase(): Promise<BlockedContentItem[]> {
+  if (!isSupabaseConfigured()) return [];
+  const resp = await supabaseRestRequest(
+    '/rest/v1/blocked_content?select=*&order=created_at.desc&limit=1000',
+    { timeoutMs: 4000 }
+  );
+  if (!resp || !resp.ok) return [];
+  try {
+    const rows = (await resp.json()) as Array<{
+      id?: string;
+      kind?: string;
+      target_key?: string;
+      track_id?: string | null;
+      youtube_video_id?: string | null;
+      title?: string | null;
+      artist_name?: string | null;
+      reason?: string | null;
+      blocked_by?: string | null;
+      created_at?: string | null;
+    }>;
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => r.id && r.target_key && (r.kind === 'song' || r.kind === 'artist'))
+      .map((r) => ({
+        id: String(r.id),
+        kind: r.kind === 'artist' ? 'artist' : 'song',
+        targetKey: String(r.target_key),
+        trackId: r.track_id ?? null,
+        youtubeVideoId: r.youtube_video_id ?? null,
+        title: r.title ?? null,
+        artistName: r.artist_name ?? null,
+        reason: r.reason || '',
+        blockedBy: r.blocked_by ?? null,
+        createdAt: r.created_at || new Date().toISOString(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertBlockedContentToSupabase(item: BlockedContentItem): Promise<boolean> {
+  if (!isSupabaseConfigured() || !item.id || !item.targetKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/blocked_content?on_conflict=target_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: item.id,
+        kind: item.kind,
+        target_key: item.targetKey,
+        track_id: item.trackId ?? null,
+        youtube_video_id: item.youtubeVideoId ?? null,
+        title: item.title ?? null,
+        artist_name: item.artistName ?? null,
+        reason: item.reason || '',
+        blocked_by: item.blockedBy ?? null,
+        created_at: item.createdAt,
       },
     ],
   });
   return Boolean(resp && resp.ok);
 }
+
+export async function deleteBlockedContentFromSupabase(id: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !id) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/blocked_content?id=eq.${encodeURIComponent(id)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadDailyMetricsFromSupabase(days = 30): Promise<DailyMetricPoint[]> {
+  if (!isSupabaseConfigured()) return [];
+  const resp = await supabaseRestRequest(
+    `/rest/v1/daily_metrics?select=*&order=metric_date.desc&limit=${Math.min(days, 60)}`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return [];
+  try {
+    const rows = (await resp.json()) as Array<{
+      metric_date?: string;
+      plays?: number;
+      searches?: number;
+      quota_units?: number;
+      cache_hits?: number;
+      cache_misses?: number;
+    }>;
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => r.metric_date)
+      .map((r) => ({
+        dateKey: String(r.metric_date),
+        plays: Math.max(0, Number(r.plays) || 0),
+        searches: Math.max(0, Number(r.searches) || 0),
+        quotaUnits: Math.max(0, Number(r.quota_units) || 0),
+        cacheHits: Math.max(0, Number(r.cache_hits) || 0),
+        cacheMisses: Math.max(0, Number(r.cache_misses) || 0),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertDailyMetricToSupabase(point: DailyMetricPoint): Promise<boolean> {
+  if (!isSupabaseConfigured() || !point.dateKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/daily_metrics?on_conflict=metric_date', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        metric_date: point.dateKey,
+        plays: point.plays,
+        searches: point.searches,
+        quota_units: point.quotaUnits,
+        cache_hits: point.cacheHits,
+        cache_misses: point.cacheMisses,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadUserFeedbackFromSupabase(): Promise<UserFeedbackEntry[]> {
+  if (!isSupabaseConfigured()) return [];
+  const resp = await supabaseRestRequest(
+    '/rest/v1/user_feedback?select=*&order=created_at.desc&limit=300',
+    { timeoutMs: 4000 }
+  );
+  if (!resp || !resp.ok) return [];
+  try {
+    const rows = (await resp.json()) as Array<{
+      id?: string;
+      user_id?: string | null;
+      category?: string;
+      message?: string;
+      rating?: number | null;
+      status?: string | null;
+      resolved_at?: string | null;
+      created_at?: string | null;
+    }>;
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter((r) => r.id && r.message)
+      .map((r) => ({
+        id: String(r.id),
+        userId: r.user_id ?? null,
+        category:
+          r.category === 'bug' || r.category === 'feature' || r.category === 'playback'
+            ? r.category
+            : 'general',
+        message: String(r.message),
+        rating: typeof r.rating === 'number' ? r.rating : null,
+        status: r.status === 'done' ? 'done' : 'new',
+        resolvedAt: r.resolved_at ?? null,
+        createdAt: r.created_at || new Date().toISOString(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function updateUserFeedbackStatusInSupabase(
+  id: string,
+  status: 'new' | 'done',
+  resolvedAt: string | null
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !id) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/user_feedback?id=eq.${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      timeoutMs: 3500,
+      body: { status, resolved_at: resolvedAt },
+    }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function deleteUserFeedbackFromSupabase(id: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !id) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/user_feedback?id=eq.${encodeURIComponent(id)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function deleteTrackVideoCacheEntryFromSupabase(cacheKey: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !cacheKey) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/track_video_cache?cache_key=eq.${encodeURIComponent(cacheKey)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function deleteAllSearchQueryCacheFromSupabase(): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const resp = await supabaseRestRequest('/rest/v1/search_query_cache?query_key=neq.', {
+    method: 'DELETE',
+    timeoutMs: 4000,
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadAllShareLinksFromSupabase(limit = 500): Promise<StoredSongShareLink[] | null> {
+  if (!isSupabaseConfigured()) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?select=*&order=created_at.desc&limit=${Math.min(limit, 1000)}`,
+    { timeoutMs: 4000 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as SupabaseShareLinkRow[];
+    if (!Array.isArray(rows)) return [];
+    return rows.map(mapRowToShareLink).filter((r): r is StoredSongShareLink => Boolean(r));
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteShareLinkFromSupabase(code: string): Promise<boolean> {
+  if (!isSupabaseConfigured() || !code) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/song_share_links?code=eq.${encodeURIComponent(code)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
 
 
 

@@ -1,8 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import { Bell, ExternalLink, Settings, Sparkles, User, Users, WifiOff, X } from 'lucide-react';
+import { AnnouncementBanner } from './components/common/AnnouncementBanner';
 import { AurixLogo } from './components/common/AurixLogo';
 import { AuthModal } from './components/common/AuthModal';
+import { MaintenanceScreen } from './components/common/MaintenanceScreen';
+import { NotFoundView } from './components/common/NotFoundView';
+import { PrivatePanelHost } from './components/common/PrivatePanelHost';
 import { UserAvatar } from './components/common/UserAvatar';
 import { MobileNavBar } from './components/navigation/MobileNavBar';
 import { Sidebar } from './components/navigation/Sidebar';
@@ -34,7 +38,6 @@ import { screenWakeLock } from './utils/wakeLock';
 import { PlayerProvider, usePlayer } from './context/PlayerContext';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { AccountPages } from './pages/AccountPages';
-import { AdminPage } from './pages/AdminPage';
 import { ArtistsPage } from './pages/ArtistsPage';
 import { DiscoverAIPage } from './pages/DiscoverAIPage';
 import { FriendsPage } from './pages/FriendsPage';
@@ -93,6 +96,12 @@ const AurixShell: React.FC = () => {
     guestId,
     authStatus,
     user,
+    consolePanel,
+    consoleOpen,
+    openConsolePanel,
+    closeConsolePanel,
+    announcement,
+    maintenance,
     toasts,
     dismissToast,
     reduceEffects,
@@ -123,6 +132,9 @@ const AurixShell: React.FC = () => {
     typeof window !== 'undefined'
       ? parseSongSharePath(window.location.pathname)
       : { isShareRoute: false, code: null, isValid: false }
+  );
+  const [routePathname, setRoutePathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname.replace(/\/+$/, '') || '/' : '/'
   );
 
   const dismissWhatsNew = () => {
@@ -169,9 +181,11 @@ const AurixShell: React.FC = () => {
       });
   };
 
-  // Sync /s/<code>, /j/<code>, /p/<code> routes with browser back/forward navigation
+  // Sync /s/<code>, /j/<code>, /p/<code>, and private panel paths with browser back/forward navigation
   useEffect(() => {
     const onPopState = () => {
+      const nextPath = window.location.pathname.replace(/\/+$/, '') || '/';
+      setRoutePathname(nextPath);
       setShareRoute(parseSongSharePath(window.location.pathname));
       const social = parseSocialDeepLinkPath(window.location.pathname);
       if (social.kind === 'playlist' && social.code) {
@@ -179,10 +193,53 @@ const AurixShell: React.FC = () => {
       } else if (social.kind === 'jam' && social.code) {
         joinJamCodeIfAuthed(social.code);
       }
+      const panel = useAurixStore.getState().consolePanel;
+      if (panel && (nextPath === panel.path || nextPath.startsWith(`${panel.path}/`))) {
+        useAurixStore.getState().openConsolePanel();
+      } else if (useAurixStore.getState().consoleOpen) {
+        useAurixStore.getState().closeConsolePanel();
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // Open isolated workspace when navigating directly to the server-confirmed private path
+  useEffect(() => {
+    if (authStatus === 'checking' || !consolePanel) return;
+    const targetPath = consolePanel.path.replace(/\/+$/, '') || '/';
+    if (
+      targetPath !== '/' &&
+      (routePathname === targetPath || routePathname.startsWith(`${targetPath}/`))
+    ) {
+      openConsolePanel();
+    }
+  }, [authStatus, consolePanel, routePathname, openConsolePanel]);
+
+  // Sync browser URL when opening the private workspace from Profile
+  useEffect(() => {
+    if (!consoleOpen || !consolePanel?.path) return;
+    try {
+      const current = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (current !== consolePanel.path) {
+        window.history.pushState({}, '', consolePanel.path);
+        setRoutePathname(consolePanel.path);
+      }
+    } catch {
+      // Ignore history restrictions
+    }
+  }, [consoleOpen, consolePanel?.path]);
+
+  const handleExitConsole = () => {
+    closeConsolePanel();
+    setRoutePathname('/');
+    try {
+      window.history.pushState({}, '', '/');
+    } catch {
+      // Ignore
+    }
+    void bootstrap();
+  };
 
   // Screen Wake Lock sync while playing
   useEffect(() => {
@@ -217,7 +274,7 @@ const AurixShell: React.FC = () => {
   // Publish live listening presence (respects Private Session)
   useEffect(() => {
     if (!user?.id) return;
-    if (user.preferences.privateSession) {
+    if (user.preferences?.privateSession) {
       liveSyncService.publishPresence({ trackId: null, isPlaying: false, track: null });
       return;
     }
@@ -226,7 +283,7 @@ const AurixShell: React.FC = () => {
       isPlaying,
       track: currentTrack ?? null,
     });
-  }, [user?.id, user?.preferences.privateSession, currentTrack?.id, isPlaying]);
+  }, [user?.id, user?.preferences?.privateSession, currentTrack?.id, isPlaying]);
 
   // After sign-in or create-account, resume pending /s/, /j/, or /p/ codes stored in sessionStorage
   useEffect(() => {
@@ -410,6 +467,34 @@ const AurixShell: React.FC = () => {
       );
     }
 
+    const socialRoute = parseSocialDeepLinkPath(routePathname);
+    const matchesPrivatePath = Boolean(
+      consolePanel &&
+        (routePathname === consolePanel.path || routePathname.startsWith(`${consolePanel.path}/`))
+    );
+    const isUnknownPath =
+      routePathname !== '/' &&
+      !shareRoute.isShareRoute &&
+      socialRoute.kind === 'none' &&
+      !matchesPrivatePath &&
+      authStatus !== 'checking';
+
+    if (isUnknownPath) {
+      return (
+        <NotFoundView
+          onGoHome={() => {
+            try {
+              window.history.pushState({}, '', '/');
+            } catch {
+              // Ignore
+            }
+            setRoutePathname('/');
+            setNav('home');
+          }}
+        />
+      );
+    }
+
     switch (activeNav) {
       case 'home':
         return <HomePage />;
@@ -435,14 +520,35 @@ const AurixShell: React.FC = () => {
         return <AccountPages mode="settings" />;
       case 'notifications':
         return <AccountPages mode="notifications" />;
-      case 'admin':
-        return <AdminPage />;
       default:
         return <HomePage />;
     }
   };
 
   const unreadCount = useAurixStore((s) => (s.notifications ?? []).filter((n) => !n.isRead).length);
+
+  if (consoleOpen && consolePanel) {
+    return (
+      <MotionConfig reducedMotion={reduceEffects ? 'always' : 'user'}>
+        <div className="min-h-screen overflow-x-clip aurix-ambient-canvas aurix-glass-everywhere text-[#F5F5F5]">
+          <PrivatePanelHost panel={consolePanel} user={user} onExit={handleExitConsole} />
+        </div>
+      </MotionConfig>
+    );
+  }
+
+  if (maintenance?.enabled && !consolePanel && authStatus !== 'checking') {
+    return (
+      <MotionConfig reducedMotion={reduceEffects ? 'always' : 'user'}>
+        <MaintenanceScreen
+          message={maintenance.message}
+          signedIn={Boolean(user)}
+          onSignIn={() => setAuthModalOpen(true)}
+        />
+        <AuthModal />
+      </MotionConfig>
+    );
+  }
 
   return (
     <MotionConfig reducedMotion={reduceEffects ? 'always' : 'user'}>
@@ -597,6 +703,8 @@ const AurixShell: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              <AnnouncementBanner announcement={announcement} />
 
               {inIframe && !dismissedIframeNote && (
                 <div

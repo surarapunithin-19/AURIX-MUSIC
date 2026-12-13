@@ -10,7 +10,6 @@ import {
   Radio,
   Search,
   Settings,
-  Shield,
   Sparkles,
   User,
   Users,
@@ -43,7 +42,6 @@ const accountNav: NavItem[] = [
   { id: 'profile', label: 'Profile', icon: User },
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'settings', label: 'Settings', icon: Settings },
-  { id: 'admin', label: 'Admin', icon: Shield },
 ];
 
 const PILL_SPRING = {

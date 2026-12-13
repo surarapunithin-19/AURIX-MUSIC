@@ -32,6 +32,7 @@
     "src/utils/shareCardCanvas.ts",
     "src/utils/songShareLink.ts",
     "src/utils/statsShareCardCanvas.ts",
+    "src/utils/userCacheCleanup.ts",
     "src/utils/wakeLock.ts"
   ]
 }

@@ -29,6 +29,7 @@ import {
   type YouTubeQuotaManager,
 } from './youtubeQuota.ts';
 import { searchItunesCatalog } from './itunesSearch.ts';
+import { dailyMetrics, serverErrorLog } from './adminMetrics.ts';
 
 export interface YouTubeApiError {
   status?: number;
@@ -150,6 +151,11 @@ let lastYouTubeDiagnostic: YouTubeDiagnostic = {
   configured: false,
   ok: null,
 };
+
+export function clearYouTubeSearchCaches(): void {
+  youtubeSearchCache.clear();
+  labelUploadsCache.clear();
+}
 
 export function getYouTubeApiKeys(): string[] {
   return parseYouTubeApiKeys(process.env);
@@ -275,6 +281,8 @@ async function fetchYouTubeWithKeyRotation(params: {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       quota.recordUsage(endpoint, unitCost, nowMs);
+      keyPool.recordKeyUsage(active.key, unitCost, nowMs);
+      dailyMetrics.recordQuotaUnits(unitCost, nowMs);
       const resp = await fetchFn(buildUrl(active.key), {
         signal: controller.signal,
         headers: { Accept: 'application/json' },
@@ -307,9 +315,9 @@ async function fetchYouTubeWithKeyRotation(params: {
       }
 
       // Log the real sanitized YouTube error on the server only (never expose to clients)
-      console.error(
-        `[AURIX] YouTube ${endpoint} failed (key #${active.index + 1}/${keys.length}): HTTP ${error.status ?? 'unknown'} [${error.reason || 'unknown'}] ${error.message}`
-      );
+      const errSummary = `YouTube ${endpoint} failed (key #${active.index + 1}/${keys.length}): HTTP ${error.status ?? 'unknown'} [${error.reason || 'unknown'}] ${error.message}`;
+      console.error(`[AURIX] ${errSummary}`);
+      serverErrorLog.record('youtube', errSummary, nowMs);
 
       if (isQuota || isBadKey) {
         if (isQuota) sawQuotaError = true;
@@ -354,6 +362,7 @@ async function fetchYouTubeWithKeyRotation(params: {
         `[AURIX] YouTube ${endpoint} network error (key #${active.index + 1}/${keys.length}):`,
         sanitized
       );
+      serverErrorLog.record('youtube', `${endpoint} network error: ${sanitized}`, nowMs);
       return { ok: false, quotaLimited: false, networkError: true };
     } finally {
       clearTimeout(timer);

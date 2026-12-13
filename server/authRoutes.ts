@@ -41,9 +41,15 @@ import {
   SignupQuotaLimiter,
 } from './authSecurity.ts';
 import {
+  constantTimeEquals,
+  evaluateOwnerAdminAccess,
+  extractTrustedClientIp,
   hashSessionToken,
+  parseDeviceNameFromUserAgent,
+  resolvePrivateAdminPath,
   signSessionToken,
   verifySessionTokenSignature,
+  type OwnerAdminAccessResult,
 } from './security.ts';
 import {
   aurixDb,
@@ -59,32 +65,68 @@ import {
   findSessionInSupabase,
   isSupabaseConfigured,
   loadUsersFromSupabase,
+  loadUserSessionsFromSupabase,
   saveSessionToSupabase,
   touchSessionInSupabase,
+  type PersistedSessionRow,
 } from './supabaseSync.ts';
+import type { DeviceSessionSummary } from '../src/types/aurix.ts';
 
-export interface SessionRecord {
+export interface SessionRecord extends PersistedSessionRow {
+  id: string;
   tokenHash: string;
   userId: string;
   authMode: 'cookie' | 'bearer';
+  deviceName: string;
+  userAgent: string;
+  ipAddress: string | null;
+  createdAt: number;
   expiresAt: number;
   lastActiveAt: number;
+  adminUnlockedUntil?: number | null;
+}
+
+export interface SessionPersistenceAdapter {
+  isRemoteActive: () => boolean;
+  saveSession: (session: PersistedSessionRow) => Promise<boolean>;
+  touchSession: (
+    tokenHash: string,
+    expiresAtMs: number,
+    lastActiveAtMs: number,
+    extra?: { adminUnlockedUntil?: number | null; ipAddress?: string | null }
+  ) => Promise<boolean | void>;
+  findSession: (tokenHash: string) => Promise<PersistedSessionRow | null>;
+  loadUserSessions: (userId: string) => Promise<PersistedSessionRow[] | null>;
+  deleteSession: (tokenHash: string) => Promise<boolean | void>;
+  deleteUserSessions: (userId: string) => Promise<boolean | void>;
 }
 
 export interface AuthedRequest extends Request {
   user?: StoredUser;
   authMethod?: 'bearer' | 'cookie';
   sessionToken?: string;
+  sessionId?: string;
+  sessionRecord?: SessionRecord;
   sessionExpiresAt?: number;
+  adminAccess?: OwnerAdminAccessResult;
 }
 
 export interface ResolvedSessionResult {
   user?: StoredUser;
   authMethod?: 'bearer' | 'cookie';
   token?: string;
+  sessionId?: string;
+  sessionRecord?: SessionRecord;
   expiresAt?: number;
   shouldRefreshCookie?: boolean;
   hadInvalidCookie?: boolean;
+}
+
+export interface IssueSessionMeta {
+  userAgent?: string | null;
+  ipAddress?: string | null;
+  deviceName?: string | null;
+  nowMs?: number;
 }
 
 export interface AuthManager {
@@ -94,15 +136,30 @@ export interface AuthManager {
   registerLimiter: AuthRateLimiter;
   signupQuotaLimiter: SignupQuotaLimiter;
   avatarUploadLimiter: AvatarUploadRateLimiter;
+  isStorageReady: () => boolean;
+  getAdminPath: () => string;
+  getEnv: () => NodeJS.ProcessEnv;
+  buildPanelDescriptor: (allowed: boolean) => { path: string; scriptUrl: string; cssUrl: string; label: string } | undefined;
+  getActiveUserStats: (nowMs?: number) => { activeNow: number; activeLast24h: number };
+  evaluateAdminForRequest: (req: Request, user?: StoredUser | null) => OwnerAdminAccessResult;
   issueSessionToken: (
     userId: string,
-    authMode?: 'cookie' | 'bearer'
-  ) => Promise<{ token: string; expiresAt: number }>;
+    authMode?: 'cookie' | 'bearer',
+    meta?: IssueSessionMeta
+  ) => Promise<{ token: string; expiresAt: number; sessionId: string }>;
+  markSessionAdminUnlocked: (token: string, unlockedUntilMs: number) => Promise<void>;
+  listUserSessions: (userId: string, currentSessionId?: string) => Promise<DeviceSessionSummary[]>;
+  revokeSessionById: (userId: string, sessionId: string) => Promise<boolean>;
   revokeUserSessions: (userId: string) => Promise<void>;
   revokeToken: (token: string) => Promise<void>;
-  resolveSessionFromRequest: (req: Request, nowMs?: number) => Promise<ResolvedSessionResult>;
+  resolveSessionFromRequest: (
+    req: Request,
+    nowMs?: number,
+    options?: { forceExtend?: boolean }
+  ) => Promise<ResolvedSessionResult>;
   attachOptionalAuth: (req: AuthedRequest, res: Response, next: NextFunction) => void;
   requireAuth: (req: AuthedRequest, res: Response, next: NextFunction) => void;
+  requireOwnerAdmin: (req: AuthedRequest, res: Response, next: NextFunction) => void;
   requireAdmin: (req: AuthedRequest, res: Response, next: NextFunction) => void;
 }
 
@@ -111,6 +168,9 @@ export function createAuthManager(params: {
   allowedOrigins: Set<string>;
   isProduction?: boolean;
   sessionFilePath?: string;
+  env?: NodeJS.ProcessEnv;
+  isStorageReady?: () => boolean;
+  sessionStore?: SessionPersistenceAdapter;
 }): AuthManager {
   const signingSecret = params.sessionSecret?.trim();
   if (!signingSecret) {
@@ -119,17 +179,75 @@ export function createAuthManager(params: {
     );
   }
   const isProduction = Boolean(params.isProduction);
+  const getEnv = (): NodeJS.ProcessEnv => params.env ?? process.env;
   const activeSessions = new Map<string, SessionRecord>();
   const loginLimiter = new AuthRateLimiter();
   const registerLimiter = new AuthRateLimiter();
   const signupQuotaLimiter = new SignupQuotaLimiter();
   const avatarUploadLimiter = new AvatarUploadRateLimiter();
 
+  const remoteStore: SessionPersistenceAdapter = params.sessionStore ?? {
+    isRemoteActive: () => isSupabaseConfigured(),
+    saveSession: saveSessionToSupabase,
+    touchSession: touchSessionInSupabase,
+    findSession: findSessionInSupabase,
+    loadUserSessions: loadUserSessionsFromSupabase,
+    deleteSession: deleteSessionFromSupabase,
+    deleteUserSessions: deleteUserSessionsFromSupabase,
+  };
+
+  const isStorageReady = (): boolean => {
+    if (params.isStorageReady) return params.isStorageReady();
+    if (!isProduction) return true;
+    return remoteStore.isRemoteActive();
+  };
+
   const shouldUseLocalSessionFile = (): boolean =>
-    !isProduction && !isSupabaseConfigured();
+    !isProduction && !remoteStore.isRemoteActive();
 
   const resolveSessionFile = (): string =>
     params.sessionFilePath || getLocalSessionsFilePath();
+
+  const hydrateRecord = (raw: Partial<SessionRecord>, fallbackNow: number): SessionRecord | null => {
+    if (
+      typeof raw?.tokenHash !== 'string' ||
+      typeof raw?.userId !== 'string' ||
+      typeof raw?.expiresAt !== 'number' ||
+      !Number.isFinite(raw.expiresAt)
+    ) {
+      return null;
+    }
+    const createdAt =
+      typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+        ? raw.createdAt
+        : fallbackNow;
+    const lastActiveAt =
+      typeof raw.lastActiveAt === 'number' && Number.isFinite(raw.lastActiveAt)
+        ? raw.lastActiveAt
+        : createdAt;
+    return {
+      id:
+        typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim()
+          : `sess-${raw.tokenHash.slice(0, 12)}`,
+      tokenHash: raw.tokenHash,
+      userId: raw.userId,
+      authMode: raw.authMode === 'bearer' ? 'bearer' : 'cookie',
+      deviceName:
+        typeof raw.deviceName === 'string' && raw.deviceName.trim()
+          ? raw.deviceName.trim()
+          : parseDeviceNameFromUserAgent(raw.userAgent),
+      userAgent: typeof raw.userAgent === 'string' ? raw.userAgent : '',
+      ipAddress: typeof raw.ipAddress === 'string' ? raw.ipAddress : null,
+      createdAt,
+      expiresAt: raw.expiresAt,
+      lastActiveAt,
+      adminUnlockedUntil:
+        typeof raw.adminUnlockedUntil === 'number' && Number.isFinite(raw.adminUnlockedUntil)
+          ? raw.adminUnlockedUntil
+          : null,
+    };
+  };
 
   const loadLocalSessions = (): void => {
     if (!shouldUseLocalSessionFile()) return;
@@ -141,22 +259,9 @@ export function createAuthManager(params: {
       if (!Array.isArray(parsed)) return;
       const now = Date.now();
       for (const item of parsed) {
-        if (
-          typeof item?.tokenHash === 'string' &&
-          typeof item?.userId === 'string' &&
-          typeof item?.expiresAt === 'number' &&
-          item.expiresAt > now
-        ) {
-          activeSessions.set(item.tokenHash, {
-            tokenHash: item.tokenHash,
-            userId: item.userId,
-            authMode: item.authMode === 'bearer' ? 'bearer' : 'cookie',
-            expiresAt: item.expiresAt,
-            lastActiveAt:
-              typeof item.lastActiveAt === 'number' && Number.isFinite(item.lastActiveAt)
-                ? item.lastActiveAt
-                : now,
-          });
+        const rec = hydrateRecord(item, now);
+        if (rec && rec.expiresAt > now) {
+          activeSessions.set(rec.tokenHash, rec);
         }
       }
     } catch {
@@ -183,36 +288,100 @@ export function createAuthManager(params: {
 
   const issueSessionToken = async (
     userId: string,
-    authMode: 'cookie' | 'bearer' = 'cookie'
-  ): Promise<{ token: string; expiresAt: number }> => {
+    authMode: 'cookie' | 'bearer' = 'cookie',
+    meta?: IssueSessionMeta
+  ): Promise<{ token: string; expiresAt: number; sessionId: string }> => {
     const token = signSessionToken(userId, signingSecret);
     const tokenHash = hashSessionToken(token);
-    const now = Date.now();
+    const now = meta?.nowMs ?? Date.now();
     const expiresAt = now + SESSION_TTL_MS;
-    activeSessions.set(tokenHash, {
+    const sessionId = `sess-${crypto.randomUUID().slice(0, 12)}`;
+    const userAgent = meta?.userAgent ? String(meta.userAgent).slice(0, 280) : '';
+    const deviceName =
+      meta?.deviceName?.trim() || parseDeviceNameFromUserAgent(userAgent);
+    const ipAddress = meta?.ipAddress ? String(meta.ipAddress).slice(0, 64) : null;
+
+    const record: SessionRecord = {
+      id: sessionId,
       tokenHash,
       userId,
       authMode,
+      deviceName,
+      userAgent,
+      ipAddress,
+      createdAt: now,
       expiresAt,
       lastActiveAt: now,
-    });
-    if (isSupabaseConfigured()) {
-      await saveSessionToSupabase(tokenHash, userId, expiresAt, authMode, now);
+      adminUnlockedUntil: null,
+    };
+
+    activeSessions.set(tokenHash, record);
+    if (remoteStore.isRemoteActive()) {
+      await remoteStore.saveSession(record);
     } else {
       persistLocalSessions();
     }
-    return { token, expiresAt };
+    return { token, expiresAt, sessionId };
+  };
+
+  const markSessionAdminUnlocked = async (
+    token: string,
+    unlockedUntilMs: number
+  ): Promise<void> => {
+    if (!token) return;
+    const tokenHash = hashSessionToken(token);
+    const rec = activeSessions.get(tokenHash);
+    if (!rec) return;
+    rec.adminUnlockedUntil = unlockedUntilMs;
+    activeSessions.set(tokenHash, rec);
+    if (remoteStore.isRemoteActive()) {
+      await remoteStore.touchSession(tokenHash, rec.expiresAt, rec.lastActiveAt, {
+        adminUnlockedUntil: unlockedUntilMs,
+      });
+    } else {
+      persistLocalSessions();
+    }
   };
 
   const revokeToken = async (token: string): Promise<void> => {
     if (!token) return;
     const tokenHash = hashSessionToken(token);
     activeSessions.delete(tokenHash);
-    if (isSupabaseConfigured()) {
-      await deleteSessionFromSupabase(tokenHash);
+    if (remoteStore.isRemoteActive()) {
+      await remoteStore.deleteSession(tokenHash);
     } else {
       persistLocalSessions();
     }
+  };
+
+  const revokeSessionById = async (
+    userId: string,
+    sessionId: string
+  ): Promise<boolean> => {
+    let targetHash: string | null = null;
+    for (const [tokenHash, rec] of activeSessions.entries()) {
+      if (rec.userId === userId && rec.id === sessionId) {
+        targetHash = tokenHash;
+        break;
+      }
+    }
+
+    if (!targetHash && remoteStore.isRemoteActive()) {
+      const remoteList = (await remoteStore.loadUserSessions(userId)) ?? [];
+      const match = remoteList.find((r) => r.userId === userId && r.id === sessionId);
+      if (match) {
+        targetHash = match.tokenHash;
+      }
+    }
+
+    if (!targetHash) return false;
+    activeSessions.delete(targetHash);
+    if (remoteStore.isRemoteActive()) {
+      await remoteStore.deleteSession(targetHash);
+    } else {
+      persistLocalSessions();
+    }
+    return true;
   };
 
   const revokeUserSessions = async (userId: string): Promise<void> => {
@@ -221,11 +390,50 @@ export function createAuthManager(params: {
         activeSessions.delete(tokenHash);
       }
     }
-    if (isSupabaseConfigured()) {
-      await deleteUserSessionsFromSupabase(userId);
+    if (remoteStore.isRemoteActive()) {
+      await remoteStore.deleteUserSessions(userId);
     } else {
       persistLocalSessions();
     }
+  };
+
+  const listUserSessions = async (
+    userId: string,
+    currentSessionId?: string
+  ): Promise<DeviceSessionSummary[]> => {
+    const now = Date.now();
+    const merged = new Map<string, SessionRecord>();
+
+    if (remoteStore.isRemoteActive()) {
+      const remoteRows = (await remoteStore.loadUserSessions(userId)) ?? [];
+      for (const row of remoteRows) {
+        const rec = hydrateRecord(row, now);
+        if (rec && rec.userId === userId && rec.expiresAt > now) {
+          merged.set(rec.tokenHash, rec);
+          activeSessions.set(rec.tokenHash, rec);
+        }
+      }
+    }
+
+    for (const [tokenHash, rec] of activeSessions.entries()) {
+      if (rec.userId === userId && rec.expiresAt > now) {
+        merged.set(tokenHash, rec);
+      }
+    }
+
+    return Array.from(merged.values())
+      .map((rec): DeviceSessionSummary => ({
+        id: rec.id,
+        deviceName: rec.deviceName || 'Unknown device',
+        createdAt: new Date(rec.createdAt).toISOString(),
+        lastActiveAt: new Date(rec.lastActiveAt).toISOString(),
+        expiresAt: new Date(rec.expiresAt).toISOString(),
+        isCurrent: Boolean(currentSessionId && rec.id === currentSessionId),
+      }))
+      .sort((a, b) => {
+        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+        return Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt);
+      });
   };
 
   const resolveToken = (
@@ -246,7 +454,8 @@ export function createAuthManager(params: {
 
   const resolveSessionFromRequest = async (
     req: Request,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    options?: { forceExtend?: boolean }
   ): Promise<ResolvedSessionResult> => {
     const { token, authMethod } = resolveToken(req);
     if (!token || !authMethod) return {};
@@ -254,26 +463,22 @@ export function createAuthManager(params: {
     const tokenHash = hashSessionToken(token);
     let rec = activeSessions.get(tokenHash);
 
-    if (!rec && isSupabaseConfigured()) {
-      const remote = await findSessionInSupabase(tokenHash);
+    if (!rec && remoteStore.isRemoteActive()) {
+      const remote = await remoteStore.findSession(tokenHash);
       if (remote && remote.expiresAt > nowMs) {
-        const hydrated: SessionRecord = {
-          tokenHash: remote.tokenHash,
-          userId: remote.userId,
-          authMode: remote.authMode,
-          expiresAt: remote.expiresAt,
-          lastActiveAt: remote.lastActiveAt,
-        };
-        rec = hydrated;
-        activeSessions.set(tokenHash, hydrated);
+        const hydrated = hydrateRecord(remote, nowMs);
+        if (hydrated) {
+          rec = hydrated;
+          activeSessions.set(tokenHash, hydrated);
+        }
       }
     }
 
     if (!rec || rec.expiresAt <= nowMs) {
       if (rec) {
         activeSessions.delete(tokenHash);
-        if (isSupabaseConfigured()) {
-          void deleteSessionFromSupabase(tokenHash).catch(() => {});
+        if (remoteStore.isRemoteActive()) {
+          void remoteStore.deleteSession(tokenHash).catch(() => {});
         } else {
           persistLocalSessions();
         }
@@ -283,8 +488,8 @@ export function createAuthManager(params: {
 
     if (!verifySessionTokenSignature(token, rec.userId, signingSecret)) {
       activeSessions.delete(tokenHash);
-      if (isSupabaseConfigured()) {
-        void deleteSessionFromSupabase(tokenHash).catch(() => {});
+      if (remoteStore.isRemoteActive()) {
+        void remoteStore.deleteSession(tokenHash).catch(() => {});
       } else {
         persistLocalSessions();
       }
@@ -296,15 +501,22 @@ export function createAuthManager(params: {
       return { hadInvalidCookie: authMethod === 'cookie' };
     }
 
-    // Sliding 30-day expiry extension whenever the user is active
+    // Rolling 365-day expiry extension whenever the app opens (/api/auth/me) or periodically during activity
     let shouldRefreshCookie = false;
-    if (nowMs - rec.lastActiveAt >= SESSION_SLIDING_REFRESH_MS) {
+    const clientIp = extractTrustedClientIp(req);
+    if (options?.forceExtend || nowMs - rec.lastActiveAt >= SESSION_SLIDING_REFRESH_MS) {
       rec.expiresAt = nowMs + SESSION_TTL_MS;
       rec.lastActiveAt = nowMs;
+      if (clientIp) rec.ipAddress = clientIp;
       activeSessions.set(tokenHash, rec);
       shouldRefreshCookie = authMethod === 'cookie';
-      if (isSupabaseConfigured()) {
-        void touchSessionInSupabase(tokenHash, rec.expiresAt, nowMs).catch(() => {});
+      if (remoteStore.isRemoteActive()) {
+        void remoteStore
+          .touchSession(tokenHash, rec.expiresAt, nowMs, {
+            ipAddress: rec.ipAddress ?? null,
+            adminUnlockedUntil: rec.adminUnlockedUntil ?? null,
+          })
+          .catch(() => {});
       } else {
         persistLocalSessions();
       }
@@ -314,10 +526,63 @@ export function createAuthManager(params: {
       user,
       authMethod,
       token,
+      sessionId: rec.id,
+      sessionRecord: rec,
       expiresAt: rec.expiresAt,
       shouldRefreshCookie,
     };
   };
+
+  const getAdminPath = (): string =>
+    resolvePrivateAdminPath(getEnv().ADMIN_PATH, signingSecret);
+
+  const buildPanelDescriptor = (allowed: boolean) =>
+    allowed
+      ? {
+          path: getAdminPath(),
+          scriptUrl: '/api/console-assets/bundle.js',
+          cssUrl: '/api/console-assets/bundle.css',
+          label: 'Admin',
+        }
+      : undefined;
+
+  const getActiveUserStats = (nowMs = Date.now()): { activeNow: number; activeLast24h: number } => {
+    const nowCutoff = nowMs - 15 * 60 * 1000;
+    const dayCutoff = nowMs - 24 * 60 * 60 * 1000;
+    const activeNowIds = new Set<string>();
+    const active24hIds = new Set<string>();
+
+    for (const rec of activeSessions.values()) {
+      if (rec.expiresAt <= nowMs) continue;
+      if (rec.lastActiveAt >= nowCutoff) activeNowIds.add(rec.userId);
+      if (rec.lastActiveAt >= dayCutoff) active24hIds.add(rec.userId);
+    }
+    for (const u of aurixDb.state.users) {
+      if (u.isSuspended) continue;
+      if (u.isOnline) activeNowIds.add(u.id);
+      const lastSeen = u.lastSeenAt ? Date.parse(u.lastSeenAt) : 0;
+      if (Number.isFinite(lastSeen)) {
+        if (lastSeen >= nowCutoff) activeNowIds.add(u.id);
+        if (lastSeen >= dayCutoff) active24hIds.add(u.id);
+      }
+    }
+    return {
+      activeNow: activeNowIds.size,
+      activeLast24h: active24hIds.size,
+    };
+  };
+
+  const evaluateAdminForRequest = (
+    req: Request,
+    user?: StoredUser | null
+  ): OwnerAdminAccessResult =>
+    evaluateOwnerAdminAccess({
+      user,
+      env: getEnv(),
+      clientIp: extractTrustedClientIp(req),
+      enforceIpRule: aurixDb.getEnforceAdminIpRule(),
+      verifiedAdminUserIds: aurixDb.getVerifiedAdminUserIds(),
+    });
 
   const isMutationMethod = (method: string): boolean =>
     method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
@@ -333,6 +598,8 @@ export function createAuthManager(params: {
         req.user = resolved.user;
         req.authMethod = resolved.authMethod;
         req.sessionToken = resolved.token;
+        req.sessionId = resolved.sessionId;
+        req.sessionRecord = resolved.sessionRecord;
         req.sessionExpiresAt = resolved.expiresAt;
         next();
       })
@@ -369,16 +636,75 @@ export function createAuthManager(params: {
         req.user = resolved.user;
         req.authMethod = resolved.authMethod;
         req.sessionToken = resolved.token;
+        req.sessionId = resolved.sessionId;
+        req.sessionRecord = resolved.sessionRecord;
         req.sessionExpiresAt = resolved.expiresAt;
         next();
       })
       .catch(next);
   };
 
+  /**
+   * Owner-only admin gate (checks signed-in allowlist + optional IP rule).
+   * Returns a standard 404 to everyone who is not the verified owner, and logs blocked attempts.
+   */
+  const requireOwnerAdmin = (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    res.setHeader('Cache-Control', 'no-store');
+    void resolveSessionFromRequest(req)
+      .then((resolved) => {
+        const clientIp = extractTrustedClientIp(req);
+        const adminCheck = evaluateAdminForRequest(req, resolved.user ?? null);
+
+        if (!resolved.user || !adminCheck.allowed) {
+          aurixDb.addBlockedAdminAuditLog({
+            user: resolved.user ?? null,
+            clientIp,
+            path: req.originalUrl || req.path,
+            reason: adminCheck.reason ?? 'unauthorized',
+          });
+          res.status(404).json({ error: 'Not found.' });
+          return;
+        }
+
+        if (
+          resolved.authMethod === 'cookie' &&
+          isMutationMethod(req.method) &&
+          !isSameOriginOrCustomHeader(req, params.allowedOrigins)
+        ) {
+          res.status(403).json({ error: 'Request origin check failed.' });
+          return;
+        }
+
+        if (resolved.shouldRefreshCookie && resolved.token) {
+          setSessionCookie(req, res, resolved.token, { forceSecure: isProduction });
+        }
+
+        req.user = resolved.user;
+        req.authMethod = resolved.authMethod;
+        req.sessionToken = resolved.token;
+        req.sessionId = resolved.sessionId;
+        req.sessionRecord = resolved.sessionRecord;
+        req.sessionExpiresAt = resolved.expiresAt;
+        req.adminAccess = adminCheck;
+        next();
+      })
+      .catch(next);
+  };
+
+  /**
+   * Full admin action gate: owner/verified admin (+ optional IP rule) AND 30-minute re-auth unlock.
+   */
   const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction): void => {
-    requireAuth(req, res, () => {
-      if (!req.user?.roles.includes('admin')) {
-        res.status(403).json({ error: 'Administrator privileges required.' });
+    requireOwnerAdmin(req, res, () => {
+      const unlockedUntil = req.sessionRecord?.adminUnlockedUntil ?? 0;
+      const configuredPasscode = String(getEnv().ADMIN_PASSCODE || '').trim();
+      const requireReauth = Boolean(configuredPasscode) || aurixDb.isAdminClaimed();
+      if (requireReauth && unlockedUntil <= Date.now()) {
+        res.status(403).json({
+          error: 'Re-enter your admin passcode or account password to unlock the dashboard.',
+          requiresPasscode: true,
+        });
         return;
       }
       next();
@@ -392,12 +718,22 @@ export function createAuthManager(params: {
     registerLimiter,
     signupQuotaLimiter,
     avatarUploadLimiter,
+    isStorageReady,
+    getAdminPath,
+    getEnv,
+    buildPanelDescriptor,
+    getActiveUserStats,
+    evaluateAdminForRequest,
     issueSessionToken,
+    markSessionAdminUnlocked,
+    listUserSessions,
+    revokeSessionById,
     revokeUserSessions,
     revokeToken,
     resolveSessionFromRequest,
     attachOptionalAuth,
     requireAuth,
+    requireOwnerAdmin,
     requireAdmin,
   };
 }
@@ -406,7 +742,15 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
   // POST /api/auth/register
   app.post('/api/auth/register', async (req, res) => {
     try {
-      const clientIp = req.ip || 'unknown';
+      // Never create accounts in production when Supabase is disconnected (would be lost on restart)
+      if (auth.isProduction && !auth.isStorageReady()) {
+        return res.status(503).json({
+          error: "Server storage isn't connected yet. Please try again later.",
+          storageBlocked: true,
+        });
+      }
+
+      const clientIp = extractTrustedClientIp(req) || 'unknown';
       const ipKey = `reg-ip:${clientIp}`;
 
       const lockCheck = auth.registerLimiter.checkKeys([ipKey]);
@@ -431,6 +775,25 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         return res.status(400).json({ error: 'Please check your registration details.' });
       }
       const body = req.body as Record<string, unknown>;
+
+      // Enforce Admin-configured sign-up & invite code controls
+      const signupSettings = aurixDb.getAdminSettings();
+      if (signupSettings.allowSignups === false) {
+        return res.status(403).json({
+          error: 'New sign-ups are currently paused.',
+          signupsDisabled: true,
+        });
+      }
+      if (signupSettings.requireInviteCode) {
+        const expectedCode = String(signupSettings.inviteCode || '').trim();
+        const providedCode = String(body.inviteCode ?? '').trim();
+        if (!expectedCode || !providedCode || !constantTimeEquals(providedCode, expectedCode)) {
+          return res.status(403).json({
+            error: 'A valid invite code is required to sign up.',
+            fieldErrors: { inviteCode: 'Invalid invite code' },
+          });
+        }
+      }
 
       // Hidden honeypot check for automated bot submissions
       if (typeof body.website === 'string' && body.website.trim().length > 0) {
@@ -487,6 +850,7 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       const newUser: StoredUser = {
         id: userId,
         email,
+        emailVerified: true,
         username,
         displayName,
         avatarUrl: formatBuiltInAvatarUrl(defaultAvatarId),
@@ -502,6 +866,7 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         currentTrackId: null,
         preferences: defaultPreferences(),
         passwordHash: hashSecret(password),
+        lastSeenAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
       aurixDb.state.users.push(newUser);
@@ -526,7 +891,7 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         userId,
         'security',
         'Welcome to AURIX',
-        'Your account is active. You can update your password or privacy preferences anytime in Profile & Settings.'
+        'Your account is active. You can update your password or manage your signed-in devices anytime in Profile & Settings.'
       );
 
       // Persist user to Supabase BEFORE issuing session so public.sessions FK always succeeds
@@ -534,13 +899,20 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
 
       auth.signupQuotaLimiter.recordSignup(clientIp);
       auth.registerLimiter.resetKeys([ipKey]);
-      const { token, expiresAt } = await auth.issueSessionToken(userId, 'cookie');
+      const { token, expiresAt, sessionId } = await auth.issueSessionToken(userId, 'cookie', {
+        userAgent: req.get('user-agent'),
+        ipAddress: clientIp,
+      });
       setSessionCookie(req, res, token, { forceSecure: auth.isProduction });
 
+      const adminCheck = auth.evaluateAdminForRequest(req, newUser);
+      const panel = auth.buildPanelDescriptor(adminCheck.allowed);
       return res.status(201).json({
         token,
         expiresAt,
-        user: aurixDb.sanitizeUser(newUser),
+        sessionId,
+        user: aurixDb.sanitizeUser(newUser, { isOwnerAdmin: adminCheck.allowed }),
+        ...(panel ? { panel, adminPath: panel.path } : {}),
       });
     } catch (err) {
       console.error('[AURIX auth/register] Account creation failed:', err);
@@ -550,9 +922,16 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
     }
   });
 
-  // POST /api/auth/login (accepts username or email)
+  // POST /api/auth/login (accepts username or email, case-insensitive)
   app.post('/api/auth/login', async (req, res) => {
     try {
+      if (auth.isProduction && !auth.isStorageReady()) {
+        return res.status(503).json({
+          error: "Server storage isn't connected yet",
+          storageBlocked: true,
+        });
+      }
+
       if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
         return res.status(400).json({ error: 'Enter your username or email and password.' });
       }
@@ -565,7 +944,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         password: rawPassword,
       });
 
-      const ipKey = `login-ip:${req.ip || 'unknown'}`;
+      const clientIp = extractTrustedClientIp(req) || 'unknown';
+      const ipKey = `login-ip:${clientIp}`;
       const acctKey = validation.identifier ? `login-acct:${validation.identifier}` : '';
       const keys = [ipKey, acctKey].filter(Boolean);
 
@@ -587,10 +967,11 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         });
       }
 
+      const normalizedId = validation.identifier.trim().toLowerCase();
       let user = aurixDb.state.users.find(
         (u) =>
-          u.email.toLowerCase() === validation.identifier ||
-          u.username.toLowerCase() === validation.identifier
+          u.email.trim().toLowerCase() === normalizedId ||
+          u.username.trim().toLowerCase() === normalizedId
       );
 
       // If not found in memory and Supabase is configured, refresh users from Supabase once
@@ -604,8 +985,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
           }
           user = aurixDb.state.users.find(
             (u) =>
-              u.email.toLowerCase() === validation.identifier ||
-              u.username.toLowerCase() === validation.identifier
+              u.email.trim().toLowerCase() === normalizedId ||
+              u.username.trim().toLowerCase() === normalizedId
           );
         }
       }
@@ -620,7 +1001,9 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
             retryAfterMinutes: failState.retryAfterMinutes,
           });
         }
-        return res.status(401).json({ error: 'Wrong username or password' });
+        return res.status(401).json({
+          error: 'No account found for that username or email',
+        });
       }
 
       const passwordMatches = verifySecret(validation.password, user.passwordHash);
@@ -633,7 +1016,7 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
             retryAfterMinutes: failState.retryAfterMinutes,
           });
         }
-        return res.status(401).json({ error: 'Wrong username or password' });
+        return res.status(401).json({ error: 'Wrong password' });
       }
 
       if (user.isSuspended) {
@@ -647,15 +1030,24 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
 
       auth.loginLimiter.resetKeys(keys);
       user.isOnline = true;
+      user.lastSeenAt = new Date().toISOString();
       await ensureFreshSignedAvatarUrl(user);
       await aurixDb.persistUser(user);
 
-      const { token, expiresAt } = await auth.issueSessionToken(user.id, 'cookie');
+      const { token, expiresAt, sessionId } = await auth.issueSessionToken(user.id, 'cookie', {
+        userAgent: req.get('user-agent'),
+        ipAddress: clientIp,
+      });
       setSessionCookie(req, res, token, { forceSecure: auth.isProduction });
+
+      const adminCheck = auth.evaluateAdminForRequest(req, user);
+      const panel = auth.buildPanelDescriptor(adminCheck.allowed);
       return res.json({
         token,
         expiresAt,
-        user: aurixDb.sanitizeUser(user),
+        sessionId,
+        user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }),
+        ...(panel ? { panel, adminPath: panel.path } : {}),
       });
     } catch (err) {
       console.error('[AURIX auth/login] Login failed:', err);
@@ -678,15 +1070,72 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
     return res.json({ ok: true });
   });
 
-  // GET /api/auth/me (called on every app load before showing Sign In)
-  app.get('/api/auth/me', auth.requireAuth, async (req: AuthedRequest, res) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    await ensureFreshSignedAvatarUrl(req.user!);
-    return res.json({
-      user: aurixDb.sanitizeUser(req.user!),
-      authMethod: req.authMethod ?? 'cookie',
-      expiresAt: req.sessionExpiresAt ?? Date.now() + SESSION_TTL_MS,
-    });
+  // GET /api/auth/me (called on every app load before showing Sign In; extends rolling 365-day session)
+  app.get('/api/auth/me', async (req: AuthedRequest, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      const resolved = await auth.resolveSessionFromRequest(req, Date.now(), {
+        forceExtend: true,
+      });
+      if (!resolved.user) {
+        if (resolved.hadInvalidCookie) {
+          clearSessionCookie(req, res, { forceSecure: auth.isProduction });
+        }
+        return res.status(401).json({
+          error: 'Your session has expired. Please sign in again.',
+          sessionExpired: true,
+        });
+      }
+
+      if (resolved.authMethod === 'cookie' && resolved.token) {
+        setSessionCookie(req, res, resolved.token, { forceSecure: auth.isProduction });
+      }
+
+      await ensureFreshSignedAvatarUrl(resolved.user);
+      aurixDb.touchUserLastSeen(resolved.user.id);
+      const adminCheck = auth.evaluateAdminForRequest(req, resolved.user);
+      const panel = auth.buildPanelDescriptor(adminCheck.allowed);
+      return res.json({
+        user: aurixDb.sanitizeUser(resolved.user, { isOwnerAdmin: adminCheck.allowed }),
+        authMethod: resolved.authMethod ?? 'cookie',
+        expiresAt: resolved.expiresAt ?? Date.now() + SESSION_TTL_MS,
+        sessionId: resolved.sessionId ?? null,
+        ...(panel ? { panel, adminPath: panel.path } : {}),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/auth/sessions (Profile > Devices)
+  app.get('/api/auth/sessions', auth.requireAuth, async (req: AuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sessions = await auth.listUserSessions(req.user!.id, req.sessionId);
+    return res.json({ sessions });
+  });
+
+  // DELETE /api/auth/sessions/:sessionId (Sign out a single device)
+  app.delete('/api/auth/sessions/:sessionId', auth.requireAuth, async (req: AuthedRequest, res) => {
+    const targetSessionId = String(req.params.sessionId || '').trim();
+    if (!targetSessionId) {
+      return res.status(400).json({ error: 'Invalid device session ID.' });
+    }
+    const revokedCurrent = Boolean(req.sessionId && req.sessionId === targetSessionId);
+    const removed = await auth.revokeSessionById(req.user!.id, targetSessionId);
+    if (!removed) {
+      return res.status(404).json({ error: 'Device session not found.' });
+    }
+    if (revokedCurrent) {
+      clearSessionCookie(req, res, { forceSecure: auth.isProduction });
+    }
+    return res.json({ ok: true, revokedCurrent });
+  });
+
+  // POST /api/auth/sessions/revoke-all (Sign out everywhere)
+  app.post('/api/auth/sessions/revoke-all', auth.requireAuth, async (req: AuthedRequest, res) => {
+    await auth.revokeUserSessions(req.user!.id);
+    clearSessionCookie(req, res, { forceSecure: auth.isProduction });
+    return res.json({ ok: true });
   });
 
   // POST /api/auth/change-password
@@ -733,7 +1182,14 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
     user.passwordHash = hashSecret(newPassword);
     await aurixDb.persistUser(user);
     await auth.revokeUserSessions(user.id);
-    const { token: freshToken, expiresAt } = await auth.issueSessionToken(user.id, req.authMethod ?? 'cookie');
+    const { token: freshToken, expiresAt, sessionId } = await auth.issueSessionToken(
+      user.id,
+      req.authMethod ?? 'cookie',
+      {
+        userAgent: req.get('user-agent'),
+        ipAddress: extractTrustedClientIp(req),
+      }
+    );
     setSessionCookie(req, res, freshToken, { forceSecure: auth.isProduction });
 
     aurixDb.addNotification(
@@ -744,11 +1200,13 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
     );
     aurixDb.save();
 
+    const adminCheck = auth.evaluateAdminForRequest(req, user);
     return res.json({
       ok: true,
       token: freshToken,
       expiresAt,
-      user: aurixDb.sanitizeUser(user),
+      sessionId,
+      user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }),
     });
   });
 
@@ -858,7 +1316,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
     }
 
     await aurixDb.persistUser(user);
-    return res.json({ user: aurixDb.sanitizeUser(user) });
+    const adminCheck = auth.evaluateAdminForRequest(req, user);
+    return res.json({ user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }) });
   });
 
   // Multer memory upload handler (max 2 MB strictly enforced on server)
@@ -943,7 +1402,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
           aurixDb.syncUserAvatarReferences(user);
           await aurixDb.persistUser(user);
 
-          return res.json({ user: aurixDb.sanitizeUser(user) });
+          const adminCheck = auth.evaluateAdminForRequest(req, user);
+          return res.json({ user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }) });
         }
 
         // Built-in avatar ID selection path
@@ -962,7 +1422,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
           aurixDb.syncUserAvatarReferences(user);
           await aurixDb.persistUser(user);
 
-          return res.json({ user: aurixDb.sanitizeUser(user) });
+          const adminCheck = auth.evaluateAdminForRequest(req, user);
+          return res.json({ user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }) });
         }
 
         return res.status(400).json({ error: 'Provide a photo file or built-in avatar ID.' });
@@ -998,7 +1459,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
 
       aurixDb.syncUserAvatarReferences(user);
       await aurixDb.persistUser(user);
-      return res.json({ user: aurixDb.sanitizeUser(user) });
+      const adminCheck = auth.evaluateAdminForRequest(req, user);
+      return res.json({ user: aurixDb.sanitizeUser(user, { isOwnerAdmin: adminCheck.allowed }) });
     } catch (err) {
       console.error('[AURIX DELETE profile/avatar] Failed:', err);
       return res.status(500).json({ error: 'Unable to remove profile photo right now.' });
@@ -1061,42 +1523,6 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       (f) => f.userA !== uid && f.userB !== uid
     );
     await aurixDb.removeUser(uid);
-    return res.json({ ok: true });
-  });
-
-  // POST /api/admin/users/:id/reset-password
-  app.post('/api/admin/users/:id/reset-password', auth.requireAdmin, async (req: AuthedRequest, res) => {
-    const target = aurixDb.state.users.find((u) => u.id === req.params.id);
-    if (!target) {
-      return res.status(404).json({ error: 'User not found.' });
-    }
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const newPassword = String(body.newPassword ?? '');
-    const pwCheck = validatePassword(newPassword);
-    if (!pwCheck.ok) {
-      return res.status(400).json({
-        error: pwCheck.error,
-        fieldErrors: { newPassword: pwCheck.error },
-      });
-    }
-
-    target.passwordHash = hashSecret(newPassword);
-    await aurixDb.persistUser(target);
-    await auth.revokeUserSessions(target.id);
-    aurixDb.addNotification(
-      target.id,
-      'security',
-      'Password reset by admin',
-      'An administrator reset your password. Sign in with your new temporary password and update it in Profile.'
-    );
-    aurixDb.addAuditLog(
-      aurixDb.sanitizeUser(req.user!),
-      'USER_PASSWORD_RESET',
-      'user',
-      target.id,
-      `Reset password for @${target.username}`
-    );
-    aurixDb.save();
     return res.json({ ok: true });
   });
 }
