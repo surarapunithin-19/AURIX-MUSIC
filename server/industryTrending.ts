@@ -13,6 +13,17 @@ import {
   scoreIndustryTrack,
 } from '../src/utils/industryTrending.ts';
 import {
+  dedupeRebelwoodTracks,
+  isDiscoverablePrabhasTeluguAlbum,
+  isScoreOnlyAlbumTitle,
+  normalizeRebelwoodTrackFromLookup,
+  PRABHAS_SEED_FILMS,
+  selectBestAlbumForSeedFilm,
+  sortRebelwoodTracks,
+  type ItunesAlbumSearchItem,
+  type ItunesLookupSongItem,
+} from '../src/utils/rebelwood.ts';
+import {
   classifyYouTubeAudioCandidate,
   scoreDurationMatch,
 } from '../src/utils/audioMatching.ts';
@@ -30,6 +41,7 @@ import {
 import { QUOTA_LIMITED_USER_MESSAGE, youtubeQuota } from './youtubeQuota.ts';
 
 export const INDUSTRY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const REBELWOOD_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export interface ItunesChartCandidate {
   title: string;
@@ -80,7 +92,7 @@ export function hydrateIndustryTrendingCache(
 ): number {
   if (!snapshot || typeof snapshot !== 'object') return 0;
   let loaded = 0;
-  for (const key of ['all', ...FOUR_INDUSTRIES] as const) {
+  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood'] as const) {
     const entry = snapshot[key];
     if (
       entry &&
@@ -116,6 +128,7 @@ export function normalizeIndustryFilter(raw?: string | null): IndustryFilter {
   if (clean === 'bollywood' || clean === 'hindi') return 'bollywood';
   if (clean === 'kollywood' || clean === 'tamil') return 'kollywood';
   if (clean === 'sandalwood' || clean === 'kannada') return 'sandalwood';
+  if (clean === 'rebelwood' || clean === 'rebel wood' || clean === 'prabhas') return 'rebelwood';
   return 'all';
 }
 
@@ -622,6 +635,9 @@ export interface IndustryTrendingDeps {
     industry: FilmIndustry,
     rssCandidates: ItunesChartCandidate[]
   ) => Promise<ItunesChartCandidate[]>;
+  fetchItunesAlbums?: (term: string, limit?: number) => Promise<ItunesAlbumSearchItem[]>;
+  fetchItunesAlbumTracks?: (collectionId: number) => Promise<ItunesLookupSongItem[]>;
+  includeBgm?: boolean;
   /**
    * Low-cost label playlist loader (playlistItems.list 1 unit + videos.list 1 unit).
    * Trending NEVER calls YouTube search.list (100 units).
@@ -835,6 +851,270 @@ async function refreshSingleIndustryTop20(
   return { tracks: [], quotaLimited, notice };
 }
 
+async function searchItunesAlbumsDefault(
+  term: string,
+  limit = 10,
+  fetchFn: typeof fetch = fetch
+): Promise<ItunesAlbumSearchItem[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = new URL('https://itunes.apple.com/search');
+    url.searchParams.set('term', term);
+    url.searchParams.set('country', 'in');
+    url.searchParams.set('media', 'music');
+    url.searchParams.set('entity', 'album');
+    url.searchParams.set('limit', String(limit));
+
+    const resp = await fetchFn(url.toString(), {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) return [];
+    const payload = (await resp.json()) as { results?: ItunesAlbumSearchItem[] };
+    return Array.isArray(payload.results) ? payload.results : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function lookupItunesAlbumSongsDefault(
+  collectionId: number,
+  fetchFn: typeof fetch = fetch
+): Promise<ItunesLookupSongItem[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = new URL('https://itunes.apple.com/lookup');
+    url.searchParams.set('id', String(collectionId));
+    url.searchParams.set('entity', 'song');
+    url.searchParams.set('country', 'in');
+
+    const resp = await fetchFn(url.toString(), {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) return [];
+    const payload = (await resp.json()) as { results?: ItunesLookupSongItem[] };
+    return Array.isArray(payload.results) ? payload.results : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runInBatches<T, R>(
+  items: readonly T[],
+  batchSize: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    const settled = await Promise.all(chunk.map(worker));
+    out.push(...settled);
+  }
+  return out;
+}
+
+/**
+ * Builds the Prabhas Telugu ("Rebelwood") soundtrack catalog strictly from iTunes Search + Album Lookup.
+ * ZERO YouTube Search API calls are made; tracks resolve lazily on playback tap via /api/tracks/resolve.
+ */
+async function buildFreshRebelwood(
+  deps: IndustryTrendingDeps
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }> {
+  const existing = inFlightRefresh.get('rebelwood') as
+    | Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }>
+    | undefined;
+  if (existing) return existing;
+
+  const task = (async () => {
+    const nowMs = deps.nowMs ?? Date.now();
+    const cached = industryCache.get('rebelwood');
+    if (!deps.forceRefresh && cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    const searchAlbums = deps.fetchItunesAlbums ?? ((term, limit) => searchItunesAlbumsDefault(term, limit));
+    const lookupAlbumTracks =
+      deps.fetchItunesAlbumTracks ?? ((id) => lookupItunesAlbumSongsDefault(id));
+
+    interface MatchedFilmAlbum {
+      collectionId: number;
+      movieTitle: string;
+      movieYear: number;
+      composers: readonly string[];
+      artworkUrl?: string;
+    }
+
+    const matchedByCollectionId = new Map<number, MatchedFilmAlbum>();
+    const knownMovieNorms = new Set<string>();
+    for (const film of PRABHAS_SEED_FILMS) {
+      knownMovieNorms.add(normalizeMatchText(film.canonicalTitle));
+      for (const alias of film.aliases) {
+        knownMovieNorms.add(normalizeMatchText(alias));
+      }
+    }
+
+    // 1. Verify each film in the seed list against iTunes album search (skip films without a soundtrack)
+    await runInBatches(PRABHAS_SEED_FILMS, 5, async (film) => {
+      const candidates: ItunesAlbumSearchItem[] = [];
+      for (const term of film.searchTerms) {
+        const res = await searchAlbums(term, 8);
+        candidates.push(...res);
+        const matchInRes = selectBestAlbumForSeedFilm(res, film);
+        if (matchInRes && !isScoreOnlyAlbumTitle(matchInRes.collectionName)) break;
+      }
+      const best = selectBestAlbumForSeedFilm(candidates, film);
+      if (best && !matchedByCollectionId.has(best.collectionId)) {
+        matchedByCollectionId.set(best.collectionId, {
+          collectionId: best.collectionId,
+          movieTitle: film.canonicalTitle,
+          movieYear: film.year,
+          composers: film.composers,
+          artworkUrl: best.artworkUrl100,
+        });
+      }
+    });
+
+    // 2. Automatically pick up newer Prabhas releases by searching for his name on iTunes
+    const [prabhasDirect, prabhasTelugu] = await Promise.all([
+      searchAlbums('Prabhas', 25),
+      searchAlbums('Prabhas Telugu', 25),
+    ]);
+    for (const album of [...prabhasTelugu, ...prabhasDirect]) {
+      if (matchedByCollectionId.has(album.collectionId)) continue;
+      const discovered = isDiscoverablePrabhasTeluguAlbum(album, knownMovieNorms);
+      if (!discovered.accepted) continue;
+      knownMovieNorms.add(normalizeMatchText(discovered.canonicalTitle));
+      matchedByCollectionId.set(album.collectionId, {
+        collectionId: album.collectionId,
+        movieTitle: discovered.canonicalTitle,
+        movieYear: discovered.year,
+        composers: [album.artistName].filter(Boolean),
+        artworkUrl: album.artworkUrl100,
+      });
+    }
+
+    // 3. Look up album tracks via iTunes Album Lookup API (zero YouTube API calls)
+    const catalog = deps.cachedCatalog ?? [];
+    const rawTracks: Track[] = [];
+    const matchedAlbums = Array.from(matchedByCollectionId.values());
+
+    await runInBatches(matchedAlbums, 5, async (filmAlbum) => {
+      const items = await lookupAlbumTracks(filmAlbum.collectionId);
+      const songItems = items.filter(
+        (it) => (!it.wrapperType || it.wrapperType === 'track') && (!it.kind || it.kind === 'song')
+      );
+
+      // Detect bundled instrumental OST score cues inside mixed soundtrack albums (e.g. Kalki 2898 AD):
+      // when >= 4 tracks on the album are credited SOLELY to the film's music composer (no co-singer/lyricist).
+      const soloComposerNorms = new Set(filmAlbum.composers.map((c) => normalizeMatchText(c)).filter(Boolean));
+      const soloComposerCounts = new Map<string, number>();
+      for (const song of songItems) {
+        const rawArt = String(song.artistName || '').trim();
+        if (!rawArt || /[&,]|\bfeat\.?\b/i.test(rawArt)) continue;
+        const normArt = normalizeMatchText(rawArt);
+        const matchesComposer =
+          soloComposerNorms.size === 0 ||
+          Array.from(soloComposerNorms).some(
+            (comp) => normArt === comp || normArt.replace(/\s+/g, '') === comp.replace(/\s+/g, '')
+          );
+        if (matchesComposer) {
+          soloComposerCounts.set(normArt, (soloComposerCounts.get(normArt) ?? 0) + 1);
+        }
+      }
+
+      songItems.forEach((song, idx) => {
+        const cleanSongTitle = `${song.trackName || ''}`.trim();
+        const rawArt = String(song.artistName || '').trim();
+        const normArt = normalizeMatchText(rawArt);
+        const isComposerOnlyScoreCue =
+          Boolean(normArt) &&
+          !/[&,]|\bfeat\.?\b/i.test(rawArt) &&
+          (soloComposerCounts.get(normArt) ?? 0) >= 4;
+
+        const cachedVideo =
+          (cleanSongTitle ? deps.getCachedMatch?.(cleanSongTitle, song.artistName || '') : null) ??
+          catalog.find(
+            (c) =>
+              isPlayableYouTubeTrack(c) &&
+              normalizeMatchText(c.title).includes(normalizeMatchText(cleanSongTitle)) &&
+              (!c.movieTitle ||
+                normalizeMatchText(c.movieTitle) === normalizeMatchText(filmAlbum.movieTitle))
+          ) ??
+          null;
+
+        const normalized = normalizeRebelwoodTrackFromLookup({
+          item: song,
+          movieTitle: filmAlbum.movieTitle,
+          movieYear: filmAlbum.movieYear,
+          fallbackComposers: filmAlbum.composers,
+          albumArtUrl: filmAlbum.artworkUrl,
+          itunesRank: idx + 1,
+          cachedMatch: cachedVideo,
+          isComposerOnlyScoreCue,
+        });
+        if (normalized) {
+          rawTracks.push(normalized);
+        }
+      });
+    });
+
+    const deduped = sortRebelwoodTracks(dedupeRebelwoodTracks(rawTracks), 'latest');
+
+    if (deduped.length > 0) {
+      industryCache.set('rebelwood', {
+        tracks: deduped,
+        fetchedAtMs: nowMs,
+        expiresAtMs: nowMs + REBELWOOD_CACHE_TTL_MS,
+        quotaLimited: false,
+        notice: null,
+      });
+      notifyIndustryCachePersisted();
+      return {
+        tracks: deduped,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    // Refresh failed or returned empty -> serve last cached list if available
+    if (cached && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    return {
+      tracks: [],
+      quotaLimited: false,
+      notice: null,
+      cachedAt: new Date(nowMs).toISOString(),
+    };
+  })().finally(() => {
+    if (inFlightRefresh.get('rebelwood') === task) {
+      inFlightRefresh.delete('rebelwood');
+    }
+  });
+
+  inFlightRefresh.set('rebelwood', task);
+  return task;
+}
+
 async function buildFreshSingleIndustry(
   filter: FilmIndustry,
   deps: IndustryTrendingDeps
@@ -1009,6 +1289,68 @@ export async function fetchIndustryTrendingFeed(
     });
   };
 
+  if (filter === 'rebelwood') {
+    const filterBgm = (list: Track[]) =>
+      deps.includeBgm ? [...list] : list.filter((t) => !t.isBgm);
+
+    const cached = industryCache.get('rebelwood');
+    if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
+      const isFresh = cached.expiresAtMs > nowMs;
+      if (!isFresh) {
+        queueMicrotask(() => {
+          void buildFreshRebelwood({
+            ...deps,
+            nowMs: Date.now(),
+            forceRefresh: true,
+          }).catch(() => {});
+        });
+      }
+      return {
+        tracks: filterBgm(cached.tracks),
+        industry: 'rebelwood',
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        fromCache: true,
+        stale: !isFresh,
+      };
+    }
+
+    try {
+      const fresh = await buildFreshRebelwood(deps);
+      return {
+        tracks: filterBgm(fresh.tracks),
+        industry: 'rebelwood',
+        cachedAt: fresh.cachedAt,
+        quotaLimited: fresh.quotaLimited,
+        notice: fresh.notice,
+        fromCache: false,
+        stale: false,
+      };
+    } catch {
+      if (cached && cached.tracks.length > 0) {
+        return {
+          tracks: filterBgm(cached.tracks),
+          industry: 'rebelwood',
+          cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+          quotaLimited: Boolean(cached.quotaLimited),
+          notice: cached.notice ?? null,
+          fromCache: true,
+          stale: true,
+        };
+      }
+      return {
+        tracks: [],
+        industry: 'rebelwood',
+        cachedAt: new Date(nowMs).toISOString(),
+        quotaLimited: false,
+        notice: null,
+        fromCache: false,
+        stale: false,
+      };
+    }
+  }
+
   if (filter !== 'all') {
     const cached = industryCache.get(filter);
     if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
@@ -1106,31 +1448,42 @@ export async function fetchIndustryTrendingFeed(
 }
 
 /**
- * Pre-warms trending lists for all four industries + combined 'all' mix in the background.
- * Safe to invoke on startup; skips fresh (<6h) hydrated entries unless forceRefresh is true.
+ * Pre-warms trending lists for all four industries + combined 'all' mix + Rebelwood in the background.
+ * Safe to invoke on startup; skips fresh (<6h regional / <24h Rebelwood) hydrated entries unless forceRefresh is true.
  */
 export async function prewarmIndustryTrending(
-  deps: IndustryTrendingDeps = {}
+  deps: IndustryTrendingDeps & { forceRefreshRegionalOnly?: boolean } = {}
 ): Promise<{
   industriesWarmed: IndustryFilter[];
   totalTracks: number;
 }> {
   const nowMs = deps.nowMs ?? Date.now();
-  const force = Boolean(deps.forceRefresh);
-  const needsAny =
-    force ||
+  const forceAll = Boolean(deps.forceRefresh);
+  const forceRegional = Boolean(deps.forceRefresh || deps.forceRefreshRegionalOnly);
+
+  const needsRegional =
+    forceRegional ||
     (['all', ...FOUR_INDUSTRIES] as const).some((ind) => {
       const entry = industryCache.get(ind);
       return !entry || entry.tracks.length === 0 || entry.expiresAtMs <= nowMs;
     });
 
-  if (needsAny) {
-    await buildFreshAllIndustries({ ...deps, forceRefresh: force });
-  }
+  const rebelEntry = industryCache.get('rebelwood');
+  const needsRebelwood =
+    forceAll || !rebelEntry || rebelEntry.tracks.length === 0 || rebelEntry.expiresAtMs <= nowMs;
+
+  await Promise.all([
+    needsRegional
+      ? buildFreshAllIndustries({ ...deps, forceRefresh: forceRegional })
+      : Promise.resolve(null),
+    needsRebelwood
+      ? buildFreshRebelwood({ ...deps, forceRefresh: forceAll }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
 
   const warmed: IndustryFilter[] = [];
   let totalTracks = 0;
-  for (const key of ['all', ...FOUR_INDUSTRIES] as const) {
+  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood'] as const) {
     const entry = industryCache.get(key);
     if (entry && entry.tracks.length > 0) {
       warmed.push(key);
@@ -1141,19 +1494,19 @@ export async function prewarmIndustryTrending(
 }
 
 /**
- * Launches background startup pre-warming immediately without blocking HTTP startup
- * and keeps all 4 industry trending lists refreshed every 6 hours.
+ * Launches background startup pre-warming immediately without blocking HTTP startup,
+ * refreshing the 4 regional industries every 6 hours and Rebelwood every 24 hours.
  */
 export function startTrendingPrewarmScheduler(
   getDeps: () => IndustryTrendingDeps,
   options: { intervalMs?: number } = {}
 ): { stop: () => void; initialPromise: Promise<void> } {
   const intervalMs = options.intervalMs ?? INDUSTRY_CACHE_TTL_MS;
-  const runWarm = async (forceRefresh: boolean) => {
+  const runWarm = async (forceRefreshRegionalOnly: boolean) => {
     try {
       const summary = await prewarmIndustryTrending({
         ...getDeps(),
-        forceRefresh,
+        forceRefreshRegionalOnly,
       });
       console.log(
         `[AURIX] Industry trending pre-warm ready (${summary.industriesWarmed.join(', ') || 'none'}, ${summary.totalTracks} tracks).`
@@ -1170,6 +1523,7 @@ export function startTrendingPrewarmScheduler(
   });
 
   const timer = setInterval(() => {
+    // Forces 4-industry refresh every 6h; Rebelwood naturally refreshes when its 24h TTL expires.
     void runWarm(true);
   }, intervalMs);
   if (typeof timer.unref === 'function') {

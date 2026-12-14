@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ChevronDown,
   ExternalLink,
+  Gauge,
   Heart,
   ListMusic,
   Loader2,
@@ -20,12 +21,14 @@ import {
   SkipBack,
   SkipForward,
   Trash2,
+  UserCheck,
+  UserPlus,
 } from 'lucide-react';
 import { usePlayer } from '../../context/PlayerContext';
 import { useAdaptiveArtworkColor } from '../../hooks/useAdaptiveArtworkColor';
 import { aurixApi } from '../../services/api';
 import { useAurixStore } from '../../store/useAurixStore';
-import type { LyricsDisplayMode, TransliteratedLyricLine } from '../../types/aurix';
+import type { LyricsDisplayMode, PlaybackSpeed, TransliteratedLyricLine } from '../../types/aurix';
 import { formatDuration, getActiveLyricIndex } from '../../utils/audioSync';
 import { formatSleepCountdown } from '../../utils/playerHelpers';
 import { buildYouTubeWatchUrl } from '../../utils/wakeLock';
@@ -65,10 +68,16 @@ export const NowPlayingOverlay: React.FC = () => {
     sleepTimerMode,
     sleepTimerRemainingSeconds,
     openSleepTimer,
+    playbackRate,
+    availablePlaybackRates,
+    setPlaybackRate,
   } = usePlayer();
   const {
     favourites,
     toggleFavourite,
+    follows,
+    toggleFollowArtist,
+    openArtist,
     playlists,
     updatePlaylist,
     pushToast,
@@ -86,6 +95,7 @@ export const NowPlayingOverlay: React.FC = () => {
   const [translitNotice, setTranslitNotice] = useState<string | null>(null);
   const [translitCache, setTranslitCache] = useState<Record<string, TransliteratedLyricLine[]>>({});
   const [showPlaylistPicker, setShowPlaylistPicker] = useState(false);
+  const [showSpeedPicker, setShowSpeedPicker] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const lyricsContainerRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -174,8 +184,30 @@ export const NowPlayingOverlay: React.FC = () => {
   if (!currentTrack) return null;
 
   const isLiked = favourites.includes(currentTrack.id);
+  const isFollowingArtist = follows.includes(currentTrack.artistId);
   const youtubeWatchUrl = buildYouTubeWatchUrl(currentTrack.youtubeVideoId, currentTime);
   const activeTranslitLines = translitCache[currentTrack.id] ?? null;
+
+  const handleOpenArtistPage = () => {
+    const slug =
+      currentTrack.artistName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '') || currentTrack.artistId;
+    openArtist(currentTrack.artistId, {
+      id: currentTrack.artistId,
+      name: currentTrack.artistName,
+      slug,
+      avatarUrl: currentTrack.coverUrl,
+      bio: `${currentTrack.artistName} on AURIX.`,
+      verified: true,
+      region: currentTrack.region || 'Global',
+      genres: currentTrack.genre ? [currentTrack.genre] : ['Music'],
+      followerCount: 0,
+      monthlyListeners: 0,
+    });
+    closeNowPlaying();
+  };
 
   const handleShare = () => {
     openShareSong(currentTrack);
@@ -312,10 +344,42 @@ export const NowPlayingOverlay: React.FC = () => {
                   <h2 className="text-2xl font-semibold text-[#F5F5F5] truncate">
                     {currentTrack.title}
                   </h2>
-                  <p className="text-sm text-[#B8B8B8] mt-0.5 truncate">
-                    {currentTrack.artistName}
-                    {currentTrack.albumTitle ? ` · ${currentTrack.albumTitle}` : ''}
-                  </p>
+                  <div className="mt-1 flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleOpenArtistPage}
+                      data-testid="now-playing-artist-link"
+                      className="text-sm text-[#D4D4DC] hover:text-white hover:underline truncate max-w-full text-left"
+                    >
+                      {currentTrack.artistName}
+                      {currentTrack.albumTitle ? ` · ${currentTrack.albumTitle}` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void toggleFollowArtist(currentTrack.artistId, {
+                          artistName: currentTrack.artistName,
+                          avatarUrl: currentTrack.coverUrl,
+                          region: currentTrack.region,
+                          genres: currentTrack.genre ? [currentTrack.genre] : [],
+                        })
+                      }
+                      data-testid="now-playing-follow-btn"
+                      aria-label={isFollowingArtist ? `Unfollow ${currentTrack.artistName}` : `Follow ${currentTrack.artistName}`}
+                      className={`glass-tap inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors shrink-0 ${
+                        isFollowingArtist
+                          ? 'bg-white/15 border-white/30 text-white'
+                          : 'bg-white/[0.06] border-white/15 text-[#C8C8D2] hover:text-white'
+                      }`}
+                    >
+                      {isFollowingArtist ? (
+                        <UserCheck className="w-3 h-3 text-[#FFB347]" />
+                      ) : (
+                        <UserPlus className="w-3 h-3" />
+                      )}
+                      <span>{isFollowingArtist ? 'Following' : 'Follow'}</span>
+                    </button>
+                  </div>
                   {error && (
                     <p role="alert" className="text-xs text-red-300 mt-1.5">
                       {error}
@@ -458,24 +522,76 @@ export const NowPlayingOverlay: React.FC = () => {
                 </button>
               </div>
 
-              {/* Liquid Glass Volume & Playlist Add */}
-              <div className="mt-5 flex items-center gap-3">
+              {/* Liquid Glass Volume, Playback Speed & Playlist Add */}
+              <div className="mt-5 flex items-center gap-2">
                 <LiquidVolumeSlider
                   volume={volume}
                   isMuted={isMuted}
                   onChange={setVolume}
                   onToggleMute={toggleMute}
                   size="md"
-                  className="flex-1"
+                  className="flex-1 min-w-0"
                 />
                 <button
                   type="button"
+                  onClick={() => setShowSpeedPicker((s) => !s)}
+                  aria-label="Playback speed"
+                  data-testid="playback-speed-btn"
+                  className={`glass-tap min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-mono-tabular whitespace-nowrap shrink-0 transition-colors ${
+                    playbackRate !== 1
+                      ? 'bg-[#FFB347]/20 border border-[#FFB347]/45 text-[#FFB347] font-semibold'
+                      : 'liquid-glass-pill text-[#E5E5E5] hover:text-white'
+                  }`}
+                >
+                  <Gauge className="w-3.5 h-3.5" />
+                  <span data-testid="playback-speed-badge">{playbackRate}x</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowPlaylistPicker((p) => !p)}
-                  className="glass-tap min-h-[44px] px-4 py-2 rounded-full liquid-glass-pill text-xs text-[#E5E5E5] hover:text-white whitespace-nowrap"
+                  className="glass-tap min-h-[44px] px-3.5 py-2 rounded-full liquid-glass-pill text-xs text-[#E5E5E5] hover:text-white whitespace-nowrap shrink-0"
                 >
                   Add to Playlist
                 </button>
               </div>
+
+              <AnimatePresence>
+                {showSpeedPicker && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.16 }}
+                    data-testid="playback-speed-menu"
+                    className="mt-3 p-2.5 rounded-2xl liquid-glass-elevated flex items-center justify-between gap-2"
+                  >
+                    <span className="text-[11px] font-medium text-[#B8B8C4] pl-1">Speed</span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {(availablePlaybackRates as PlaybackSpeed[]).map((rate) => {
+                        const active = playbackRate === rate;
+                        return (
+                          <button
+                            key={rate}
+                            type="button"
+                            data-testid={`speed-option-${rate}`}
+                            onClick={() => {
+                              setPlaybackRate(rate);
+                              setShowSpeedPicker(false);
+                            }}
+                            className={`min-h-[36px] px-3 rounded-full text-xs font-mono-tabular font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#F5F5F7] text-[#08080A]'
+                                : 'bg-white/[0.08] text-[#E5E5EC] hover:bg-white/[0.16]'
+                            }`}
+                          >
+                            {rate}x
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {/* Open in YouTube (uses safe anchor tag, never window.open) */}
               {youtubeWatchUrl && (

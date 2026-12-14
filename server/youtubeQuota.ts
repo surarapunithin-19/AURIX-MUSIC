@@ -145,7 +145,11 @@ export class YouTubeApiKeyPool {
   }
 }
 
-export type YouTubeEndpointType = 'search.list' | 'videos.list' | 'playlistItems.list';
+export type YouTubeEndpointType =
+  | 'search.list'
+  | 'videos.list'
+  | 'playlistItems.list'
+  | 'playlists.list';
 
 export interface PersistedYouTubeQuotaState {
   dateKey: string;
@@ -320,7 +324,7 @@ export class YouTubeQuotaManager {
     const defaultCost =
       endpoint === 'search.list'
         ? SEARCH_LIST_COST
-        : endpoint === 'playlistItems.list'
+        : endpoint === 'playlistItems.list' || endpoint === 'playlists.list'
           ? PLAYLIST_ITEMS_LIST_COST
           : VIDEOS_LIST_COST;
     const units = Math.max(0, Math.round(customUnits ?? defaultCost));
@@ -328,7 +332,7 @@ export class YouTubeQuotaManager {
     this.state.unitsUsed += units;
     if (endpoint === 'search.list') {
       this.state.searchCalls += 1;
-    } else if (endpoint === 'playlistItems.list') {
+    } else if (endpoint === 'playlistItems.list' || endpoint === 'playlists.list') {
       this.state.playlistCalls += 1;
     } else {
       this.state.videosCalls += 1;

@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Award,
   Check,
   Search,
   Settings,
+  Sparkles,
   UserMinus,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import { aurixApi } from '../services/api';
+import { aurixApi, type FriendSummary } from '../services/api';
 import { useAurixStore } from '../store/useAurixStore';
 import { UserAvatar } from '../components/common/UserAvatar';
+import { FriendBadgesModal, FriendBlendModal } from '../components/friends/FriendBlendModal';
 import { FriendsActivitySection } from '../components/home/FriendsActivitySection';
 
 const FRIENDS_HINT_KEY = 'aurix_friends_hint_dismissed_v1';
@@ -43,6 +46,8 @@ export const FriendsPage: React.FC = () => {
   >([]);
   const [sentIds, setSentIds] = useState<string[]>([]);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [blendFriend, setBlendFriend] = useState<FriendSummary | null>(null);
+  const [badgesFriend, setBadgesFriend] = useState<FriendSummary | null>(null);
   const [showHint, setShowHint] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     try {
@@ -317,7 +322,7 @@ export const FriendsPage: React.FC = () => {
             {friends.map((f) => (
               <div
                 key={f.id}
-                className="flex items-center justify-between gap-3 p-2.5 sm:p-3"
+                className="flex flex-wrap items-center justify-between gap-3 p-2.5 sm:p-3"
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <UserAvatar
@@ -334,20 +339,44 @@ export const FriendsPage: React.FC = () => {
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={removingId === f.id}
-                  onClick={() => void handleRemoveFriend(f.id)}
-                  className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#C8C8D2] hover:text-rose-300 shrink-0"
-                >
-                  <UserMinus className="w-3.5 h-3.5" />
-                  <span>{removingId === f.id ? 'Removing…' : 'Remove'}</span>
-                </button>
+                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <button
+                    type="button"
+                    data-testid={`make-blend-${f.id}`}
+                    onClick={() => setBlendFriend(f)}
+                    className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Make a Blend</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`view-badges-${f.id}`}
+                    onClick={() => setBadgesFriend(f)}
+                    aria-label={`View ${f.displayName}'s badges`}
+                    className="glass-tap min-h-[40px] inline-flex items-center gap-1 px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#E5E5EC] hover:text-white"
+                  >
+                    <Award className="w-3.5 h-3.5 text-[#FFB347]" />
+                    <span>Badges</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={removingId === f.id}
+                    onClick={() => void handleRemoveFriend(f.id)}
+                    className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-glass-pill text-xs text-[#C8C8D2] hover:text-rose-300"
+                  >
+                    <UserMinus className="w-3.5 h-3.5" />
+                    <span>{removingId === f.id ? 'Removing…' : 'Remove'}</span>
+                  </button>
+                </div>
               </div>
             ))}
           </div>
         )}
       </section>
+
+      <FriendBlendModal friend={blendFriend} onClose={() => setBlendFriend(null)} />
+      <FriendBadgesModal friend={badgesFriend} onClose={() => setBadgesFriend(null)} />
     </div>
   );
 };

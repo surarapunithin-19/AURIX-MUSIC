@@ -1175,33 +1175,55 @@ export const ConsoleApp: React.FC<{
                 </div>
               </div>
 
-              {/* Force refresh regional trending */}
-              <div className="pt-3 border-t border-white/10 space-y-2">
-                <p className="text-xs text-white/70">Force refresh trending lists</p>
+              {/* Force refresh regional & Rebelwood trending */}
+              <div className="pt-3 border-t border-white/10 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-white/70">Force refresh trending lists</p>
+                  <button
+                    type="button"
+                    disabled={quotaBusy !== null}
+                    onClick={async () => {
+                      setQuotaBusy('refresh-all-trending');
+                      try {
+                        const res = await adminApi.refreshTrending('all', { refreshAll: true });
+                        showNotice(
+                          `Refreshed all trending (${res.industries?.join(', ') || res.industry} · ${res.count} tracks)`
+                        );
+                      } catch (err) {
+                        showNotice(err instanceof Error ? err.message : 'Refresh failed', 'err');
+                      } finally {
+                        setQuotaBusy(null);
+                      }
+                    }}
+                    className="min-h-[38px] px-4 rounded-full bg-white text-black text-xs font-semibold hover:bg-white/90 disabled:opacity-45"
+                  >
+                    {quotaBusy === 'refresh-all-trending' ? 'Refreshing all…' : 'Refresh all trending'}
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-2">
-                  {(['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood'] as const).map(
-                    (ind) => (
-                      <button
-                        key={ind}
-                        type="button"
-                        disabled={quotaBusy !== null}
-                        onClick={async () => {
-                          setQuotaBusy(`refresh-${ind}`);
-                          try {
-                            const res = await adminApi.refreshTrending(ind);
-                            showNotice(`Refreshed ${res.industry} (${res.count} tracks)`);
-                          } catch (err) {
-                            showNotice(err instanceof Error ? err.message : 'Refresh failed', 'err');
-                          } finally {
-                            setQuotaBusy(null);
-                          }
-                        }}
-                        className="min-h-[40px] px-3.5 rounded-full admin-glass-pill text-xs font-medium capitalize text-white hover:bg-white/15 disabled:opacity-45"
-                      >
-                        {quotaBusy === `refresh-${ind}` ? 'Refreshing…' : ind}
-                      </button>
-                    )
-                  )}
+                  {(
+                    ['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood', 'rebelwood'] as const
+                  ).map((ind) => (
+                    <button
+                      key={ind}
+                      type="button"
+                      disabled={quotaBusy !== null}
+                      onClick={async () => {
+                        setQuotaBusy(`refresh-${ind}`);
+                        try {
+                          const res = await adminApi.refreshTrending(ind);
+                          showNotice(`Refreshed ${res.industry} (${res.count} tracks)`);
+                        } catch (err) {
+                          showNotice(err instanceof Error ? err.message : 'Refresh failed', 'err');
+                        } finally {
+                          setQuotaBusy(null);
+                        }
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-full admin-glass-pill text-xs font-medium capitalize text-white hover:bg-white/15 disabled:opacity-45"
+                    >
+                      {quotaBusy === `refresh-${ind}` ? 'Refreshing…' : ind}
+                    </button>
+                  ))}
                 </div>
               </div>
             </section>

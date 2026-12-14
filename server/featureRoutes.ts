@@ -2,9 +2,21 @@ import crypto from 'crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { computeListeningStats, type StatsTimeframe } from '../src/utils/listeningStats.ts';
-import type { Track, UserProfile } from '../src/types/aurix.ts';
+import { evaluateAchievementsForUser } from '../src/utils/achievements.ts';
+import { isPlayableYouTubeTrack } from '../src/utils/audioSync.ts';
+import type { ImportedPlaylistTrackItem, Track } from '../src/types/aurix.ts';
 import type { AuthManager, AuthedRequest } from './authRoutes.ts';
 import { ensureFreshSignedAvatarUrl } from './avatarService.ts';
+import {
+  computeFriendBlend,
+  formatFriendBlendForViewer,
+  getRemainingDailyImports,
+  MAX_DAILY_PLAYLIST_IMPORTS,
+  MAX_PLAYLIST_IMPORT_TRACKS,
+  matchImportedPlaylistItems,
+  normalizeFriendPairKey,
+  parseYouTubePlaylistUrl,
+} from './blendAndImport.ts';
 import { fetchIndustryTrendingFeed } from './industryTrending.ts';
 import { broadcastFriendsActivityUpdate, broadcastPlaylistSync } from './jamSocket.ts';
 import { lookupTrackLyrics } from './lyrics.ts';
@@ -22,11 +34,13 @@ import {
   canManagePlaylistMetadata,
   canViewPlaylist,
   generatePlaylistInviteCode,
+  getUtcDateKey,
   pickSongOfTheDay,
   validateFeedbackPayload,
 } from './socialAndCollab.ts';
 import { aurixDb } from './store.ts';
 import { transliterateTrackLyrics } from './transliteration.ts';
+import { fetchYouTubePlaylistImportItems } from './youtube.ts';
 
 export interface FeatureRoutesDeps {
   auth: AuthManager;
@@ -622,5 +636,505 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     };
     aurixDb.saveUserFeedback(entry);
     return res.status(201).json({ ok: true, feedback: entry });
+  });
+
+  // ------------------------------------------------------------------
+  // 8. FRIEND BLEND & BADGES (ACCEPTED FRIENDS ONLY, PRIVACY-SAFE)
+  // ------------------------------------------------------------------
+  app.get('/api/friends/:friendId/blend', requireAuth, rateLimit(30, 60_000), async (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const friendId = String(req.params.friendId || '').trim();
+    if (!friendId || friendId === uid) {
+      return res.status(400).json({ error: 'Choose a friend to blend with.' });
+    }
+    const friendUser = aurixDb.state.users.find((u) => u.id === friendId && !u.isSuspended);
+    if (!friendUser) {
+      return res.status(404).json({ error: 'Friend account not found.' });
+    }
+    if (!areAcceptedFriends(aurixDb.state.friendships, uid, friendId)) {
+      return res.status(403).json({ error: 'You can only make a Blend with an accepted friend.' });
+    }
+
+    await ensureFreshSignedAvatarUrl(friendUser);
+    const sanitizedFriend = aurixDb.sanitizeUser(friendUser);
+    const sanitizedViewer = aurixDb.sanitizeUser(req.user!);
+    const todayKey = getUtcDateKey();
+    const { pairKey, userA, userB } = normalizeFriendPairKey(uid, friendId);
+
+    let blendRecord = aurixDb.getFriendBlendRecord(pairKey);
+    if (!blendRecord || blendRecord.dateKey !== todayKey || blendRecord.tracksSnapshot.length === 0) {
+      const computed = computeFriendBlend({
+        viewer: sanitizedViewer,
+        friend: sanitizedFriend,
+        history: aurixDb.state.listeningHistory,
+        viewerFavourites: aurixDb.state.favourites[uid] ?? [],
+        friendFavourites: aurixDb.state.favourites[friendId] ?? [],
+        catalogTracks: aurixDb.state.tracks,
+      });
+      blendRecord = {
+        pairKey,
+        userA,
+        userB,
+        dateKey: computed.dateKey,
+        matchPercent: computed.matchPercent,
+        sharedArtists: computed.sharedArtists,
+        trackIds: computed.tracks.map((t) => t.id),
+        tracksSnapshot: computed.tracks,
+        updatedAt: computed.updatedAt,
+      };
+      aurixDb.ensureTracksCached(computed.tracks);
+      aurixDb.saveFriendBlendRecord(blendRecord);
+    } else {
+      aurixDb.ensureTracksCached(blendRecord.tracksSnapshot);
+    }
+
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.json({
+      blend: formatFriendBlendForViewer({
+        blend: {
+          pairKey: blendRecord.pairKey,
+          dateKey: blendRecord.dateKey,
+          matchPercent: blendRecord.matchPercent,
+          sharedArtists: blendRecord.sharedArtists,
+          tracks: blendRecord.tracksSnapshot,
+          updatedAt: blendRecord.updatedAt,
+        },
+        friend: sanitizedFriend,
+      }),
+    });
+  });
+
+  app.post('/api/friends/:friendId/blend/save', requireAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const friendId = String(req.params.friendId || '').trim();
+    if (!friendId || friendId === uid) {
+      return res.status(400).json({ error: 'Invalid friend ID.' });
+    }
+    const friendUser = aurixDb.state.users.find((u) => u.id === friendId && !u.isSuspended);
+    if (!friendUser) {
+      return res.status(404).json({ error: 'Friend account not found.' });
+    }
+    if (!areAcceptedFriends(aurixDb.state.friendships, uid, friendId)) {
+      return res.status(403).json({ error: 'You can only save a Blend for an accepted friend.' });
+    }
+
+    const bodySchema = z.object({
+      title: z.string().trim().min(1).max(80).optional(),
+      isPublic: z.boolean().optional(),
+    });
+    const parsedBody = bodySchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      return res.status(400).json({ error: 'Invalid playlist title.' });
+    }
+
+    const sanitizedFriend = aurixDb.sanitizeUser(friendUser);
+    const sanitizedViewer = aurixDb.sanitizeUser(req.user!);
+    const todayKey = getUtcDateKey();
+    const { pairKey, userA, userB } = normalizeFriendPairKey(uid, friendId);
+
+    let blendRecord = aurixDb.getFriendBlendRecord(pairKey);
+    if (!blendRecord || blendRecord.dateKey !== todayKey || blendRecord.tracksSnapshot.length === 0) {
+      const computed = computeFriendBlend({
+        viewer: sanitizedViewer,
+        friend: sanitizedFriend,
+        history: aurixDb.state.listeningHistory,
+        viewerFavourites: aurixDb.state.favourites[uid] ?? [],
+        friendFavourites: aurixDb.state.favourites[friendId] ?? [],
+        catalogTracks: aurixDb.state.tracks,
+      });
+      blendRecord = {
+        pairKey,
+        userA,
+        userB,
+        dateKey: computed.dateKey,
+        matchPercent: computed.matchPercent,
+        sharedArtists: computed.sharedArtists,
+        trackIds: computed.tracks.map((t) => t.id),
+        tracksSnapshot: computed.tracks,
+        updatedAt: computed.updatedAt,
+      };
+      aurixDb.saveFriendBlendRecord(blendRecord);
+    }
+
+    const activeBlend = blendRecord;
+    const playable = activeBlend.tracksSnapshot.filter((t) => isPlayableYouTubeTrack(t));
+    aurixDb.ensureTracksCached(playable);
+    const trackIds = playable.map((t) => t.id);
+    const now = new Date().toISOString();
+    const sharedText =
+      activeBlend.sharedArtists.length > 0
+        ? ` Top shared: ${activeBlend.sharedArtists.join(', ')}.`
+        : '';
+
+    const playlist = {
+      id: `pl-${crypto.randomUUID().slice(0, 8)}`,
+      ownerId: uid,
+      ownerName: req.user!.displayName,
+      title:
+        parsedBody.data.title ||
+        `${req.user!.displayName} × ${friendUser.displayName} Blend`,
+      description: `${activeBlend.matchPercent}% taste match.${sharedText}`,
+      coverUrl: playable[0]?.coverUrl || '',
+      isPublic: parsedBody.data.isPublic ?? false,
+      isCollaborative: false,
+      likeCount: 0,
+      trackIds,
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    aurixDb.state.playlists.unshift(playlist);
+    invalidateHomeFeedForUser(uid);
+    aurixDb.save();
+    return res.status(201).json({ playlist });
+  });
+
+  app.get('/api/friends/:friendId/badges', requireAuth, rateLimit(45, 60_000), (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const friendId = String(req.params.friendId || '').trim();
+    if (!friendId) return res.status(400).json({ error: 'Invalid friend ID.' });
+    const friendUser = aurixDb.state.users.find((u) => u.id === friendId && !u.isSuspended);
+    if (!friendUser) {
+      return res.status(404).json({ error: 'Friend account not found.' });
+    }
+    if (!areAcceptedFriends(aurixDb.state.friendships, uid, friendId)) {
+      return res.status(403).json({ error: 'Badges are only visible to accepted friends.' });
+    }
+    if (friendUser.preferences?.hideBadgesFromFriends) {
+      return res.json({
+        hidden: true,
+        streakDays: 0,
+        unlockedCount: 0,
+        badges: [],
+      });
+    }
+
+    const acceptedFriendsCount = aurixDb.state.users.filter((u) =>
+      areAcceptedFriends(aurixDb.state.friendships, friendId, u.id)
+    ).length;
+    const hasJam = aurixDb.state.jamRooms.some(
+      (r) => r.hostId === friendId || r.participants.some((p) => p.userId === friendId)
+    );
+    const { summary } = evaluateAchievementsForUser({
+      userId: friendId,
+      history: aurixDb.state.listeningHistory,
+      catalogTracks: aurixDb.state.tracks,
+      acceptedFriendsCount,
+      hasJoinedOrHostedJam: hasJam,
+      existingRecord: aurixDb.getUserAchievementsRecord(friendId),
+    });
+
+    return res.json({
+      hidden: false,
+      streakDays: summary.streakDays,
+      unlockedCount: summary.unlockedCount,
+      badges: summary.badges,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // 9. IMPORT YOUTUBE / YT MUSIC PLAYLIST FROM LINK (0 search.list)
+  // ------------------------------------------------------------------
+  const importPreviewCache = new Map<
+    string,
+    {
+      fetchedAtMs: number;
+      playlistId: string;
+      playlistTitle: string;
+      items: ImportedPlaylistTrackItem[];
+      tracks: Track[];
+    }
+  >();
+
+  app.post('/api/playlists/import/preview', requireAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const schema = z.object({
+      url: z.string().trim().min(5).max(500),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Paste a valid YouTube or YouTube Music playlist link.' });
+    }
+
+    const parsedLink = parseYouTubePlaylistUrl(parsed.data.url);
+    if (parsedLink.ok === false) {
+      return res.status(400).json({ error: parsedLink.error });
+    }
+
+    const dateKey = getUtcDateKey();
+    const usageRecords = aurixDb.getImportUsageRecords();
+    const cacheKey = `${uid}::${parsedLink.playlistId}`;
+    const cachedPreview = importPreviewCache.get(cacheKey);
+    if (cachedPreview && Date.now() - cachedPreview.fetchedAtMs < 20 * 60 * 1000) {
+      const usage = getRemainingDailyImports({ usageRecords, userId: uid, dateKey });
+      return res.json({
+        preview: {
+          playlistId: cachedPreview.playlistId,
+          title: cachedPreview.playlistTitle,
+          sourceUrl: parsedLink.normalizedUrl,
+          totalItemsFound: cachedPreview.items.length,
+          playableCount: cachedPreview.tracks.length,
+          tracks: cachedPreview.tracks,
+          items: cachedPreview.items,
+          remainingDailyImports: usage.remaining,
+          dailyLimit: MAX_DAILY_PLAYLIST_IMPORTS,
+          cached: true,
+        },
+      });
+    }
+
+    const usageBefore = getRemainingDailyImports({ usageRecords, userId: uid, dateKey });
+    if (!usageBefore.allowed) {
+      return res.status(429).json({
+        error: `Daily limit reached (${MAX_DAILY_PLAYLIST_IMPORTS} playlist imports per day). Try again tomorrow.`,
+        remainingToday: 0,
+        dailyLimit: MAX_DAILY_PLAYLIST_IMPORTS,
+      });
+    }
+
+    const fetched = await fetchYouTubePlaylistImportItems(parsedLink.playlistId, {
+      maxItems: MAX_PLAYLIST_IMPORT_TRACKS,
+    });
+    if (fetched.ok === false) {
+      const status =
+        fetched.errorReason === 'private_or_unavailable'
+          ? 403
+          : fetched.errorReason === 'empty'
+            ? 400
+            : fetched.errorReason === 'quota_limited'
+              ? 429
+              : 502;
+      return res.status(status).json({ error: fetched.message });
+    }
+
+    const matched = matchImportedPlaylistItems({
+      items: fetched.items,
+      catalogTracks: aurixDb.state.tracks,
+      getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+    });
+
+    if (matched.items.length === 0) {
+      return res.status(400).json({
+        error: 'This playlist has no playable songs to import.',
+      });
+    }
+
+    // Cache playable resolved tracks so replay/import is zero-cost
+    if (matched.tracks.length > 0) {
+      aurixDb.ensureTracksCached(matched.tracks);
+      for (const t of matched.tracks) {
+        aurixDb.saveCachedVideoMatch(t.title, t.artistName, t);
+      }
+    }
+
+    aurixDb.incrementImportUsage(uid, dateKey);
+    const usageAfter = getRemainingDailyImports({
+      usageRecords: aurixDb.getImportUsageRecords(),
+      userId: uid,
+      dateKey,
+    });
+
+    importPreviewCache.set(cacheKey, {
+      fetchedAtMs: Date.now(),
+      playlistId: parsedLink.playlistId,
+      playlistTitle: fetched.playlistTitle,
+      items: matched.items,
+      tracks: matched.tracks,
+    });
+
+    return res.json({
+      preview: {
+        playlistId: parsedLink.playlistId,
+        title: fetched.playlistTitle,
+        sourceUrl: parsedLink.normalizedUrl,
+        totalItemsFound: matched.items.length,
+        playableCount: matched.tracks.length,
+        tracks: matched.tracks,
+        items: matched.items,
+        remainingDailyImports: usageAfter.remaining,
+        dailyLimit: MAX_DAILY_PLAYLIST_IMPORTS,
+        cached: false,
+      },
+    });
+  });
+
+  const importedTrackSchema = z
+    .object({
+      id: z.string().min(1).max(120),
+      title: z.string().min(1).max(200),
+      artistName: z.string().min(1).max(160),
+      albumTitle: z.string().max(200).optional(),
+      albumId: z.string().max(120).optional(),
+      artistId: z.string().max(120).optional(),
+      youtubeVideoId: z.string().max(32).optional(),
+      audioUrl: z.string().max(500).optional(),
+      coverUrl: z.string().max(600).optional(),
+      durationSeconds: z.number().finite().min(0).max(14400).optional(),
+    })
+    .passthrough();
+
+  app.post('/api/playlists/import/commit', requireAuth, rateLimit(20, 60_000), (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const schema = z.object({
+      title: z.string().trim().min(1).max(80),
+      description: z.string().trim().max(280).optional(),
+      isPublic: z.boolean().optional(),
+      tracks: z.array(importedTrackSchema).min(1).max(MAX_PLAYLIST_IMPORT_TRACKS),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Provide a playlist title and at least 1 song (max 100 songs).',
+      });
+    }
+
+    const validTracks: Track[] = [];
+    const seenIds = new Set<string>();
+    for (const rawTrack of parsed.data.tracks) {
+      const candidate = rawTrack as unknown as Track;
+      if (!isPlayableYouTubeTrack(candidate)) continue;
+      if (seenIds.has(candidate.id)) continue;
+      seenIds.add(candidate.id);
+      validTracks.push(candidate);
+      if (validTracks.length >= MAX_PLAYLIST_IMPORT_TRACKS) break;
+    }
+
+    if (validTracks.length === 0) {
+      return res.status(400).json({ error: 'No playable songs remain to import.' });
+    }
+
+    aurixDb.ensureTracksCached(validTracks);
+    const now = new Date().toISOString();
+    const playlist = {
+      id: `pl-${crypto.randomUUID().slice(0, 8)}`,
+      ownerId: uid,
+      ownerName: req.user!.displayName,
+      title: parsed.data.title,
+      description: parsed.data.description || 'Imported from YouTube playlist link.',
+      coverUrl: validTracks[0]?.coverUrl || '',
+      isPublic: parsed.data.isPublic ?? req.user!.preferences.publicPlaylistsDefault,
+      isCollaborative: false,
+      likeCount: 0,
+      trackIds: validTracks.map((t) => t.id),
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    aurixDb.state.playlists.unshift(playlist);
+    invalidateHomeFeedForUser(uid);
+    aurixDb.save();
+    return res.status(201).json({
+      playlist,
+      importedCount: validTracks.length,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // 10. PERSISTENT USER QUEUE
+  // ------------------------------------------------------------------
+  app.get('/api/queue', requireAuth, rateLimit(60, 60_000), async (req: AuthedRequest, res) => {
+    const saved = await aurixDb.getUserQueue(req.user!.id);
+    const filtered = (saved.queueTracks ?? []).filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100);
+    if (filtered.length > 0) {
+      aurixDb.ensureTracksCached(filtered);
+    }
+    const currentIndex =
+      filtered.length === 0 ? -1 : Math.max(0, Math.min(saved.currentIndex, filtered.length - 1));
+    return res.json({
+      queue: filtered,
+      currentIndex,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  app.put('/api/queue', requireAuth, rateLimit(90, 60_000), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      queue: z.array(importedTrackSchema).max(100),
+      currentIndex: z.number().int().min(-1).max(100),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid queue payload (max 100 tracks).' });
+    }
+    const queueTracks = (parsed.data.queue as unknown as Track[]).filter((t) =>
+      isPlayableYouTubeTrack(t)
+    );
+    if (queueTracks.length > 0) {
+      aurixDb.ensureTracksCached(queueTracks);
+    }
+    const saved = aurixDb.saveUserQueue(req.user!.id, queueTracks, parsed.data.currentIndex);
+    return res.json({
+      queue: saved.queueTracks,
+      currentIndex: saved.currentIndex,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // 11. ACHIEVEMENTS & STREAKS (TIMEZONE-AWARE)
+  // ------------------------------------------------------------------
+  function buildAndPersistAchievements(
+    userId: string,
+    opts?: { timeZone?: string; tzOffsetMinutes?: number }
+  ) {
+    const state = aurixDb.state;
+    const acceptedFriendsCount = state.users.filter((u) =>
+      areAcceptedFriends(state.friendships, userId, u.id)
+    ).length;
+    const existingRecord = aurixDb.getUserAchievementsRecord(userId);
+    const hasJoinedOrHostedJam =
+      Boolean(existingRecord?.firstJamAt) ||
+      state.jamRooms.some(
+        (r) => r.hostId === userId || r.participants.some((p) => p.userId === userId)
+      );
+
+    const evaluated = evaluateAchievementsForUser({
+      userId,
+      history: state.listeningHistory,
+      catalogTracks: state.tracks,
+      acceptedFriendsCount,
+      hasJoinedOrHostedJam,
+      existingRecord,
+      timeZone: opts?.timeZone,
+      tzOffsetMinutes: opts?.tzOffsetMinutes,
+    });
+
+    const prevKeys = JSON.stringify(existingRecord?.unlockedBadges ?? {});
+    const nextKeys = JSON.stringify(evaluated.nextRecord.unlockedBadges);
+    if (
+      !existingRecord ||
+      prevKeys !== nextKeys ||
+      existingRecord.firstJamAt !== evaluated.nextRecord.firstJamAt
+    ) {
+      aurixDb.saveUserAchievementsRecord(evaluated.nextRecord);
+    }
+    return evaluated;
+  }
+
+  app.get('/api/achievements', requireAuth, rateLimit(60, 60_000), (req: AuthedRequest, res) => {
+    const timeZone = typeof req.query.timeZone === 'string' ? req.query.timeZone.trim().slice(0, 64) : undefined;
+    const tzRaw = req.query.tzOffsetMinutes !== undefined ? Number(req.query.tzOffsetMinutes) : undefined;
+    const tzOffsetMinutes =
+      typeof tzRaw === 'number' && Number.isFinite(tzRaw) ? Math.max(-840, Math.min(840, Math.trunc(tzRaw))) : undefined;
+    const { summary, newlyUnlocked } = buildAndPersistAchievements(req.user!.id, {
+      timeZone,
+      tzOffsetMinutes,
+    });
+    return res.json({ summary, newlyUnlocked });
+  });
+
+  app.post('/api/achievements/sync', requireAuth, rateLimit(60, 60_000), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      timeZone: z.string().trim().max(64).optional(),
+      tzOffsetMinutes: z.number().int().min(-840).max(840).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid timezone payload.' });
+    }
+    const { summary, newlyUnlocked } = buildAndPersistAchievements(req.user!.id, parsed.data);
+    return res.json({ summary, newlyUnlocked });
   });
 }

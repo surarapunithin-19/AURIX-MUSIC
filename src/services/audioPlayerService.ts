@@ -1,4 +1,4 @@
-import type { Track } from '../types/aurix';
+import type { PlaybackSpeed, Track } from '../types/aurix';
 import { isFullLengthAudioTrack } from '../utils/audioSync';
 import { loadYouTubeIframeApi, type YouTubePlayerInstance } from './youtubeIframeLoader';
 
@@ -11,12 +11,29 @@ export interface AudioEngineSnapshot {
   duration: number;
   volume: number;
   isMuted: boolean;
+  playbackRate: PlaybackSpeed;
+  availablePlaybackRates: PlaybackSpeed[];
   error: string | null;
 }
 
 type Listener = (snapshot: AudioEngineSnapshot) => void;
 
 const POSITION_STORAGE_KEY = 'aurix_playback_position_v1';
+const PLAYBACK_RATE_STORAGE_KEY = 'aurix_playback_rate_v1';
+export const SUPPORTED_PLAYBACK_RATES: PlaybackSpeed[] = [0.75, 1, 1.25, 1.5];
+
+function loadSavedPlaybackRate(): PlaybackSpeed {
+  if (typeof window === 'undefined') return 1;
+  try {
+    const raw = Number(window.localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY));
+    if (SUPPORTED_PLAYBACK_RATES.includes(raw as PlaybackSpeed)) {
+      return raw as PlaybackSpeed;
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return 1;
+}
 
 /**
  * Central singleton AudioPlayerService.
@@ -56,6 +73,8 @@ class AudioPlayerService {
     duration: 0,
     volume: 0.85,
     isMuted: false,
+    playbackRate: loadSavedPlaybackRate(),
+    availablePlaybackRates: [...SUPPORTED_PLAYBACK_RATES],
     error: null,
   };
 
@@ -64,6 +83,7 @@ class AudioPlayerService {
     this.audio.preload = 'auto';
     this.audio.crossOrigin = 'anonymous';
     this.audio.volume = this.state.volume * this.sleepFadeFactor;
+    this.audio.playbackRate = this.state.playbackRate;
 
     this.audio.addEventListener('loadstart', () => {
       if (this.ytActive) return;
@@ -72,18 +92,21 @@ class AudioPlayerService {
 
     this.audio.addEventListener('canplay', () => {
       if (this.ytActive) return;
+      this.audio.playbackRate = this.state.playbackRate;
       const duration = Number.isFinite(this.audio.duration)
         ? this.audio.duration
         : this.state.currentTrack?.durationSeconds ?? 0;
       this.patch({
         isLoading: false,
         duration,
+        availablePlaybackRates: [...SUPPORTED_PLAYBACK_RATES],
       });
       this.updateMediaSessionPosition(this.audio.currentTime || 0, duration);
     });
 
     this.audio.addEventListener('loadedmetadata', () => {
       if (this.ytActive) return;
+      this.audio.playbackRate = this.state.playbackRate;
       const duration = Number.isFinite(this.audio.duration)
         ? this.audio.duration
         : this.state.currentTrack?.durationSeconds ?? 0;
@@ -104,6 +127,7 @@ class AudioPlayerService {
 
     this.audio.addEventListener('play', () => {
       if (this.ytActive) return;
+      this.audio.playbackRate = this.state.playbackRate;
       this.patch({ isPlaying: true, isLoading: false, autoplayBlocked: false, error: null });
       this.updateMediaSessionPlaybackState('playing');
       this.updateMediaSessionPosition(this.audio.currentTime || 0);
@@ -275,6 +299,7 @@ class AudioPlayerService {
               return;
             }
             this.applyYouTubeVolume(this.state.volume, this.state.isMuted);
+            this.syncYouTubePlaybackRate(event.target);
             if (this.ytPendingVideoId && this.ytPendingVideoId !== this.ytLoadedVideoId) {
               this.ytLoadedVideoId = this.ytPendingVideoId;
               if (this.ytPendingAutoPlay) {
@@ -296,6 +321,7 @@ class AudioPlayerService {
             if (!YTState) return;
             if (event.data === YTState.PLAYING) {
               this.clearYtAutoplayWatchdog();
+              this.syncYouTubePlaybackRate(event.target);
               const rawDur = event.target.getDuration();
               const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.state.duration;
               const cur = Number(event.target.getCurrentTime?.() || this.state.currentTime || 0);
@@ -350,6 +376,33 @@ class AudioPlayerService {
         isLoading: false,
         error: 'Unable to initialize official YouTube player.',
       });
+    }
+  }
+
+  private syncYouTubePlaybackRate(player: YouTubePlayerInstance): void {
+    try {
+      const rawSupported = player.getAvailablePlaybackRates?.();
+      const filteredSupported = Array.isArray(rawSupported)
+        ? SUPPORTED_PLAYBACK_RATES.filter((r) => rawSupported.includes(r))
+        : [];
+      const availablePlaybackRates =
+        filteredSupported.length > 0 ? filteredSupported : [...SUPPORTED_PLAYBACK_RATES];
+      const desired = this.state.playbackRate;
+      const effectiveRate: PlaybackSpeed = availablePlaybackRates.includes(desired)
+        ? desired
+        : 1;
+      player.setPlaybackRate?.(effectiveRate);
+      if (
+        effectiveRate !== this.state.playbackRate ||
+        availablePlaybackRates.join(',') !== this.state.availablePlaybackRates.join(',')
+      ) {
+        this.patch({
+          playbackRate: effectiveRate,
+          availablePlaybackRates,
+        });
+      }
+    } catch {
+      // Ignore if YT player hasn't populated rates yet
     }
   }
 
@@ -801,6 +854,25 @@ class AudioPlayerService {
     }
   }
 
+  public setPlaybackRate(rate: PlaybackSpeed): void {
+    const validRate: PlaybackSpeed = SUPPORTED_PLAYBACK_RATES.includes(rate) ? rate : 1;
+    try {
+      window.localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(validRate));
+    } catch {
+      // Ignore storage quota errors
+    }
+    this.audio.playbackRate = validRate;
+    if (this.ytActive && this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.setPlaybackRate?.(validRate);
+      } catch {
+        // Ignore if YT player cannot change rate mid-transition
+      }
+    }
+    this.patch({ playbackRate: validRate });
+    this.updateMediaSessionPosition();
+  }
+
   public getSavedPosition(trackId: string): number {
     try {
       const raw = localStorage.getItem(POSITION_STORAGE_KEY);
@@ -861,7 +933,7 @@ class AudioPlayerService {
     try {
       navigator.mediaSession.setPositionState({
         duration,
-        playbackRate: 1,
+        playbackRate: this.state.playbackRate,
         position: pos,
       });
     } catch {

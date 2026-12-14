@@ -3,7 +3,14 @@ import { aurixApi } from '../services/api';
 import { audioPlayerService, type AudioEngineSnapshot } from '../services/audioPlayerService';
 import { jamSyncService } from '../services/jamSyncService';
 import { useAurixStore } from '../store/useAurixStore';
-import type { ListeningHistoryEntry, RepeatMode, SleepTimerMode, Track, TrackLyrics } from '../types/aurix';
+import type {
+  ListeningHistoryEntry,
+  PlaybackSpeed,
+  RepeatMode,
+  SleepTimerMode,
+  Track,
+  TrackLyrics,
+} from '../types/aurix';
 import {
   getNextQueueIndex,
   isPlayableYouTubeTrack,
@@ -117,30 +124,44 @@ interface PlayerContextValue extends AudioEngineSnapshot {
   seek: (seconds: number) => void;
   setVolume: (vol: number) => void;
   toggleMute: () => void;
+  setPlaybackRate: (rate: PlaybackSpeed) => void;
   toggleShuffle: () => void;
   cycleRepeat: () => void;
   addToQueue: (track: Track) => void;
+  playNext: (track: Track) => void;
+  addToEnd: (track: Track) => void;
   removeFromQueue: (index: number) => void;
   reorderQueue: (fromIndex: number, toIndex: number) => void;
+  applyQueueOrder: (nextQueue: Track[], nextCurrentIndex?: number) => void;
   clearQueue: () => void;
   clearLastPlayed: () => void;
 }
 
 const PlayerContext = createContext<PlayerContextValue | null>(null);
 
-function loadInitialQueue(): Track[] {
+function loadInitialQueueState(): { queue: Track[]; currentIndex: number } {
   try {
     const saved = localStorage.getItem(QUEUE_STORAGE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved) as Track[];
-      if (Array.isArray(parsed)) {
-        return parsed.filter((t) => isPlayableYouTubeTrack(t));
-      }
+    if (!saved) return { queue: [], currentIndex: -1 };
+    const parsed = JSON.parse(saved) as unknown;
+    if (Array.isArray(parsed)) {
+      const clean = parsed.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100);
+      return { queue: clean, currentIndex: clean.length > 0 ? 0 : -1 };
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as { queue?: unknown; currentIndex?: unknown };
+      const clean = Array.isArray(obj.queue)
+        ? obj.queue.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100)
+        : [];
+      const rawIdx = typeof obj.currentIndex === 'number' ? Math.trunc(obj.currentIndex) : -1;
+      const currentIndex =
+        clean.length === 0 ? -1 : Math.max(0, Math.min(rawIdx >= 0 ? rawIdx : 0, clean.length - 1));
+      return { queue: clean, currentIndex };
     }
   } catch {
     // Ignore
   }
-  return [];
+  return { queue: [], currentIndex: -1 };
 }
 
 function loadLastPlayedTrack(): Track | null {
@@ -157,12 +178,14 @@ function loadLastPlayedTrack(): Track | null {
 }
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initialQueueState = useMemo(() => loadInitialQueueState(), []);
+  const userId = useAurixStore((s) => s.user?.id ?? null);
   const [engine, setEngine] = useState<AudioEngineSnapshot>(() => audioPlayerService.getSnapshot());
-  const [queue, setQueue] = useState<Track[]>(loadInitialQueue);
+  const [queue, setQueue] = useState<Track[]>(initialQueueState.queue);
   const [lastPlayedTrack, setLastPlayedTrack] = useState<Track | null>(loadLastPlayedTrack);
   const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
   const [playbackLoadStage, setPlaybackLoadStage] = useState<PlaybackLoadStage>('idle');
-  const [currentIndex, setCurrentIndex] = useState<number>(-1);
+  const [currentIndex, setCurrentIndex] = useState<number>(initialQueueState.currentIndex);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
   const [isNowPlayingOpen, setIsNowPlayingOpen] = useState<boolean>(false);
@@ -188,6 +211,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const prefetchedSongKeysRef = useRef<Set<string>>(new Set());
   const consecutiveAutoSkipsRef = useRef<number>(0);
   const loadAttemptIdRef = useRef<number>(0);
+  const queueHydratedUserRef = useRef<string | null>(null);
+  const prevAuthUserIdRef = useRef<string | null>(userId);
   const loadWatchdogRef = useRef<{
     attemptId: number;
     track: Track | null;
@@ -410,11 +435,84 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   useEffect(() => {
     try {
-      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue.slice(0, 50)));
+      const payload = {
+        queue: queue.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100),
+        currentIndex,
+      };
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore
     }
-  }, [queue]);
+  }, [queue, currentIndex]);
+
+  // Hydrate persistent queue from Supabase when user signs in; clear on logout
+  useEffect(() => {
+    const prevUid = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = userId;
+
+    if (!userId) {
+      queueHydratedUserRef.current = null;
+      if (prevUid) {
+        setQueue([]);
+        setCurrentIndex(-1);
+        setLastPlayedTrack(null);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    queueHydratedUserRef.current = null;
+
+    void aurixApi
+      .fetchUserQueue(controller.signal)
+      .then((res) => {
+        if (cancelled) return;
+        const serverQueue = Array.isArray(res.queue)
+          ? res.queue.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100)
+          : [];
+        if (serverQueue.length > 0) {
+          useAurixStore.getState().mergeCatalogTracks(serverQueue);
+          const boundedIdx = Math.max(0, Math.min(res.currentIndex, serverQueue.length - 1));
+          setQueue(serverQueue);
+          setCurrentIndex(boundedIdx);
+          if (!audioPlayerService.getSnapshot().currentTrack && serverQueue[boundedIdx]) {
+            setLastPlayedTrack(serverQueue[boundedIdx]);
+          }
+          queueHydratedUserRef.current = userId;
+        } else {
+          queueHydratedUserRef.current = userId;
+          const localPlayable = queueRef.current.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100);
+          if (localPlayable.length > 0) {
+            void aurixApi.saveUserQueue(localPlayable, indexRef.current).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          queueHydratedUserRef.current = userId;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [userId]);
+
+  // Sync queue changes to Supabase (debounced) for signed-in users
+  useEffect(() => {
+    if (!userId || queueHydratedUserRef.current !== userId) return;
+    const timer = window.setTimeout(() => {
+      const playableQueue = queue.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100);
+      const boundedIdx =
+        playableQueue.length === 0
+          ? -1
+          : Math.max(-1, Math.min(currentIndex, playableQueue.length - 1));
+      void aurixApi.saveUserQueue(playableQueue, boundedIdx).catch(() => {});
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [userId, queue, currentIndex]);
 
   const emitHistorySignal = useCallback(
     (
@@ -449,6 +547,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         .then(() => {
           if (qualified || skipped) {
             void useAurixStore.getState().fetchHomeFeed(true);
+          }
+          if (qualified && useAurixStore.getState().user) {
+            void useAurixStore.getState().syncAchievements();
           }
         })
         .catch(() => {});
@@ -1096,13 +1197,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     audioPlayerService.toggleMute();
   }, []);
 
+  const setPlaybackRate = useCallback((rate: PlaybackSpeed) => {
+    audioPlayerService.setPlaybackRate(rate);
+  }, []);
+
   const toggleShuffle = useCallback(() => setShuffle((s) => !s), []);
 
   const cycleRepeat = useCallback(() => {
     setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'));
   }, []);
 
-  const addToQueue = useCallback((track: Track) => {
+  const addToEnd = useCallback((track: Track) => {
     if (!isResolvableCatalogTrack(track)) {
       useAurixStore.getState().pushToast("This track can't be added to the queue.", 'error');
       return;
@@ -1110,12 +1215,68 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (isPlayableYouTubeTrack(track)) {
       useAurixStore.getState().mergeCatalogTracks([track]);
     }
-    setQueue((prev) => [...prev.filter((t) => isResolvableCatalogTrack(t)), track]);
+    setQueue((prev) => {
+      const clean = prev.filter((t) => isResolvableCatalogTrack(t) && t.id !== track.id);
+      if (clean.length === 0) {
+        setCurrentIndex(0);
+        return [track];
+      }
+      return [...clean, track].slice(0, 100);
+    });
+    useAurixStore.getState().pushToast(`Added "${track.title}" to end of queue`);
   }, []);
 
+  const playNext = useCallback((track: Track) => {
+    if (!isResolvableCatalogTrack(track)) {
+      useAurixStore.getState().pushToast("This track can't be queued next.", 'error');
+      return;
+    }
+    if (isPlayableYouTubeTrack(track)) {
+      useAurixStore.getState().mergeCatalogTracks([track]);
+    }
+    setQueue((prev) => {
+      const activeTrack = prev[indexRef.current] ?? null;
+      const clean = prev.filter((t) => isResolvableCatalogTrack(t));
+      const existingAt = clean.findIndex((t) => t.id === track.id);
+      let nextCurrentIdx = activeTrack ? clean.findIndex((t) => t.id === activeTrack.id) : indexRef.current;
+
+      if (clean.length === 0) {
+        setCurrentIndex(0);
+        return [track];
+      }
+
+      if (existingAt >= 0 && existingAt !== nextCurrentIdx) {
+        clean.splice(existingAt, 1);
+        if (existingAt < nextCurrentIdx) {
+          nextCurrentIdx = Math.max(0, nextCurrentIdx - 1);
+        }
+      } else if (existingAt === nextCurrentIdx) {
+        return clean;
+      }
+
+      const insertAt = nextCurrentIdx >= 0 ? Math.min(clean.length, nextCurrentIdx + 1) : 0;
+      clean.splice(insertAt, 0, track);
+      setCurrentIndex(nextCurrentIdx >= 0 ? nextCurrentIdx : 0);
+      return clean.slice(0, 100);
+    });
+    useAurixStore.getState().pushToast(`Playing next: ${track.title}`);
+  }, []);
+
+  const addToQueue = useCallback((track: Track) => {
+    addToEnd(track);
+  }, [addToEnd]);
+
   const removeFromQueue = useCallback((idx: number) => {
-    setQueue((prev) => prev.filter((_, i) => i !== idx));
-    setCurrentIndex((curr) => (idx < curr ? curr - 1 : curr));
+    setQueue((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      setCurrentIndex((curr) => {
+        if (next.length === 0) return -1;
+        if (idx < curr) return curr - 1;
+        if (idx === curr) return Math.min(curr, next.length - 1);
+        return curr;
+      });
+      return next;
+    });
   }, []);
 
   const reorderQueue = useCallback((fromIndex: number, toIndex: number) => {
@@ -1128,11 +1289,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
+  const applyQueueOrder = useCallback((nextQueue: Track[], nextCurrentIndex?: number) => {
+    const clean = nextQueue.filter((t) => isResolvableCatalogTrack(t)).slice(0, 100);
+    setQueue(clean);
+    setCurrentIndex((prevIdx) => {
+      if (clean.length === 0) return -1;
+      if (typeof nextCurrentIndex === 'number') {
+        return Math.max(0, Math.min(nextCurrentIndex, clean.length - 1));
+      }
+      const curTrack = queueRef.current[prevIdx];
+      if (curTrack) {
+        const found = clean.findIndex((t) => t.id === curTrack.id);
+        if (found >= 0) return found;
+      }
+      return Math.max(0, Math.min(prevIdx, clean.length - 1));
+    });
+  }, []);
+
   const clearQueue = useCallback(() => {
-    setQueue((prev) =>
-      indexRef.current >= 0 && prev[indexRef.current] ? [prev[indexRef.current]] : []
-    );
-    setCurrentIndex((prev) => (prev >= 0 ? 0 : -1));
+    setQueue([]);
+    setCurrentIndex(-1);
+    useAurixStore.getState().pushToast('Queue cleared');
   }, []);
 
   const clearLastPlayed = useCallback(() => {
@@ -1179,11 +1356,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       seek,
       setVolume,
       toggleMute,
+      setPlaybackRate,
       toggleShuffle,
       cycleRepeat,
       addToQueue,
+      playNext,
+      addToEnd,
       removeFromQueue,
       reorderQueue,
+      applyQueueOrder,
       clearQueue,
       clearLastPlayed,
     }),
@@ -1213,11 +1394,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       seek,
       setVolume,
       toggleMute,
+      setPlaybackRate,
       toggleShuffle,
       cycleRepeat,
       addToQueue,
+      playNext,
+      addToEnd,
       removeFromQueue,
       reorderQueue,
+      applyQueueOrder,
       clearQueue,
       clearLastPlayed,
     ]

@@ -78,6 +78,17 @@ export const ArtistsPage: React.FC = () => {
 
   const [selectedArtistOverride, setSelectedArtistOverride] = useState<Artist | null>(null);
   const [remoteTracks, setRemoteTracks] = useState<Track[]>([]);
+  const [remoteAlbums, setRemoteAlbums] = useState<
+    Array<{
+      id: string;
+      title: string;
+      artistName: string;
+      coverUrl: string;
+      trackCount: number;
+      tracks: Track[];
+    }>
+  >([]);
+  const [remoteSimilarArtists, setRemoteSimilarArtists] = useState<Artist[]>([]);
   const [loadingArtistTracks, setLoadingArtistTracks] = useState(false);
   const [artistTracksNotice, setArtistTracksNotice] = useState<string | null>(null);
 
@@ -178,18 +189,13 @@ export const ArtistsPage: React.FC = () => {
     );
   }, [searchQuery, selectedArtistOverride, selectedArtistId, displayedArtists, artists]);
 
-  // Load tracks for any selected artist (iTunes + permanent cached YouTube video IDs)
+  // Load tracks, albums & similar artists for any selected artist (cache + iTunes, 0 YouTube Search)
   useEffect(() => {
     if (!activeArtist) {
       setRemoteTracks([]);
+      setRemoteAlbums([]);
+      setRemoteSimilarArtists([]);
       setArtistTracksNotice(null);
-      return;
-    }
-    const local = tracks.filter((t) => t.artistId === activeArtist.id);
-    if (local.length > 0 && !activeArtist.id.startsWith('yt-art-') && !activeArtist.id.startsWith('itunes-art-')) {
-      setRemoteTracks([]);
-      setArtistTracksNotice(null);
-      setLoadingArtistTracks(false);
       return;
     }
 
@@ -199,7 +205,9 @@ export const ArtistsPage: React.FC = () => {
     aurixApi
       .fetchArtistTracks(activeArtist.id, controller.signal, activeArtist.name)
       .then((res) => {
-        setRemoteTracks(res.tracks);
+        setRemoteTracks(res.tracks || []);
+        setRemoteAlbums(Array.isArray(res.albums) ? res.albums : []);
+        setRemoteSimilarArtists(Array.isArray(res.similarArtists) ? res.similarArtists : []);
         if (res.tracks.length > 0) mergeCatalogTracks(res.tracks);
         setArtistTracksNotice(
           res.quotaLimited
@@ -210,12 +218,14 @@ export const ArtistsPage: React.FC = () => {
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         setRemoteTracks([]);
+        setRemoteAlbums([]);
+        setRemoteSimilarArtists([]);
         setArtistTracksNotice('Search is limited right now, showing saved results.');
       })
       .finally(() => setLoadingArtistTracks(false));
 
     return () => controller.abort();
-  }, [activeArtist?.id, activeArtist?.name, tracks]);
+  }, [activeArtist?.id, activeArtist?.name]);
 
   const artistTracks = useMemo(() => {
     if (!activeArtist) return [];
@@ -227,15 +237,41 @@ export const ArtistsPage: React.FC = () => {
     return Array.from(merged.values());
   }, [activeArtist, tracks, remoteTracks]);
 
-  const artistAlbums = activeArtist ? albums.filter((a) => a.artistId === activeArtist.id) : [];
-  const similarArtists = activeArtist
-    ? displayedArtists.filter((a) => a.id !== activeArtist.id).slice(0, 4)
-    : [];
+  const artistAlbums = useMemo(() => {
+    if (!activeArtist) return [];
+    if (remoteAlbums.length > 0) {
+      return remoteAlbums.map((alb) => ({
+        id: alb.id,
+        title: alb.title,
+        coverUrl: alb.coverUrl,
+        releaseType: alb.trackCount >= 5 ? 'album' : 'single',
+        releaseYear: '',
+        tracks: alb.tracks,
+      }));
+    }
+    return albums
+      .filter((a) => a.artistId === activeArtist.id)
+      .map((alb) => ({
+        id: alb.id,
+        title: alb.title,
+        coverUrl: alb.coverUrl,
+        releaseType: alb.releaseType,
+        releaseYear: String(alb.releaseYear),
+        tracks: artistTracks.filter((t) => t.albumId === alb.id),
+      }));
+  }, [activeArtist, remoteAlbums, albums, artistTracks]);
+
+  const similarArtists = useMemo(() => {
+    if (!activeArtist) return [];
+    if (remoteSimilarArtists.length > 0) return remoteSimilarArtists.slice(0, 6);
+    return displayedArtists.filter((a) => a.id !== activeArtist.id).slice(0, 4);
+  }, [activeArtist, remoteSimilarArtists, displayedArtists]);
+
   const isFollowing = activeArtist ? follows.includes(activeArtist.id) : false;
 
   const handleSelectArtist = (artist: Artist) => {
     setSelectedArtistOverride(artist);
-    openArtist(artist.id);
+    openArtist(artist.id, artist);
   };
 
   const handleUpload = async (e: React.FormEvent) => {
@@ -635,7 +671,15 @@ export const ArtistsPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void toggleFollowArtist(activeArtist.id)}
+                      data-testid="artist-follow-btn"
+                      onClick={() =>
+                        void toggleFollowArtist(activeArtist.id, {
+                          artistName: activeArtist.name,
+                          avatarUrl: activeArtist.avatarUrl,
+                          region: activeArtist.region,
+                          genres: activeArtist.genres,
+                        })
+                      }
                       className={`glass-tap flex items-center gap-2 px-4 py-2.5 rounded-full border text-xs font-medium transition-colors ${
                         isFollowing
                           ? 'bg-white/15 border-white/30 text-[#F5F5F5]'
@@ -718,7 +762,7 @@ export const ArtistsPage: React.FC = () => {
                   {artistAlbums.length > 0 ? (
                     <div className="grid grid-cols-2 gap-4">
                       {artistAlbums.map((alb) => {
-                        const albTracks = artistTracks.filter((t) => t.albumId === alb.id);
+                        const albTracks = alb.tracks.length > 0 ? alb.tracks : artistTracks;
                         return (
                           <button
                             key={alb.id}
@@ -729,7 +773,8 @@ export const ArtistsPage: React.FC = () => {
                             <Artwork src={alb.coverUrl} alt={alb.title} className="w-full aspect-square mb-2.5" rounded="xl" />
                             <p className="text-sm font-medium text-[#F5F5F5] truncate">{alb.title}</p>
                             <p className="text-xs text-[#8E8E8E] capitalize">
-                              {alb.releaseType} · {alb.releaseYear}
+                              {alb.releaseType}
+                              {alb.releaseYear ? ` · ${alb.releaseYear}` : alb.tracks.length > 0 ? ` · ${alb.tracks.length} songs` : ''}
                             </p>
                           </button>
                         );
@@ -743,7 +788,7 @@ export const ArtistsPage: React.FC = () => {
                 </section>
 
                 <section className="lg:col-span-5">
-                  <h3 className="text-base font-semibold text-[#F5F5F5] mb-3">More World Artists</h3>
+                  <h3 className="text-base font-semibold text-[#F5F5F5] mb-3">Similar Artists</h3>
                   <div className="space-y-2.5">
                     {similarArtists.map((sim) => (
                       <button

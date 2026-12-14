@@ -31,6 +31,7 @@ import { Artwork } from '../components/common/Artwork';
 import { UserAvatar } from '../components/common/UserAvatar';
 import { CreateAiPlaylistModal } from '../components/music/CreateAiPlaylistModal';
 import { TrackRow } from '../components/music/TrackRow';
+import { ImportPlaylistModal } from '../components/playlists/ImportPlaylistModal';
 
 export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> = ({ mode }) => {
   const {
@@ -68,6 +69,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
   const [formError, setFormError] = useState<string | null>(null);
   const [addingTrackId, setAddingTrackId] = useState('');
   const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   // Collaborative playlist controls
   const [collabPanelOpen, setCollabPanelOpen] = useState(false);
@@ -141,6 +143,15 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setImportModalOpen(true)}
+              data-testid="import-playlist-button"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl liquid-glass-pill text-xs font-semibold text-[#F5F5F5] hover:bg-white/15 whitespace-nowrap"
+            >
+              <Link2 className="w-3.5 h-3.5 text-[#FFB347]" />
+              <span>Import playlist</span>
+            </button>
             <button
               type="button"
               onClick={() => setAiModalOpen(true)}
@@ -227,6 +238,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
         </section>
 
         <CreateAiPlaylistModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
+        <ImportPlaylistModal open={importModalOpen} onClose={() => setImportModalOpen(false)} />
       </div>
     );
   }
@@ -355,6 +367,15 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setImportModalOpen(true)}
+            data-testid="import-playlist-button"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl liquid-glass-pill text-xs font-semibold text-[#F5F5F5] hover:bg-white/15 whitespace-nowrap"
+          >
+            <Link2 className="w-4 h-4 text-[#FFB347]" />
+            <span>Import playlist</span>
+          </button>
           <button
             type="button"
             onClick={() => setAiModalOpen(true)}
@@ -950,6 +971,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
       </div>
 
       <CreateAiPlaylistModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
+      <ImportPlaylistModal open={importModalOpen} onClose={() => setImportModalOpen(false)} />
     </div>
   );
 };

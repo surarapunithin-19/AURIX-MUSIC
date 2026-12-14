@@ -12,6 +12,7 @@ export const USER_SCOPED_LOCAL_STORAGE_KEYS = [
   'aurix_taste_prefs_v1',
   'aurix_not_interested_v1',
   'aurix_player_state_v1',
+  'aurix_queue_v1',
 ] as const;
 
 export const USER_SCOPED_SESSION_STORAGE_KEYS = [

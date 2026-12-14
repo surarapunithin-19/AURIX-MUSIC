@@ -18,6 +18,7 @@ import {
   isFourIndustryTrack,
   matchesNotInterested,
 } from '../src/utils/industryTrending.ts';
+import { sortRebelwoodTracks } from '../src/utils/rebelwood.ts';
 import { buildTasteProfile, selectMadeForYouTracks } from '../src/utils/tasteEngine.ts';
 
 export const HOME_SUGGESTIONS_TTL_MS = 30 * 60 * 1000;
@@ -255,7 +256,7 @@ export function registerHomeRoutes(
     };
   };
 
-  // Independent fast trending endpoint (SWR 6h cache, <300 ms on warm/stale hits)
+  // Independent fast trending endpoint (SWR 6h cache / 24h Rebelwood, <300 ms on warm/stale hits)
   app.get(
     '/api/home/trending',
     attachOptionalAuth,
@@ -264,11 +265,14 @@ export function registerHomeRoutes(
       const industry = normalizeIndustryFilter(
         req.query.industry ? String(req.query.industry) : 'all'
       );
+      const includeBgm = req.query.includeBgm === '1' || req.query.includeBgm === 'true';
+      const sort = req.query.sort === 'popular' ? 'popular' : 'latest';
       const inputs = buildTasteInputs(req);
 
       const trendingRes = await fetchIndustryTrendingFeed(industry, {
         cachedCatalog: filterBlockedTracks(aurixDb.state.tracks, inputs.blockedContent),
         userTopArtists: inputs.tasteProfile.topArtists,
+        includeBgm,
         getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
         onMatchedVideo: (title, artist, track) => {
           if (aurixDb.saveCachedVideoMatch(title, artist, track)) {
@@ -282,12 +286,14 @@ export function registerHomeRoutes(
         },
       });
 
-      const tracks = filterBlockedTracks(trendingRes.tracks, inputs.blockedContent)
-        .filter(
-          (t) =>
-            !matchesNotInterested(t, inputs.notInterestedTrackIds, inputs.notInterestedArtists)
-        )
-        .slice(0, 20);
+      const filteredTracks = filterBlockedTracks(trendingRes.tracks, inputs.blockedContent).filter(
+        (t) =>
+          !matchesNotInterested(t, inputs.notInterestedTrackIds, inputs.notInterestedArtists)
+      );
+      const tracks =
+        industry === 'rebelwood'
+          ? sortRebelwoodTracks(filteredTracks, sort).slice(0, 250)
+          : filteredTracks.slice(0, 20);
 
       const quotaStatus = youtubeQuota.getStatus();
       const quotaLimited = Boolean(trendingRes.quotaLimited || quotaStatus.quotaLimited);
@@ -365,9 +371,12 @@ export function registerHomeRoutes(
       const industry = normalizeIndustryFilter(
         req.query.industry ? String(req.query.industry) : 'all'
       );
+      const includeBgm = req.query.includeBgm === '1' || req.query.includeBgm === 'true';
+      const sort = req.query.sort === 'popular' ? 'popular' : 'latest';
       const inputs = buildTasteInputs(req);
       const sig = [
         industry,
+        industry === 'rebelwood' ? `${includeBgm ? 'bgm' : 'nobgm'}:${sort}` : '',
         inputs.preferredArtists.join('|'),
         inputs.tasteProfile.topArtists.slice(0, 3).join('|'),
         inputs.tasteProfile.topIndustries.slice(0, 3).join('|'),
@@ -384,6 +393,7 @@ export function registerHomeRoutes(
           fetchIndustryTrendingFeed(industry, {
             cachedCatalog: filterBlockedTracks(aurixDb.state.tracks, inputs.blockedContent),
             userTopArtists: inputs.tasteProfile.topArtists,
+            includeBgm,
             getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
             onMatchedVideo: (title, artist, track) => {
               if (aurixDb.saveCachedVideoMatch(title, artist, track)) {
@@ -399,12 +409,14 @@ export function registerHomeRoutes(
           buildFreshSuggestionsPayload(inputs),
         ]);
 
-        const trendingIndia = filterBlockedTracks(trendingRes.tracks, inputs.blockedContent)
-          .filter(
-            (t) =>
-              !matchesNotInterested(t, inputs.notInterestedTrackIds, inputs.notInterestedArtists)
-          )
-          .slice(0, 20);
+        const filteredTrending = filterBlockedTracks(trendingRes.tracks, inputs.blockedContent).filter(
+          (t) =>
+            !matchesNotInterested(t, inputs.notInterestedTrackIds, inputs.notInterestedArtists)
+        );
+        const trendingIndia =
+          industry === 'rebelwood'
+            ? sortRebelwoodTracks(filteredTrending, sort).slice(0, 250)
+            : filteredTrending.slice(0, 20);
 
         const quotaStatus = youtubeQuota.getStatus();
         const isQuotaLimited = Boolean(

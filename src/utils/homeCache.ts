@@ -67,6 +67,7 @@ export interface CachedTrendingBucket {
   cachedAt: string;
   quotaLimited?: boolean;
   notice?: string | null;
+  includeBgm?: boolean;
 }
 
 export interface CachedHomeSuggestions {
@@ -127,16 +128,25 @@ export function loadHomeCache(
 
     const trendingByIndustry: PersistedHomeCacheSnapshot['trendingByIndustry'] = {};
     if (parsed.trendingByIndustry && typeof parsed.trendingByIndustry === 'object') {
-      for (const ind of ['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood'] as const) {
+      for (const ind of [
+        'all',
+        'tollywood',
+        'bollywood',
+        'kollywood',
+        'sandalwood',
+        'rebelwood',
+      ] as const) {
         const bucket = parsed.trendingByIndustry[ind];
         if (!bucket || typeof bucket !== 'object') continue;
-        const cleanTracks = sanitizeTrackList(bucket.tracks).slice(0, 20);
+        const cap = ind === 'rebelwood' ? 250 : 20;
+        const cleanTracks = sanitizeTrackList(bucket.tracks).slice(0, cap);
         if (cleanTracks.length > 0) {
           trendingByIndustry[ind] = {
             tracks: cleanTracks,
             cachedAt: typeof bucket.cachedAt === 'string' ? bucket.cachedAt : new Date().toISOString(),
             quotaLimited: Boolean(bucket.quotaLimited),
             notice: typeof bucket.notice === 'string' ? bucket.notice : null,
+            includeBgm: typeof bucket.includeBgm === 'boolean' ? bucket.includeBgm : undefined,
           };
         }
       }
@@ -235,7 +245,8 @@ export function saveHomeCache(
     const existing = loadHomeCache(ownerKey, storage);
     const nextTrending = { ...(existing?.trendingByIndustry ?? {}) };
     if (patch.trending) {
-      const cleanTracks = sanitizeTrackList(patch.trending.bucket.tracks).slice(0, 20);
+      const cap = patch.trending.industry === 'rebelwood' ? 250 : 20;
+      const cleanTracks = sanitizeTrackList(patch.trending.bucket.tracks).slice(0, cap);
       if (cleanTracks.length > 0) {
         nextTrending[patch.trending.industry] = {
           ...patch.trending.bucket,

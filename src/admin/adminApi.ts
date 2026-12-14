@@ -438,12 +438,15 @@ export const adminApi = {
     });
   },
 
-  refreshTrending(industry: 'all' | 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood') {
-    return adminRequest<{ ok: boolean; industry: string; count: number }>(
+  refreshTrending(
+    industry: 'all' | 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood' | 'rebelwood',
+    options?: { refreshAll?: boolean }
+  ) {
+    return adminRequest<{ ok: boolean; industry: string; count: number; industries?: string[] }>(
       '/api/admin/trending/refresh',
       {
         method: 'POST',
-        body: JSON.stringify({ industry }),
+        body: JSON.stringify({ industry, refreshAll: Boolean(options?.refreshAll) }),
       }
     );
   },

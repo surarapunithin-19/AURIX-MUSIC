@@ -618,7 +618,10 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
           }
 
           broadcastRoomState(room.id);
-          if (dbUser) broadcastFriendsActivityUpdate(dbUser.id);
+          if (dbUser) {
+            aurixDb.recordUserJamParticipation(dbUser.id);
+            broadcastFriendsActivityUpdate(dbUser.id);
+          }
           return;
         }
 

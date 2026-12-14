@@ -14,7 +14,12 @@ import type {
 
 export const MAX_PUSH_PER_HOUR_PER_USER = 5;
 
-export type PushCategory = 'jam_started' | 'jam_invite' | 'playlist_invite' | 'friend_request';
+export type PushCategory =
+  | 'jam_started'
+  | 'jam_invite'
+  | 'playlist_invite'
+  | 'friend_request'
+  | 'artist_release';
 
 export const pushSubscriptionInputSchema = z.object({
   endpoint: z
@@ -118,6 +123,8 @@ export function isPushCategoryEnabled(prefs: UserPreferences, category: PushCate
       return prefs.notifyJamStarted !== false;
     case 'playlist_invite':
       return prefs.notifyPlaylistInvite !== false;
+    case 'artist_release':
+      return prefs.notifyArtistReleases !== false;
     default:
       return false;
   }

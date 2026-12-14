@@ -15,6 +15,7 @@ import {
   broadcastRoomState,
 } from './server/jamSocket.ts';
 import { registerFeatureRoutes, triggerUserPush } from './server/featureRoutes.ts';
+import { runArtistReleaseCheckCycle } from './server/releaseMonitor.ts';
 import {
   applyPlaylistTracksMutation,
   areAcceptedFriends,
@@ -1369,7 +1370,10 @@ async function startServer() {
     const blockedList = aurixDb.getBlockedContent();
     if (artistName && isArtistBlocked(artistName, blockedList)) {
       return res.json({
+        artist: matchedArtist ?? null,
         tracks: [],
+        albums: [],
+        similarArtists: [],
         quotaLimited: quotaStatus.quotaLimited,
         notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
       });
@@ -1386,18 +1390,10 @@ async function startServer() {
       blockedList
     );
 
-    if (localTracks.length > 0 && !artistId.startsWith('yt-art-')) {
-      return res.json({
-        tracks: localTracks,
-        quotaLimited: quotaStatus.quotaLimited,
-        notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
-      });
-    }
-
+    let externalTracks: Track[] = [];
     // Zero YouTube search.list calls: fetch artist's tracks from iTunes (24h cached) and hydrate cached video IDs
     const cacheKey = normalizeSearchCacheKey(artistName, 'artist-tracks');
     const cached = await aurixDb.getSharedSearchCache(cacheKey);
-    let externalTracks: Track[] = [];
     if (cached && cached.songs.length > 0) {
       externalTracks = cached.songs.map((s) => {
         if (isPlayableYouTubeTrack(s)) return s;
@@ -1413,7 +1409,7 @@ async function startServer() {
             }
           : s;
       });
-    } else if (artistName) {
+    } else if (artistName && (localTracks.length < 10 || artistId.startsWith('yt-art-'))) {
       externalTracks = await fetchItunesArtistTracks(artistName, {
         country: 'in',
         limit: 20,
@@ -1441,9 +1437,84 @@ async function startServer() {
     }
 
     const visibleCombined = filterBlockedTracks(combined, blockedList);
+    const resolvedArtist =
+      matchedArtist ||
+      (artistName
+        ? {
+            id: artistId,
+            name: artistName,
+            avatarUrl: visibleCombined[0]?.coverUrl || '',
+            bio: `${artistName} · Official Music & Releases`,
+            followerCount: 0,
+            region: visibleCombined[0]?.region || 'India',
+            genres: Array.from(new Set(visibleCombined.map((t) => t.genre).filter(Boolean))).slice(0, 4),
+            verified: true,
+          }
+        : null);
+
+    // Group tracks into Albums & Singles (0 extra network calls)
+    const albumBuckets = new Map<
+      string,
+      { id: string; title: string; artistName: string; coverUrl: string; trackCount: number; tracks: Track[] }
+    >();
+    for (const t of visibleCombined) {
+      const albumTitle = String(t.albumTitle || t.title || '').trim();
+      if (!albumTitle) continue;
+      const key = albumTitle.toLowerCase();
+      const existing = albumBuckets.get(key);
+      if (existing) {
+        existing.trackCount += 1;
+        existing.tracks.push(t);
+      } else {
+        albumBuckets.set(key, {
+          id: t.albumId || `alb-${key.replace(/[^a-z0-9]+/g, '-').slice(0, 40)}`,
+          title: albumTitle,
+          artistName: artistName || t.artistName,
+          coverUrl: t.coverUrl,
+          trackCount: 1,
+          tracks: [t],
+        });
+      }
+    }
+    const albums = Array.from(albumBuckets.values()).slice(0, 8);
+
+    // Similar artists from local catalog + Indian directory (0 YouTube Search calls)
+    const primaryGenres = new Set(
+      (resolvedArtist?.genres ?? []).map((g) => g.toLowerCase().trim()).filter(Boolean)
+    );
+    const primaryIndustries = new Set(matchedArtist?.industries ?? []);
+    const candidateArtistsMap = new Map<string, typeof INDIAN_DIRECTORY_ARTISTS[number]>();
+    for (const a of [...aurixDb.state.artists, ...INDIAN_DIRECTORY_ARTISTS]) {
+      if (!a?.name) continue;
+      if (a.id === artistId || a.name.toLowerCase() === artistName.toLowerCase()) continue;
+      if (isArtistBlocked(a.name, blockedList)) continue;
+      const k = a.name.toLowerCase().trim();
+      if (!candidateArtistsMap.has(k)) {
+        candidateArtistsMap.set(k, a);
+      }
+    }
+    const similarArtists = Array.from(candidateArtistsMap.values())
+      .map((a) => {
+        let score = 0;
+        for (const g of a.genres ?? []) {
+          if (primaryGenres.has(g.toLowerCase().trim())) score += 3;
+        }
+        for (const ind of a.industries ?? []) {
+          if (primaryIndustries.has(ind)) score += 4;
+        }
+        if (resolvedArtist?.region && a.region === resolvedArtist.region) score += 1;
+        return { artist: a, score };
+      })
+      .sort((a, b) => b.score - a.score || b.artist.followerCount - a.artist.followerCount)
+      .slice(0, 6)
+      .map((entry) => entry.artist);
+
     res.setHeader('Cache-Control', 'private, max-age=300');
     return res.json({
+      artist: resolvedArtist,
       tracks: visibleCombined.slice(0, 24),
+      albums,
+      similarArtists,
       quotaLimited: quotaStatus.quotaLimited,
       notice: quotaStatus.quotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
     });
@@ -1635,20 +1706,89 @@ async function startServer() {
   });
 
   app.post('/api/artists/:artistId/follow', requireAuth, (req: AuthedRequest, res) => {
-    const artist = aurixDb.state.artists.find((a) => a.id === req.params.artistId);
-    if (!artist) return res.status(404).json({ error: 'Artist not found.' });
+    const artistId = String(req.params.artistId || '').trim().slice(0, 100);
+    if (!artistId) return res.status(400).json({ error: 'Invalid artist id.' });
+
+    const bodySchema = z.object({
+      artistName: z.string().trim().min(1).max(120).optional(),
+      avatarUrl: z.string().max(600).optional(),
+      region: z.string().max(60).optional(),
+      genres: z.array(z.string().max(40)).max(6).optional(),
+    });
+    const parsedBody = bodySchema.safeParse(req.body ?? {});
+
+    let artist = aurixDb.state.artists.find((a) => a.id === artistId);
+    if (!artist) {
+      const dirArtist = INDIAN_DIRECTORY_ARTISTS.find((a) => a.id === artistId);
+      if (dirArtist) {
+        artist = { ...dirArtist };
+        aurixDb.state.artists.push(artist);
+      } else {
+        const trackMatch = aurixDb.state.tracks.find((t) => t.artistId === artistId);
+        const fallbackName =
+          (parsedBody.success ? parsedBody.data.artistName : undefined) ||
+          trackMatch?.artistName ||
+          (artistId.startsWith('yt-art-')
+            ? artistId.replace(/^yt-art-/, '').replace(/-/g, ' ').trim()
+            : '');
+        if (!fallbackName) {
+          return res.status(404).json({ error: 'Artist not found.' });
+        }
+        const slug =
+          fallbackName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || artistId;
+        artist = {
+          id: artistId,
+          name: fallbackName,
+          slug,
+          avatarUrl:
+            (parsedBody.success && parsedBody.data.avatarUrl && isSafeMediaUrl(parsedBody.data.avatarUrl)
+              ? parsedBody.data.avatarUrl
+              : '') || trackMatch?.coverUrl || '',
+          bio: `${fallbackName} · Followed on AURIX`,
+          followerCount: 0,
+          monthlyListeners: 0,
+          region:
+            (parsedBody.success ? parsedBody.data.region : undefined) ||
+            trackMatch?.region ||
+            'India',
+          genres:
+            (parsedBody.success && parsedBody.data.genres?.length
+              ? parsedBody.data.genres
+              : undefined) || (trackMatch?.genre ? [trackMatch.genre] : ['Music']),
+          verified: true,
+        };
+        aurixDb.state.artists.push(artist);
+      }
+    }
+
+    const targetArtist = artist;
     const uid = req.user!.id;
     const list = aurixDb.state.follows[uid] ?? [];
-    const exists = list.includes(artist.id);
+    const exists = list.includes(targetArtist.id);
     if (exists) {
-      aurixDb.state.follows[uid] = list.filter((id) => id !== artist.id);
-      artist.followerCount = Math.max(0, artist.followerCount - 1);
+      aurixDb.state.follows[uid] = list.filter((id) => id !== targetArtist.id);
+      targetArtist.followerCount = Math.max(0, targetArtist.followerCount - 1);
     } else {
-      aurixDb.state.follows[uid] = [artist.id, ...list];
-      artist.followerCount += 1;
+      aurixDb.state.follows[uid] = [targetArtist.id, ...list];
+      targetArtist.followerCount += 1;
     }
+    aurixDb.syncArtistFollowSupabase({
+      userId: uid,
+      artistId: targetArtist.id,
+      artistName: targetArtist.name,
+      avatarUrl: targetArtist.avatarUrl,
+      following: !exists,
+    });
     aurixDb.save();
-    res.json({ follows: aurixDb.state.follows[uid], following: !exists, followerCount: artist.followerCount });
+    res.json({
+      follows: aurixDb.state.follows[uid],
+      following: !exists,
+      followerCount: targetArtist.followerCount,
+      artist: targetArtist,
+    });
   });
 
   const playlistSchema = z.object({
@@ -2095,6 +2235,9 @@ async function startServer() {
     room.messages[0].roomId = room.id;
 
     aurixDb.state.jamRooms.unshift(room);
+    if (req.user) {
+      aurixDb.recordUserJamParticipation(req.user.id);
+    }
     aurixDb.save();
 
     if (req.user) {
@@ -2556,6 +2699,30 @@ async function startServer() {
         }
       },
     }));
+
+    // Daily followed-artist release monitor (uses cached iTunes lookup, 0 YouTube Search API calls)
+    const triggerReleaseCheck = () => {
+      void runArtistReleaseCheckCycle({
+        users: aurixDb.state.users,
+        follows: aurixDb.state.follows,
+        artists: aurixDb.state.artists,
+        tracks: aurixDb.state.tracks,
+        existingAlerts: aurixDb.getArtistReleaseAlerts(),
+        addAlert: (record) => aurixDb.addArtistReleaseAlert(record),
+        addNotification: (uid, category, title, body) =>
+          aurixDb.addNotification(uid, category, title, body),
+        pushDeps: {
+          subscriptions: aurixDb.state.pushSubscriptions ?? [],
+          deliveryLog: aurixDb.state.pushDeliveryLog ?? [],
+          removeSubscriptionByEndpoint: (endpoint) => aurixDb.removePushSubscription(endpoint),
+          recordDelivery: (entry) => aurixDb.recordPushDelivery(entry),
+        },
+      }).catch(() => {});
+    };
+    const initialReleaseTimer = setTimeout(triggerReleaseCheck, 45_000);
+    if (typeof initialReleaseTimer.unref === 'function') initialReleaseTimer.unref();
+    const dailyReleaseTimer = setInterval(triggerReleaseCheck, 24 * 60 * 60 * 1000);
+    if (typeof dailyReleaseTimer.unref === 'function') dailyReleaseTimer.unref();
   });
 }
 

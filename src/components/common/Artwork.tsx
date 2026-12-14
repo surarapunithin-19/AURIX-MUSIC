@@ -49,6 +49,7 @@ export const Artwork: React.FC<ArtworkProps> = ({
       src={src}
       alt={alt}
       loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`object-cover bg-[#171717] shrink-0 ${radiusMap[rounded]} ${className}`}

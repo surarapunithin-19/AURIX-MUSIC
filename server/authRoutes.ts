@@ -1400,6 +1400,9 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       if (typeof p.notifyArtistReleases === 'boolean') {
         user.preferences.notifyArtistReleases = p.notifyArtistReleases;
       }
+      if (typeof p.hideBadgesFromFriends === 'boolean') {
+        user.preferences.hideBadgesFromFriends = p.hideBadgesFromFriends;
+      }
       if (typeof p.quietHoursEnabled === 'boolean') {
         user.preferences.quietHoursEnabled = p.quietHoursEnabled;
       }

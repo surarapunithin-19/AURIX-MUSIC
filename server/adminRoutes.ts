@@ -22,6 +22,7 @@ import type { AuthManager, AuthedRequest } from './authRoutes.ts';
 import {
   fetchIndustryTrendingFeed,
   normalizeIndustryFilter,
+  prewarmIndustryTrending,
 } from './industryTrending.ts';
 import { clearHomeTrendingDerivedCaches } from './homeRoutes.ts';
 import {
@@ -91,7 +92,8 @@ const clearTrackCacheSchema = z.object({
 });
 
 const refreshTrendingSchema = z.object({
-  industry: z.enum(['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood']).optional(),
+  industry: z.enum(['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood', 'rebelwood']).optional(),
+  refreshAll: z.boolean().optional(),
 });
 
 const blockContentSchema = z.object({
@@ -917,17 +919,41 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
 
   app.post('/api/admin/trending/refresh', requireAdmin, async (req: AuthedRequest, res) => {
     const parsed = refreshTrendingSchema.safeParse(req.body ?? {});
+    const refreshAll = Boolean(parsed.success && parsed.data.refreshAll);
     const targetIndustry = normalizeIndustryFilter(parsed.success ? parsed.data.industry : 'all');
     await aurixDb.clearTrendingCachesPersisted();
     clearHomeTrendingDerivedCaches();
-    const refreshed = await fetchIndustryTrendingFeed(targetIndustry, {
+
+    const refreshDeps = {
       cachedCatalog: aurixDb.state.tracks,
-      getCachedMatch: (t, a) => aurixDb.getCachedVideoMatch(t, a),
-      onMatchedVideo: (t, a, track) => aurixDb.saveCachedVideoMatch(t, a, track),
-      onResolvedTracks: (tracks) => {
+      getCachedMatch: (t: string, a: string) => aurixDb.getCachedVideoMatch(t, a),
+      onMatchedVideo: (t: string, a: string, track: Track) => aurixDb.saveCachedVideoMatch(t, a, track),
+      onResolvedTracks: (tracks: Track[]) => {
         if (aurixDb.ensureTracksCached(tracks) > 0) aurixDb.save();
       },
-    });
+      forceRefresh: true,
+    };
+
+    if (refreshAll) {
+      const summary = await prewarmIndustryTrending(refreshDeps);
+      aurixDb.addAuditLog(
+        aurixDb.sanitizeUser(req.user!, { isOwnerAdmin: true }),
+        'TRENDING_FORCE_REFRESHED',
+        'trending',
+        'all-plus-rebelwood',
+        `Refreshed all trending (${summary.industriesWarmed.join(', ')}; ${summary.totalTracks} tracks)`,
+        { ipAddress: extractTrustedClientIp(req), outcome: 'allowed' }
+      );
+      return res.json({
+        ok: true,
+        industry: 'all',
+        industries: summary.industriesWarmed,
+        count: summary.totalTracks,
+        cachedAt: new Date().toISOString(),
+      });
+    }
+
+    const refreshed = await fetchIndustryTrendingFeed(targetIndustry, refreshDeps);
     aurixDb.addAuditLog(
       aurixDb.sanitizeUser(req.user!, { isOwnerAdmin: true }),
       'TRENDING_FORCE_REFRESHED',

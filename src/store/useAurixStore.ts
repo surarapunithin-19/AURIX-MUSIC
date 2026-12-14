@@ -29,6 +29,7 @@ import {
 import { clearAllUserLocalCaches } from '../utils/userCacheCleanup';
 import { jamSyncService } from '../services/jamSyncService';
 import type {
+  AchievementsSummary,
   Album,
   Artist,
   ConsolePanelDescriptor,
@@ -51,6 +52,7 @@ import type {
 import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from '../utils/audioSync';
 import { loadKeepScreenOnPref, saveKeepScreenOnPref } from '../utils/wakeLock';
 import { matchesNotInterested } from '../utils/industryTrending';
+import type { RebelwoodSortMode, RebelwoodViewMode } from '../utils/rebelwood';
 import {
   buildTasteProfile,
   GUEST_HISTORY_STORAGE_KEY,
@@ -125,6 +127,9 @@ interface AurixStore {
   homeFeed: HomeFeedResponse | null;
   homeFeedLoading: boolean;
   trendingIndustry: IndustryFilter;
+  rebelwoodSort: RebelwoodSortMode;
+  rebelwoodView: RebelwoodViewMode;
+  rebelwoodIncludeBgm: boolean;
   tastePrefs: TastePrefsState;
   notInterestedTrackIds: string[];
   notInterestedArtists: string[];
@@ -147,6 +152,7 @@ interface AurixStore {
   isSearchInputFocused: boolean;
   wakingServer: boolean;
   sectionStatus: HomeSectionStatusMap;
+  achievements: AchievementsSummary | null;
 
   setNav: (nav: NavSection) => void;
   openConsolePanel: () => void;
@@ -169,6 +175,9 @@ interface AurixStore {
   addRecentSearch: (term: string) => void;
   setReduceEffects: (enabled: boolean) => void;
   setTrendingIndustry: (industry: IndustryFilter) => void;
+  setRebelwoodSort: (sort: RebelwoodSortMode) => void;
+  setRebelwoodView: (view: RebelwoodViewMode) => void;
+  setRebelwoodIncludeBgm: (includeBgm: boolean) => void;
   openSongMenu: (track: Track) => void;
   openShareSong: (track: Track, lyricLines?: string[]) => void;
   openShareLyrics: (track: Track) => void;
@@ -211,7 +220,12 @@ interface AurixStore {
   setUser: (user: UserProfile | null) => void;
 
   toggleFavourite: (trackId: string, trackSnapshot?: Track) => Promise<void>;
-  toggleFollowArtist: (artistId: string) => Promise<void>;
+  toggleFollowArtist: (
+    artistId: string,
+    meta?: { artistName?: string; avatarUrl?: string; region?: string; genres?: string[] }
+  ) => Promise<void>;
+  setAchievements: (summary: AchievementsSummary | null) => void;
+  syncAchievements: (opts?: { silent?: boolean }) => Promise<AchievementsSummary | null>;
   mergeCatalogTracks: (newTracks: Track[]) => void;
   createPlaylist: (payload: {
     title: string;
@@ -260,7 +274,11 @@ const VALID_INDUSTRIES = new Set<IndustryFilter>([
   'bollywood',
   'kollywood',
   'sandalwood',
+  'rebelwood',
 ]);
+const REBELWOOD_SORT_STORAGE_KEY = 'aurix_rebelwood_sort_v1';
+const REBELWOOD_VIEW_STORAGE_KEY = 'aurix_rebelwood_view_v1';
+const REBELWOOD_BGM_STORAGE_KEY = 'aurix_rebelwood_bgm_v1';
 
 function loadSavedTrendingIndustry(): IndustryFilter {
   if (typeof window === 'undefined') return 'all';
@@ -271,6 +289,35 @@ function loadSavedTrendingIndustry(): IndustryFilter {
     // Ignore storage errors
   }
   return 'all';
+}
+
+function loadSavedRebelwoodSort(): RebelwoodSortMode {
+  if (typeof window === 'undefined') return 'latest';
+  try {
+    const val = window.localStorage.getItem(REBELWOOD_SORT_STORAGE_KEY);
+    return val === 'popular' ? 'popular' : 'latest';
+  } catch {
+    return 'latest';
+  }
+}
+
+function loadSavedRebelwoodView(): RebelwoodViewMode {
+  if (typeof window === 'undefined') return 'list';
+  try {
+    const val = window.localStorage.getItem(REBELWOOD_VIEW_STORAGE_KEY);
+    return val === 'by-movie' ? 'by-movie' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function loadSavedRebelwoodIncludeBgm(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(REBELWOOD_BGM_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
 }
 
 function loadCachedCatalog() {
@@ -420,6 +467,9 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   homeFeed: initialHomeFeed,
   homeFeedLoading: false,
   trendingIndustry: initialTrendingIndustry,
+  rebelwoodSort: loadSavedRebelwoodSort(),
+  rebelwoodView: loadSavedRebelwoodView(),
+  rebelwoodIncludeBgm: loadSavedRebelwoodIncludeBgm(),
   tastePrefs: initialTastePrefs,
   notInterestedTrackIds: initialNotInterested.trackIds,
   notInterestedArtists: initialNotInterested.artists,
@@ -449,6 +499,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     featuredPicks: initialFeaturedPicks.length > 0,
     jamRooms: initialJamRooms.length > 0,
   }),
+  achievements: null,
 
   setNav: (nav) => set({ activeNav: nav, consoleOpen: false, isSearchInputFocused: false }),
 
@@ -581,6 +632,45 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     void get().fetchTrendingSection(true, clean);
   },
 
+  setRebelwoodSort: (sort) => {
+    const clean: RebelwoodSortMode = sort === 'popular' ? 'popular' : 'latest';
+    set({ rebelwoodSort: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(REBELWOOD_SORT_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setRebelwoodView: (view) => {
+    const clean: RebelwoodViewMode = view === 'by-movie' ? 'by-movie' : 'list';
+    set({ rebelwoodView: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(REBELWOOD_VIEW_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setRebelwoodIncludeBgm: (includeBgm) => {
+    const clean = Boolean(includeBgm);
+    set({ rebelwoodIncludeBgm: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(REBELWOOD_BGM_STORAGE_KEY, clean ? 'true' : 'false');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    if (get().trendingIndustry === 'rebelwood') {
+      void get().fetchTrendingSection(true, 'rebelwood');
+    }
+  },
+
   openSongMenu: (track) => {
     get().mergeCatalogTracks([track]);
     set({ activeSheet: { kind: 'song-menu', track } });
@@ -680,6 +770,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
               get().fetchSuggestionsSection(true),
               get().fetchSongOfTheDay(true),
               get().refreshFriendsActivity(true),
+              get().syncAchievements({ silent: true }),
             ]);
             return;
           } catch (err) {
@@ -695,6 +786,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
                 consoleOpen: false,
                 friendsActivity: [],
                 songOfTheDay: null,
+                achievements: null,
                 homeFeed: s.homeFeed
                   ? { ...s.homeFeed, madeForYou: [], topArtists: [] }
                   : null,
@@ -889,6 +981,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
             aurixApi.fetchHomeTrending(
               {
                 industry: activeIndustry,
+                includeBgm: activeIndustry === 'rebelwood' ? s.rebelwoodIncludeBgm : undefined,
+                sort: activeIndustry === 'rebelwood' ? s.rebelwoodSort : undefined,
                 notInterestedTrackIds: s.notInterestedTrackIds,
                 notInterestedArtists: s.notInterestedArtists,
               },
@@ -916,6 +1010,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
                 cachedAt: res.cachedAt ?? new Date().toISOString(),
                 quotaLimited: res.quotaLimited,
                 notice: res.notice,
+                includeBgm: activeIndustry === 'rebelwood' ? s.rebelwoodIncludeBgm : undefined,
               },
             },
           },
@@ -1259,6 +1354,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
         notInterestedArtists: [],
         consolePanel: null,
         consoleOpen: false,
+        achievements: null,
       });
     }
     await configureSessionAfterAuth(res.token, res.expiresAt);
@@ -1295,6 +1391,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       notifications: [],
       friendRequests: [],
       homeFeed: null,
+      achievements: null,
     });
     await get().bootstrap();
     get().pushToast(`Welcome to AURIX, ${res.user.displayName}`);
@@ -1331,6 +1428,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       notInterestedTrackIds: [],
       notInterestedArtists: [],
       recentSearches: ['Anirudh Ravichander', 'A.R. Rahman', 'Arijit Singh', 'Shreya Ghoshal'],
+      achievements: null,
     });
     await get().bootstrap();
     get().pushToast('Signed out');
@@ -1359,6 +1457,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       playlists: [],
       homeFeed: null,
       songOfTheDay: null,
+      achievements: null,
       tastePrefs: { preferredArtists: [], onboardingCompleted: false },
       notInterestedTrackIds: [],
       notInterestedArtists: [],
@@ -1393,23 +1492,66 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     }
   },
 
-  toggleFollowArtist: async (artistId) => {
+  toggleFollowArtist: async (artistId, meta) => {
     if (!get().user) {
       set({ authModalOpen: true });
       get().pushToast('Sign in to follow artists');
       return;
     }
     try {
-      const res = await aurixApi.toggleFollowArtist(artistId);
-      set((s) => ({
-        follows: res.follows,
-        artists: s.artists.map((a) =>
-          a.id === artistId ? { ...a, followerCount: res.followerCount } : a
-        ),
-      }));
+      const existing = get().artists.find((a) => a.id === artistId);
+      const res = await aurixApi.toggleFollowArtist(artistId, {
+        artistName: meta?.artistName || existing?.name,
+        avatarUrl: meta?.avatarUrl || existing?.avatarUrl,
+        region: meta?.region || existing?.region,
+        genres: meta?.genres || existing?.genres,
+      });
+      set((s) => {
+        const hasArtist = s.artists.some((a) => a.id === artistId);
+        const nextArtists = hasArtist
+          ? s.artists.map((a) =>
+              a.id === artistId
+                ? {
+                    ...a,
+                    ...(res.artist ?? {}),
+                    followerCount: res.followerCount,
+                  }
+                : a
+            )
+          : res.artist
+            ? [...s.artists, { ...res.artist, followerCount: res.followerCount }]
+            : s.artists;
+        return {
+          follows: res.follows,
+          artists: nextArtists,
+        };
+      });
       get().pushToast(res.following ? 'Following artist' : 'Unfollowed artist');
     } catch (err) {
       get().pushToast(err instanceof Error ? err.message : 'Action failed', 'error');
+    }
+  },
+
+  setAchievements: (summary) => set({ achievements: summary }),
+
+  syncAchievements: async (opts) => {
+    if (!get().user) return null;
+    try {
+      const timeZone =
+        typeof Intl !== 'undefined'
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone
+          : undefined;
+      const tzOffsetMinutes = new Date().getTimezoneOffset();
+      const res = await aurixApi.syncAchievements({ timeZone, tzOffsetMinutes });
+      set({ achievements: res.summary });
+      if (!opts?.silent && Array.isArray(res.newlyUnlocked) && res.newlyUnlocked.length > 0) {
+        for (const badge of res.newlyUnlocked) {
+          get().pushToast(`Badge unlocked: ${badge.title}`);
+        }
+      }
+      return res.summary;
+    } catch {
+      return null;
     }
   },
 

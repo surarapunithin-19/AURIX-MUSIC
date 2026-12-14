@@ -2,7 +2,9 @@ import React, { useState } from 'react';
 import {
   Check,
   Info,
+  ListEnd,
   ListPlus,
+  ListStart,
   Loader2,
   Mic2,
   Moon,
@@ -30,7 +32,7 @@ export const SongOptionsMenuSheet: React.FC<SongOptionsMenuSheetProps> = ({
   track,
   onClose,
 }) => {
-  const { openSleepTimer, playTrack } = usePlayer();
+  const { openSleepTimer, playTrack, playNext, addToEnd } = usePlayer();
   const {
     favourites,
     libraryTrackIds,
@@ -147,6 +149,36 @@ export const SongOptionsMenuSheet: React.FC<SongOptionsMenuSheetProps> = ({
           <span className="truncate flex-1">
             {isInLibrary ? 'Added to Library' : 'Add to Library'}
           </span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            triggerHapticTap(10);
+            playNext(track);
+            onClose();
+          }}
+          data-testid="song-menu-play-next"
+          className="liquid-glass-row w-full flex items-center gap-3.5 px-3 text-left text-[15px] font-medium text-white focus-visible:outline focus-visible:outline-white/70"
+        >
+          <ListStart className="w-5 h-5 shrink-0 text-white/90" />
+          <span className="truncate flex-1">Play Next</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            triggerHapticTap(10);
+            addToEnd(track);
+            onClose();
+          }}
+          data-testid="song-menu-add-to-queue"
+          className="liquid-glass-row w-full flex items-center gap-3.5 px-3 text-left text-[15px] font-medium text-white focus-visible:outline focus-visible:outline-white/70"
+        >
+          <ListEnd className="w-5 h-5 shrink-0 text-white/90" />
+          <span className="truncate flex-1">Add to End of Queue</span>
         </button>
 
         <button

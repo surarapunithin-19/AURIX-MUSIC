@@ -250,6 +250,8 @@ import {
   classifyTrackIndustry,
   cleanYouTubeSongTitle,
   extractRealArtistName,
+  FOUR_INDUSTRIES,
+  INDUSTRY_OPTIONS,
   isExcludedTrendingCandidate,
   matchesNotInterested,
 } from '../../src/utils/industryTrending';
@@ -259,9 +261,22 @@ import {
   fetchIndustryTrendingFeed,
   hydrateIndustryTrendingCache,
   INDUSTRY_CACHE_TTL_MS,
+  normalizeIndustryFilter,
   prewarmIndustryTrending,
+  REBELWOOD_CACHE_TTL_MS,
   startTrendingPrewarmScheduler,
 } from '../../server/industryTrending';
+import {
+  dedupeRebelwoodTracks,
+  formatRebelwoodSongTitle,
+  groupRebelwoodByMovie,
+  isBgmOrScoreTrack,
+  isDiscoverablePrabhasTeluguAlbum,
+  normalizeRebelwoodTrackFromLookup,
+  PRABHAS_SEED_FILMS,
+  selectBestAlbumForSeedFilm,
+  sortRebelwoodTracks,
+} from '../../src/utils/rebelwood';
 import { StaleWhileRevalidateCache } from '../../server/homeCache';
 import { registerHomeRoutes } from '../../server/homeRoutes';
 import {
@@ -346,10 +361,12 @@ import {
 import type {
   Album,
   Artist,
+  ArtistReleaseAlertRecord,
   FilmIndustry,
   JamRoom,
   ListeningHistoryEntry,
   Playlist,
+  PlaylistImportUsageRecord,
   PushDeliveryLogEntry,
   SongOfTheDayRecord,
   StoredPushSubscription,
@@ -358,6 +375,26 @@ import type {
   UserPreferences,
   UserProfile,
 } from '../../src/types/aurix';
+import {
+  computeFriendBlend,
+  formatFriendBlendForViewer,
+  getRemainingDailyImports,
+  matchImportedPlaylistItems,
+  MAX_DAILY_PLAYLIST_IMPORTS,
+  MAX_PLAYLIST_IMPORT_TRACKS,
+  parseYouTubePlaylistUrl,
+} from '../../server/blendAndImport';
+import {
+  ACHIEVEMENT_BADGES,
+  evaluateAchievementsForUser,
+} from '../../src/utils/achievements';
+import {
+  clearArtistReleaseCacheForTest,
+  fetchRecentItunesReleasesForArtist,
+  MAX_RELEASE_ALERTS_PER_USER_PER_DAY,
+  runArtistReleaseCheckCycle,
+} from '../../server/releaseMonitor';
+import { registerFeatureRoutes } from '../../server/featureRoutes';
 
 test('formatDuration formats valid and invalid seconds consistently', () => {
   assert.equal(formatDuration(0), '0:00');
@@ -6841,6 +6878,8 @@ test('prewarmIndustryTrending warms all four industries and hydrates across serv
     cachedCatalog: seededCatalog,
     fetchAppleRss: async () => [],
     fetchItunesIndustry: async () => [],
+    fetchItunesAlbums: async () => [],
+    fetchItunesAlbumTracks: async () => [],
     fetchLabelPlaylist: async () => ({ videos: [] }),
   });
 
@@ -6869,6 +6908,8 @@ test('prewarmIndustryTrending warms all four industries and hydrates across serv
       return [];
     },
     fetchItunesIndustry: async () => [],
+    fetchItunesAlbums: async () => [],
+    fetchItunesAlbumTracks: async () => [],
     fetchLabelPlaylist: async () => ({ videos: [] }),
   });
   const elapsedMs = Date.now() - t0;
@@ -6886,6 +6927,8 @@ test('prewarmIndustryTrending warms all four industries and hydrates across serv
       cachedCatalog: seededCatalog,
       fetchAppleRss: async () => [],
       fetchItunesIndustry: async () => [],
+      fetchItunesAlbums: async () => [],
+      fetchItunesAlbumTracks: async () => [],
       fetchLabelPlaylist: async () => ({ videos: [] }),
     }),
     { intervalMs: INDUSTRY_CACHE_TTL_MS }
@@ -7645,5 +7688,1073 @@ test('Supabase account persistence: atomic signup rollback, remote duplicate che
     aurixDb.save();
   }
 });
+
+// =====================================================================
+// NEW FEATURES SUITE: Blend, Playlist Import, Queue, Achievements, Releases
+// =====================================================================
+
+function makeFeatureTrack(id: string, title: string, artistName: string, extra?: Partial<Track>): Track {
+  const videoId = `vid${id.replace(/[^a-zA-Z0-9]/g, '').padEnd(8, '0').slice(0, 8)}`;
+  return {
+    id,
+    albumId: `alb-${id}`,
+    albumTitle: extra?.albumTitle ?? 'Featured Album',
+    artistId: extra?.artistId ?? `art-${artistName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    artistName,
+    title,
+    durationSeconds: extra?.durationSeconds ?? 210,
+    source: 'youtube',
+    youtubeVideoId: extra?.youtubeVideoId ?? videoId,
+    audioUrl: `youtube:${extra?.youtubeVideoId ?? videoId}`,
+    coverUrl: `https://i.ytimg.com/vi/${extra?.youtubeVideoId ?? videoId}/hqdefault.jpg`,
+    genre: extra?.genre ?? 'Pop',
+    moods: extra?.moods ?? ['chill'],
+    region: extra?.region ?? 'India',
+    industry: extra?.industry,
+    playCount: 10,
+    approvalStatus: 'approved',
+    rights: {
+      licenseType: 'Official',
+      rightsHolder: 'Label',
+      territories: ['WORLDWIDE'],
+      verified: true,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...extra,
+  };
+}
+
+function makeFeatureUser(id: string, username: string, displayName: string, extra?: Partial<UserProfile>): UserProfile & { passwordHash: string } {
+  return {
+    id,
+    email: `${username}@example.com`,
+    username,
+    displayName,
+    avatarUrl: '',
+    bio: 'AURIX Listener',
+    favouriteGenres: ['Pop'],
+    roles: ['listener'],
+    isSuspended: false,
+    isOnline: true,
+    currentTrackId: null,
+    passwordHash: '$2b$10$dummyhashdummyhashdummyhashdummyhashdummyhashdu',
+    preferences: {
+      showListeningActivity: 'friends',
+      allowFriendRequests: 'everyone',
+      allowJamInvites: 'friends',
+      publicPlaylistsDefault: true,
+      appearOnline: true,
+      notifyFriendRequests: true,
+      notifyJamInvites: true,
+      notifyArtistReleases: true,
+      keepScreenOn: false,
+      privateSession: false,
+      quietHoursEnabled: false,
+      quietHoursStart: '23:00',
+      quietHoursEnd: '07:00',
+      hideBadgesFromFriends: false,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...extra,
+  };
+}
+
+function makeFeatureHistory(id: string, userId: string, trackId: string, playedAt: string, listenedSeconds = 180): ListeningHistoryEntry {
+  return {
+    id,
+    userId,
+    trackId,
+    progressSeconds: listenedSeconds,
+    durationSeconds: 210,
+    qualified: true,
+    skipped: false,
+    playedAt,
+  };
+}
+
+test('computeFriendBlend computes taste match, top 3 shared artists, daily seed, and leaks zero raw history', () => {
+  const viewer = makeFeatureUser('usr-a', 'alice_m', 'Alice');
+  const friend = makeFeatureUser('usr-b', 'bob_m', 'Bob');
+  const t1 = makeFeatureTrack('trk-1', 'Kesariya', 'Arijit Singh', { industry: 'bollywood', genre: 'Bollywood' });
+  const t2 = makeFeatureTrack('trk-2', 'Naatu Naatu', 'Anirudh Ravichander', { industry: 'tollywood', genre: 'Tollywood' });
+  const t3 = makeFeatureTrack('trk-3', 'Hukum', 'Anirudh Ravichander', { industry: 'kollywood', genre: 'Kollywood' });
+  const t4 = makeFeatureTrack('trk-4', 'Perfect', 'Ed Sheeran', { genre: 'Pop' });
+  const t5 = makeFeatureTrack('trk-5', 'Arabic Kuthu', 'Anirudh Ravichander', { industry: 'kollywood', genre: 'Kollywood' });
+  const t6 = makeFeatureTrack('trk-6', 'Chaleya', 'Arijit Singh', { industry: 'bollywood', genre: 'Bollywood' });
+  const t7 = makeFeatureTrack('trk-7', 'Sapta Sagaradaache', 'Charan Raj', { industry: 'sandalwood', genre: 'Sandalwood' });
+  const t8 = makeFeatureTrack('trk-8', 'Shape of You', 'Ed Sheeran', { genre: 'Pop' });
+  const catalog = [t1, t2, t3, t4, t5, t6, t7, t8];
+
+  const history: ListeningHistoryEntry[] = [
+    makeFeatureHistory('h1', 'usr-a', 'trk-1', '2026-10-01T10:00:00.000Z', 180),
+    makeFeatureHistory('h2', 'usr-a', 'trk-2', '2026-10-01T10:05:00.000Z', 180),
+    makeFeatureHistory('h3', 'usr-a', 'trk-4', '2026-10-01T10:10:00.000Z', 180),
+    makeFeatureHistory('h4', 'usr-b', 'trk-1', '2026-10-01T11:00:00.000Z', 190),
+    makeFeatureHistory('h5', 'usr-b', 'trk-3', '2026-10-01T11:05:00.000Z', 190),
+    makeFeatureHistory('h6', 'usr-b', 'trk-8', '2026-10-01T11:10:00.000Z', 190),
+  ];
+
+  const blend = computeFriendBlend({
+    viewer,
+    friend,
+    history,
+    viewerFavourites: ['trk-7'],
+    friendFavourites: ['trk-7'],
+    catalogTracks: catalog,
+    nowMs: Date.parse('2026-10-02T12:00:00.000Z'),
+  });
+
+  assert.equal(blend.dateKey, '2026-10-02');
+  assert.ok(blend.matchPercent >= 24 && blend.matchPercent <= 98);
+  assert.equal(blend.sharedArtists.length <= 3, true);
+  assert.equal(blend.sharedArtists.includes('Arijit Singh'), true);
+  assert.equal(blend.sharedArtists.includes('Anirudh Ravichander'), true);
+  assert.ok(blend.tracks.length >= 6);
+
+  const formatted = formatFriendBlendForViewer({ blend, friend });
+  assert.equal('history' in formatted, false);
+  assert.equal(JSON.stringify(formatted).includes('11:05:00.000Z'), false);
+});
+
+test('parseYouTubePlaylistUrl, matchImportedPlaylistItems, and getRemainingDailyImports enforce caps and reject mixes/non-YT', () => {
+  const validYtm = parseYouTubePlaylistUrl('https://music.youtube.com/playlist?list=PL1234567890abcdef');
+  assert.equal(validYtm.ok, true);
+  if (validYtm.ok) {
+    assert.equal(validYtm.playlistId, 'PL1234567890abcdef');
+  }
+
+  const validYt = parseYouTubePlaylistUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabcdef1234567890');
+  assert.equal(validYt.ok, true);
+
+  const mixUrl = parseYouTubePlaylistUrl('https://music.youtube.com/watch?v=abc&list=RDAMVMabc1234567');
+  assert.equal(mixUrl.ok, false);
+
+  const nonYt = parseYouTubePlaylistUrl('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M');
+  assert.equal(nonYt.ok, false);
+
+  const cachedTrack = makeFeatureTrack('trk-cat-1', 'Kesariya', 'Arijit Singh', { youtubeVideoId: 'BddP6PYo2gs' });
+  const cacheHitTrack = makeFeatureTrack('trk-cache-2', 'Heeriye', 'Jasleen Royal', { youtubeVideoId: 'RLzC55ai0eo' });
+
+  const matched = matchImportedPlaylistItems({
+    items: [
+      {
+        videoId: 'BddP6PYo2gs',
+        title: 'Kesariya (Audio)',
+        artistName: 'Arijit Singh',
+        track: null,
+      },
+      {
+        videoId: 'differentVidId',
+        title: 'Heeriye',
+        artistName: 'Jasleen Royal',
+        track: null,
+      },
+      {
+        videoId: 'privateVid00',
+        title: 'Private Song',
+        artistName: 'Unknown',
+        embeddable: false,
+        track: null,
+      },
+    ],
+    catalogTracks: [cachedTrack],
+    getCachedVideoMatch: (t, a) => (t.includes('Heeriye') && a.includes('Jasleen') ? cacheHitTrack : null),
+  });
+
+  assert.equal(matched.items.length, 3);
+  assert.equal(matched.items[0].matchedSource, 'catalog');
+  assert.equal(matched.items[1].matchedSource, 'cache');
+  assert.equal(matched.items[2].playable, false);
+  assert.equal(matched.tracks.length, 2);
+
+  // Enforce 100-song cap
+  const over100 = Array.from({ length: 120 }, (_, i) => ({
+    videoId: `vidImport${String(i).padStart(3, '0')}`,
+    title: `Song ${i}`,
+    artistName: 'Artist X',
+    track: makeFeatureTrack(`trk-i-${i}`, `Song ${i}`, 'Artist X', {
+      youtubeVideoId: `vidImport${String(i).padStart(3, '0')}`,
+    }),
+  }));
+  const capped = matchImportedPlaylistItems({ items: over100, catalogTracks: [] });
+  assert.equal(capped.items.length, MAX_PLAYLIST_IMPORT_TRACKS);
+  assert.equal(capped.tracks.length, MAX_PLAYLIST_IMPORT_TRACKS);
+
+  // Enforce 5/day usage quota
+  const usageRecords: PlaylistImportUsageRecord[] = [
+    { userId: 'usr-u1', dateKey: '2026-10-02', count: MAX_DAILY_PLAYLIST_IMPORTS, updatedAt: '2026-10-02T10:00:00.000Z' },
+  ];
+  const quotaExceeded = getRemainingDailyImports({
+    usageRecords,
+    userId: 'usr-u1',
+    dateKey: '2026-10-02',
+  });
+  assert.equal(quotaExceeded.allowed, false);
+  assert.equal(quotaExceeded.remaining, 0);
+});
+
+test('computeListeningStreak and evaluateAchievementsForUser respect user timezone and evaluate all 6 badges', () => {
+  // 2026-10-10T19:00:00.000Z is 2026-10-11 00:30 AM in Asia/Kolkata (+05:30)!
+  const tInd0 = makeFeatureTrack('t-tol', 'S1', 'A1', { industry: 'tollywood' });
+  const tInd1 = makeFeatureTrack('t-bol', 'S2', 'A2', { industry: 'bollywood' });
+  const tInd2 = makeFeatureTrack('t-kol', 'S3', 'A3', { industry: 'kollywood' });
+  const tInd3 = makeFeatureTrack('t-san', 'S4', 'A4', { industry: 'sandalwood' });
+
+  const history: ListeningHistoryEntry[] = [
+    // 7 consecutive days in Asia/Kolkata ending 2026-10-11 (using 19:00 UTC on Oct 4..10 -> Oct 5..11 00:30 IST!)
+    ...Array.from({ length: 7 }, (_, i) =>
+      makeFeatureHistory(
+        `st-${i}`,
+        'usr-ach',
+        i === 0 ? 't-tol' : i === 1 ? 't-bol' : i === 2 ? 't-kol' : 't-san',
+        new Date(Date.UTC(2026, 9, 4 + i, 19, 30, 0)).toISOString(),
+        120
+      )
+    ),
+  ];
+
+  // Add 93 more plays on Oct 11 daytime IST so total = 100 qualified plays
+  for (let i = 0; i < 93; i += 1) {
+    history.push(makeFeatureHistory(`extra-${i}`, 'usr-ach', 't-tol', '2026-10-11T08:00:00.000Z', 95));
+  }
+
+  const nowMs = Date.parse('2026-10-11T09:00:00.000Z');
+  const istResult = evaluateAchievementsForUser({
+    userId: 'usr-ach',
+    history,
+    catalogTracks: [tInd0, tInd1, tInd2, tInd3],
+    acceptedFriendsCount: 5,
+    hasJoinedOrHostedJam: true,
+    nowMs,
+    timeZone: 'Asia/Kolkata',
+  });
+
+  assert.equal(ACHIEVEMENT_BADGES.length, 6);
+  assert.equal(istResult.summary.streakDays, 7);
+  assert.equal(istResult.summary.lastActiveDateKey, '2026-10-11');
+  assert.equal(istResult.summary.unlockedCount, 6);
+  assert.equal(istResult.summary.nextBadge, null);
+  assert.equal(istResult.summary.badges.every((b) => b.unlocked), true);
+
+  // Verify partial progress calculates nextBadge cleanly when fewer badges are unlocked
+  const partialResult = evaluateAchievementsForUser({
+    userId: 'usr-ach',
+    history: history.slice(0, 4),
+    catalogTracks: [tInd0, tInd1, tInd2, tInd3],
+    acceptedFriendsCount: 2,
+    hasJoinedOrHostedJam: false,
+    nowMs,
+    timeZone: 'Asia/Kolkata',
+  });
+  assert.equal(partialResult.summary.unlockedCount, 2); // explorer (4 industries) + night_owl (01:00 IST)
+  assert.ok(partialResult.summary.nextBadge !== null);
+  assert.ok(partialResult.summary.nextBadge!.percent > 0 && partialResult.summary.nextBadge!.percent < 100);
+});
+
+test('runArtistReleaseCheckCycle caches iTunes per-artist checks for 12h, deduplicates, and caps at 3 release notifications per user/day', async () => {
+  clearArtistReleaseCacheForTest();
+  let fetchCalls = 0;
+  const fakeFetch = (async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        results: [
+          { trackId: 1001, trackName: 'Drop One', collectionName: 'Single', artistName: 'Anirudh Ravichander', releaseDate: '2026-10-10T10:00:00.000Z', artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg' },
+          { trackId: 1002, trackName: 'Drop Two', collectionName: 'Single', artistName: 'Anirudh Ravichander', releaseDate: '2026-10-09T10:00:00.000Z', artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg' },
+          { trackId: 1003, trackName: 'Drop Three', collectionName: 'Single', artistName: 'Anirudh Ravichander', releaseDate: '2026-10-08T10:00:00.000Z', artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg' },
+          { trackId: 1004, trackName: 'Drop Four (Capped)', collectionName: 'Single', artistName: 'Anirudh Ravichander', releaseDate: '2026-10-07T10:00:00.000Z', artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg' },
+        ],
+      }),
+    } as Response;
+  }) as unknown as typeof fetch;
+
+  const u1 = makeFeatureUser('usr-r1', 'relfan1', 'Release Fan');
+  const artist: Artist = {
+    id: 'art-ani',
+    name: 'Anirudh Ravichander',
+    slug: 'anirudh-ravichander',
+    avatarUrl: '',
+    bio: 'Composer',
+    verified: true,
+    region: 'India',
+    genres: ['Kollywood'],
+    followerCount: 10,
+    monthlyListeners: 1000,
+    industries: ['kollywood'],
+  };
+  const alerts: ArtistReleaseAlertRecord[] = [];
+  const notifications: Array<{ userId: string; category: string; title: string; body: string }> = [];
+  const nowMs = Date.parse('2026-10-11T10:00:00.000Z');
+
+  // Direct cache check: 2 calls within 12h hit iTunes only once
+  await fetchRecentItunesReleasesForArtist({ artistId: artist.id, artistName: artist.name, nowMs, fetchFn: fakeFetch });
+  await fetchRecentItunesReleasesForArtist({ artistId: artist.id, artistName: artist.name, nowMs: nowMs + 60_000, fetchFn: fakeFetch });
+  assert.equal(fetchCalls, 1);
+
+  const cycle1 = await runArtistReleaseCheckCycle({
+    users: [u1],
+    follows: { [u1.id]: [artist.id] },
+    artists: [artist],
+    tracks: [],
+    existingAlerts: alerts,
+    addAlert: (rec) => alerts.push(rec),
+    addNotification: (userId, category, title, body) => notifications.push({ userId, category, title, body }),
+    fetchFn: fakeFetch,
+    nowMs,
+  });
+
+  assert.equal(cycle1.alertsSent, MAX_RELEASE_ALERTS_PER_USER_PER_DAY);
+  assert.equal(notifications.length, 3);
+  assert.equal(notifications[0].title, 'New song from Anirudh Ravichander');
+
+  // Re-running on same day respects dedupe & 3/day cap -> 0 new notifications
+  const cycle2 = await runArtistReleaseCheckCycle({
+    users: [u1],
+    follows: { [u1.id]: [artist.id] },
+    artists: [artist],
+    tracks: [],
+    existingAlerts: alerts,
+    addAlert: (rec) => alerts.push(rec),
+    addNotification: (userId, category, title, body) => notifications.push({ userId, category, title, body }),
+    fetchFn: fakeFetch,
+    nowMs: nowMs + 60 * 60 * 1000,
+  });
+  assert.equal(cycle2.alertsSent, 0);
+  clearArtistReleaseCacheForTest();
+});
+
+test('Feature HTTP routes enforce accepted-friend Blends, hide-badges privacy, Queue persistence, and Preview/Commit import with 0 search.list', async () => {
+  const usersBackup = [...aurixDb.state.users];
+  const friendshipsBackup = [...aurixDb.state.friendships];
+  const playlistsBackup = [...aurixDb.state.playlists];
+  const tracksBackup = [...aurixDb.state.tracks];
+  const historyBackup = [...aurixDb.state.listeningHistory];
+  const queuesBackup = structuredClone(aurixDb.state.userQueues);
+  const playlistImportUsageBackup = structuredClone(aurixDb.state.playlistImportUsage ?? []);
+  const friendBlendsBackup = structuredClone(aurixDb.state.friendBlends);
+  const userAchievementsBackup = structuredClone(aurixDb.state.userAchievements);
+  const origFetch = globalThis.fetch;
+  const prevYtKey = process.env.YOUTUBE_API_KEY;
+
+  const uViewer = makeFeatureUser('usr-fv-1', 'fviewer', 'Feature Viewer');
+  const uFriend = makeFeatureUser('usr-fv-2', 'ffriend', 'Feature Friend');
+  const uStranger = makeFeatureUser('usr-fv-3', 'fstranger', 'Stranger User');
+  const t1 = makeFeatureTrack('trk-ft-1', 'Kesariya', 'Arijit Singh', { youtubeVideoId: 'BddP6PYo2gs' });
+  const t2 = makeFeatureTrack('trk-ft-2', 'Hukum', 'Anirudh Ravichander', { youtubeVideoId: '1F3hm6MfR1k' });
+
+  let server: http.Server | null = null;
+  try {
+    process.env.YOUTUBE_API_KEY = 'test-yt-key-for-import';
+    const youtubeUrlsCalled: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('googleapis.com/youtube/v3/')) {
+        youtubeUrlsCalled.push(urlStr);
+        if (urlStr.includes('/playlistItems')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              items: [
+                {
+                  contentDetails: { videoId: 'BddP6PYo2gs' },
+                  snippet: {
+                    title: 'Kesariya (Audio)',
+                    videoOwnerChannelTitle: 'Arijit Singh',
+                    resourceId: { videoId: 'BddP6PYo2gs' },
+                  },
+                },
+              ],
+            }),
+          } as Response;
+        }
+        if (urlStr.includes('/playlists')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              items: [{ snippet: { title: 'Roadtrip Playlist' } }],
+            }),
+          } as Response;
+        }
+        if (urlStr.includes('/videos')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              items: [
+                {
+                  id: 'BddP6PYo2gs',
+                  snippet: { title: 'Kesariya', channelTitle: 'Arijit Singh', publishedAt: '2025-01-01T00:00:00Z' },
+                  contentDetails: { duration: 'PT4M28S' },
+                  status: { embeddable: true },
+                  statistics: { viewCount: '100000' },
+                },
+              ],
+            }),
+          } as Response;
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    aurixDb.state.users = [uViewer, uFriend, uStranger];
+    aurixDb.state.playlistImportUsage = (aurixDb.state.playlistImportUsage ?? []).filter(
+      (u) => !u.userId.startsWith('usr-fv-')
+    );
+    aurixDb.state.friendships = [
+      {
+        userA: uViewer.id,
+        userB: uFriend.id,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    aurixDb.state.tracks = [t1, t2];
+    aurixDb.state.listeningHistory = [
+      makeFeatureHistory('fh-1', uViewer.id, t1.id, new Date().toISOString(), 180),
+      makeFeatureHistory('fh-2', uFriend.id, t2.id, new Date().toISOString(), 180),
+    ];
+
+    const app = express();
+    app.use(express.json());
+    const auth = createAuthManager({
+      sessionSecret: 'feature-routes-test-secret-0123456789abcdef',
+      allowedOrigins: new Set(),
+      isProduction: false,
+    });
+    registerAuthRoutes(app, auth);
+    registerFeatureRoutes(app, {
+      auth,
+      rateLimit: () => (_req, _res, next) => next(),
+      resolvePublicOrigin: () => 'http://127.0.0.1:3000',
+      invalidateHomeFeedForUser: () => {},
+    });
+
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Create a session token directly for uViewer
+    const viewerSession = await auth.issueSessionToken(uViewer.id, 'bearer', {
+      deviceName: 'Test Browser',
+      ipAddress: '127.0.0.1',
+    });
+    const authHeaders = {
+      Authorization: `Bearer ${viewerSession.token}`,
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'AURIX-App',
+    };
+
+    // 1. Blend blocked for non-friend (403) and works for accepted friend (200 + save 201)
+    const nonFriendBlend = await origFetch(`${baseUrl}/api/friends/${uStranger.id}/blend`, { headers: authHeaders });
+    assert.equal(nonFriendBlend.status, 403);
+
+    const friendBlendRes = await origFetch(`${baseUrl}/api/friends/${uFriend.id}/blend`, { headers: authHeaders });
+    assert.equal(friendBlendRes.status, 200);
+    const friendBlendJson = (await friendBlendRes.json()) as { blend: { matchPercent: number; tracks: Track[] } };
+    assert.ok(friendBlendJson.blend.matchPercent >= 24);
+    assert.ok(friendBlendJson.blend.tracks.length >= 2);
+
+    const saveBlendRes = await origFetch(`${baseUrl}/api/friends/${uFriend.id}/blend/save`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Our Daily Blend' }),
+    });
+    assert.equal(saveBlendRes.status, 201);
+
+    // 2. Friend badges honor hideBadgesFromFriends toggle
+    const badgesVisible = await origFetch(`${baseUrl}/api/friends/${uFriend.id}/badges`, { headers: authHeaders });
+    assert.equal(badgesVisible.status, 200);
+    const bvJson = (await badgesVisible.json()) as { hidden: boolean; badges: unknown[] };
+    assert.equal(bvJson.hidden, false);
+    assert.equal(bvJson.badges.length, 6);
+
+    uFriend.preferences.hideBadgesFromFriends = true;
+    const badgesHidden = await origFetch(`${baseUrl}/api/friends/${uFriend.id}/badges`, { headers: authHeaders });
+    assert.equal(badgesHidden.status, 200);
+    const bhJson = (await badgesHidden.json()) as { hidden: boolean; badges: unknown[] };
+    assert.equal(bhJson.hidden, true);
+    assert.equal(bhJson.badges.length, 0);
+
+    // 3. Persistent queue round-trip
+    const putQ = await origFetch(`${baseUrl}/api/queue`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ queue: [t1, t2], currentIndex: 1 }),
+    });
+    assert.equal(putQ.status, 200);
+    const getQ = await origFetch(`${baseUrl}/api/queue`, { headers: authHeaders });
+    assert.equal(getQ.status, 200);
+    const qJson = (await getQ.json()) as { queue: Track[]; currentIndex: number };
+    assert.equal(qJson.queue.length, 2);
+    assert.equal(qJson.currentIndex, 1);
+
+    // 4. Playlist import link validation + preview contract (exact ImportedPlaylistPreview shape & 0 search.list)
+    const badMix = await origFetch(`${baseUrl}/api/playlists/import/preview`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: 'https://music.youtube.com/watch?v=abc&list=RDAMVM123456789' }),
+    });
+    assert.equal(badMix.status, 400);
+
+    const previewRes = await origFetch(`${baseUrl}/api/playlists/import/preview`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: 'https://music.youtube.com/playlist?list=PLabcdef1234567890' }),
+    });
+    assert.equal(previewRes.status, 200);
+    const previewJson = (await previewRes.json()) as {
+      preview: {
+        title: string;
+        sourceUrl: string;
+        totalItemsFound: number;
+        tracks: Track[];
+        remainingDailyImports: number;
+      };
+    };
+    assert.equal(previewJson.preview.title, 'Roadtrip Playlist');
+    assert.equal(previewJson.preview.totalItemsFound, 1);
+    assert.equal(previewJson.preview.tracks.length, 1);
+    assert.equal(previewJson.preview.remainingDailyImports, 4);
+    assert.equal(
+      youtubeUrlsCalled.some((u) => u.includes('/youtube/v3/search')),
+      false,
+      'Import playlist must NEVER call YouTube search.list'
+    );
+
+    const commitRes = await origFetch(`${baseUrl}/api/playlists/import/commit`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'My Imported Mix',
+        tracks: [t1, t2],
+      }),
+    });
+    assert.equal(commitRes.status, 201);
+    const commitJson = (await commitRes.json()) as { playlist: Playlist; importedCount: number };
+    assert.equal(commitJson.importedCount, 2);
+    assert.equal(commitJson.playlist.title, 'My Imported Mix');
+  } finally {
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    globalThis.fetch = origFetch;
+    if (prevYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = prevYtKey;
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.friendships = friendshipsBackup;
+    aurixDb.state.playlists = playlistsBackup;
+    aurixDb.state.tracks = tracksBackup;
+    aurixDb.state.listeningHistory = historyBackup;
+    aurixDb.state.userQueues = queuesBackup;
+    aurixDb.state.playlistImportUsage = playlistImportUsageBackup;
+    aurixDb.state.friendBlends = friendBlendsBackup;
+    aurixDb.state.userAchievements = userAchievementsBackup;
+    aurixDb.save();
+  }
+});
+
+test('Rebelwood chip config, film-to-soundtrack matching, dub/remix/BGM filtering, sorting, and movie grouping work cleanly', () => {
+  assert.deepEqual(FOUR_INDUSTRIES, ['tollywood', 'bollywood', 'kollywood', 'sandalwood']);
+  assert.equal(INDUSTRY_OPTIONS.length, 6);
+  assert.equal(INDUSTRY_OPTIONS[4]?.id, 'sandalwood');
+  assert.equal(INDUSTRY_OPTIONS[5]?.id, 'rebelwood');
+  assert.equal(INDUSTRY_OPTIONS[5]?.sectionTitle, 'Trending in Rebelwood');
+  assert.equal(normalizeIndustryFilter('rebelwood'), 'rebelwood');
+
+  const billaFilm = PRABHAS_SEED_FILMS.find((f) => f.canonicalTitle === 'Billa')!;
+  const bestBilla = selectBestAlbumForSeedFilm(
+    [
+      {
+        collectionId: 101,
+        collectionName: 'Billa (Tamil)',
+        artistName: 'Yuvan Shankar Raja',
+        primaryGenreName: 'Tamil',
+        releaseDate: '2007-11-01T00:00:00Z',
+        trackCount: 6,
+      },
+      {
+        collectionId: 102,
+        collectionName: 'Billa (Original Motion Picture Soundtrack)',
+        artistName: 'Mani Sharma',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2009-03-20T00:00:00Z',
+        trackCount: 6,
+      },
+    ],
+    billaFilm
+  );
+  assert.equal(bestBilla?.collectionId, 102);
+
+  const kalkiFilm = PRABHAS_SEED_FILMS.find((f) => f.canonicalTitle === 'Kalki 2898 AD')!;
+  const bestKalki = selectBestAlbumForSeedFilm(
+    [
+      {
+        collectionId: 201,
+        collectionName: 'Kalki 2898 AD (Hindi)',
+        artistName: 'Santhosh Narayanan',
+        primaryGenreName: 'Bollywood',
+        releaseDate: '2024-06-20T00:00:00Z',
+        trackCount: 5,
+      },
+      {
+        collectionId: 202,
+        collectionName: 'Kalki 2898 AD (Telugu)',
+        artistName: 'Santhosh Narayanan',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2024-06-20T00:00:00Z',
+        trackCount: 5,
+      },
+    ],
+    kalkiFilm
+  );
+  assert.equal(bestKalki?.collectionId, 202);
+
+  const salaarFilm = PRABHAS_SEED_FILMS.find((f) => f.canonicalTitle === 'Salaar: Part 1')!;
+  const bestSalaar = selectBestAlbumForSeedFilm(
+    [
+      {
+        collectionId: 251,
+        collectionName: 'Salaar Pt. 1 - Ceasefire (Original Backgroud Score)',
+        artistName: 'Ravi Basrur',
+        primaryGenreName: 'Soundtrack',
+        releaseDate: '2024-05-02T07:00:00Z',
+        trackCount: 65,
+      },
+      {
+        collectionId: 252,
+        collectionName: 'Salaar Cease Fire - Telugu (Original Motion Picture Soundtrack)',
+        artistName: 'Ravi Basrur & Krishna Kanth',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2024-01-03T08:00:00Z',
+        trackCount: 7,
+      },
+    ],
+    salaarFilm
+  );
+  assert.equal(bestSalaar?.collectionId, 252);
+
+  const rajaSaabFilm = PRABHAS_SEED_FILMS.find((f) => f.canonicalTitle === 'The Raja Saab')!;
+  const bestRajaSaab = selectBestAlbumForSeedFilm(
+    [
+      {
+        collectionId: 261,
+        collectionName: 'The Rajasaab (Original Motion Picture Soundtrack) - TELUGU - EP',
+        artistName: 'S.S. Thaman, Ramajogayya Sastry, Krishna Kanth & Kasarla Shyam',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2026-01-09T08:00:00Z',
+        trackCount: 5,
+      },
+    ],
+    rajaSaabFilm
+  );
+  assert.equal(bestRajaSaab?.collectionId, 261);
+
+  // Auto-discovery picks up new Prabhas Telugu soundtrack while rejecting dubs, compilations & known films
+  const knownNorms = new Set(['kalki 2898 ad', 'varsham']);
+  assert.equal(
+    isDiscoverablePrabhasTeluguAlbum(
+      {
+        collectionId: 301,
+        collectionName: 'New Prabhas Epic (Original Motion Picture Soundtrack)',
+        artistName: 'Prabhas & S. Thaman',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2026-08-15T00:00:00Z',
+      },
+      knownNorms
+    ).accepted,
+    true
+  );
+  assert.equal(
+    isDiscoverablePrabhasTeluguAlbum(
+      {
+        collectionId: 302,
+        collectionName: 'New Prabhas Epic (Hindi)',
+        artistName: 'Prabhas',
+        primaryGenreName: 'Hindi',
+        releaseDate: '2026-08-15T00:00:00Z',
+      },
+      knownNorms
+    ).accepted,
+    false
+  );
+  assert.equal(
+    isDiscoverablePrabhasTeluguAlbum(
+      {
+        collectionId: 303,
+        collectionName: 'Darling Prabhas',
+        artistName: 'Various Artists',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2012-01-01T00:00:00Z',
+      },
+      knownNorms
+    ).accepted,
+    false
+  );
+
+  // Title formatting, remix/karaoke rejection, BGM detection, and cross-version dedupe
+  assert.equal(
+    formatRebelwoodSongTitle('Bhairava Anthem (From "Kalki 2898 AD") [Telugu]', 'Kalki 2898 AD'),
+    'Bhairava Anthem (From "Kalki 2898 AD")'
+  );
+  assert.equal(isBgmOrScoreTrack('Salaar Climax BGM', 'Salaar'), true);
+  assert.equal(isBgmOrScoreTrack('Sooreede', 'Salaar: Part 1'), false);
+
+  const vocalTrack = normalizeRebelwoodTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 9001,
+      collectionId: 202,
+      trackName: 'Bhairava Anthem',
+      artistName: 'Diljit Dosanjh & Santhosh Narayanan',
+      collectionName: 'Kalki 2898 AD (Telugu)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      releaseDate: '2024-06-20T00:00:00Z',
+      trackTimeMillis: 195_000,
+    },
+    movieTitle: 'Kalki 2898 AD',
+    movieYear: 2024,
+    fallbackComposers: ['Santhosh Narayanan'],
+    itunesRank: 1,
+  });
+  const bgmTrack = normalizeRebelwoodTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 9002,
+      collectionId: 202,
+      trackName: 'Theme of Kalki (Original Background Score)',
+      artistName: 'Santhosh Narayanan',
+      collectionName: 'Kalki 2898 AD (Telugu)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      releaseDate: '2024-06-20T00:00:00Z',
+      trackTimeMillis: 110_000,
+    },
+    movieTitle: 'Kalki 2898 AD',
+    movieYear: 2024,
+    fallbackComposers: ['Santhosh Narayanan'],
+    itunesRank: 2,
+  });
+  const remixRejected = normalizeRebelwoodTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 9003,
+      collectionId: 202,
+      trackName: 'Bhairava Anthem (DJ Remix)',
+      artistName: 'DJ Mix',
+      collectionName: 'Kalki 2898 AD (Telugu)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      releaseDate: '2024-06-20T00:00:00Z',
+      trackTimeMillis: 195_000,
+    },
+    movieTitle: 'Kalki 2898 AD',
+    movieYear: 2024,
+    fallbackComposers: ['Santhosh Narayanan'],
+    itunesRank: 3,
+  });
+  const duplicateSong = normalizeRebelwoodTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 9004,
+      collectionId: 202,
+      trackName: 'Bhairava Anthem (Telugu)',
+      artistName: 'Santhosh Narayanan',
+      collectionName: 'Kalki 2898 AD',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      releaseDate: '2024-06-20T00:00:00Z',
+      trackTimeMillis: 195_000,
+    },
+    movieTitle: 'Kalki 2898 AD',
+    movieYear: 2024,
+    fallbackComposers: ['Santhosh Narayanan'],
+    itunesRank: 5,
+  });
+
+  assert.ok(vocalTrack);
+  assert.equal(vocalTrack.isBgm, false);
+  assert.equal(vocalTrack.needsVideoResolution, true);
+  assert.equal(vocalTrack.title, 'Bhairava Anthem (From "Kalki 2898 AD")');
+  assert.ok(bgmTrack);
+  assert.equal(bgmTrack.isBgm, true);
+  assert.equal(remixRejected, null);
+  assert.ok(duplicateSong);
+
+  const olderMegaHit = normalizeRebelwoodTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 8001,
+      collectionId: 109,
+      trackName: 'Saahore Baahubali',
+      artistName: 'Daler Mehndi & M. M. Keeravani',
+      collectionName: 'Baahubali 2: The Conclusion',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      releaseDate: '2017-03-26T00:00:00Z',
+      trackTimeMillis: 205_000,
+    },
+    movieTitle: 'Baahubali 2: The Conclusion',
+    movieYear: 2017,
+    fallbackComposers: ['M. M. Keeravani'],
+    itunesRank: 1,
+  })!;
+  olderMegaHit.playCount = 950_000;
+
+  const deduped = dedupeRebelwoodTracks([vocalTrack, duplicateSong, olderMegaHit]);
+  assert.equal(deduped.length, 2);
+
+  const byLatest = sortRebelwoodTracks(deduped, 'latest');
+  assert.equal(byLatest[0].movieTitle, 'Kalki 2898 AD');
+  const byPopular = sortRebelwoodTracks(deduped, 'popular');
+  assert.equal(byPopular[0].movieTitle, 'Baahubali 2: The Conclusion');
+
+  const movieGroups = groupRebelwoodByMovie(deduped, 'latest');
+  assert.equal(movieGroups.length, 2);
+  assert.equal(movieGroups[0].movieTitle, 'Kalki 2898 AD');
+  assert.equal(movieGroups[0].movieYear, 2024);
+  assert.equal(movieGroups[1].movieTitle, 'Baahubali 2: The Conclusion');
+});
+
+test('Rebelwood server cache uses 24h TTL, 0 YouTube search calls, stale fallback, BGM toggle, and blocked-content filtering', async () => {
+  clearIndustryTrendingCacheForTest();
+  const origFetch = globalThis.fetch;
+  const prevYtKey = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = 'rebelwood-test-yt-key';
+  const youtubeCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    if (urlStr.includes('googleapis.com/youtube')) {
+      youtubeCalls.push(urlStr);
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  let albumSearches = 0;
+  let shouldFailItunes = false;
+  const mockSearchAlbums = async (term: string) => {
+    albumSearches += 1;
+    if (shouldFailItunes) throw new Error('iTunes offline');
+    const lower = term.toLowerCase();
+    if (lower.includes('kalki')) {
+      return [
+        {
+          collectionId: 5001,
+          collectionName: 'Kalki 2898 AD (Telugu)',
+          artistName: 'Santhosh Narayanan',
+          primaryGenreName: 'Telugu',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/kalki/100x100bb.jpg',
+          releaseDate: '2024-06-20T00:00:00Z',
+          trackCount: 4,
+        },
+      ];
+    }
+    if (lower.includes('mirchi')) {
+      return [
+        {
+          collectionId: 5002,
+          collectionName: 'Mirchi (Original Motion Picture Soundtrack)',
+          artistName: 'Devi Sri Prasad',
+          primaryGenreName: 'Telugu',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/mirchi/100x100bb.jpg',
+          releaseDate: '2013-01-05T00:00:00Z',
+          trackCount: 5,
+        },
+      ];
+    }
+    // Unreleased movies return empty (skipped gracefully)
+    return [];
+  };
+
+  const mockLookupTracks = async (collectionId: number) => {
+    if (shouldFailItunes) throw new Error('iTunes offline');
+    if (collectionId === 5001) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 7101,
+          collectionId: 5001,
+          trackName: 'Bhairava Anthem',
+          artistName: 'Santhosh Narayanan',
+          collectionName: 'Kalki 2898 AD (Telugu)',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/kalki/100x100bb.jpg',
+          releaseDate: '2024-06-20T00:00:00Z',
+          trackTimeMillis: 195_000,
+        },
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 7102,
+          collectionId: 5001,
+          trackName: 'Kalki Theme (BGM)',
+          artistName: 'Santhosh Narayanan',
+          collectionName: 'Kalki 2898 AD (Telugu)',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/kalki/100x100bb.jpg',
+          releaseDate: '2024-06-20T00:00:00Z',
+          trackTimeMillis: 115_000,
+        },
+      ];
+    }
+    if (collectionId === 5002) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 7201,
+          collectionId: 5002,
+          trackName: 'Mirchi',
+          artistName: 'Devi Sri Prasad',
+          collectionName: 'Mirchi (Original Motion Picture Soundtrack)',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/mirchi/100x100bb.jpg',
+          releaseDate: '2013-01-05T00:00:00Z',
+          trackTimeMillis: 245_000,
+        },
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 7202,
+          collectionId: 5002,
+          trackName: 'Mirchi (Karaoke)',
+          artistName: 'Karaoke Band',
+          collectionName: 'Mirchi',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/mirchi/100x100bb.jpg',
+          releaseDate: '2013-01-05T00:00:00Z',
+          trackTimeMillis: 245_000,
+        },
+      ];
+    }
+    return [];
+  };
+
+  try {
+    const t0 = 1_700_000_000_000;
+    // 1. Initial fetch (BGM excluded by default)
+    const first = await fetchIndustryTrendingFeed('rebelwood', {
+      nowMs: t0,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(first.industry, 'rebelwood');
+    assert.equal(first.tracks.length, 2); // Bhairava Anthem + Mirchi (BGM & Karaoke excluded)
+    assert.equal(first.tracks.some((t) => t.isBgm), false);
+    assert.equal(first.tracks[0].movieTitle, 'Kalki 2898 AD');
+    assert.equal(youtubeCalls.length, 0, 'Rebelwood must make ZERO YouTube API calls');
+
+    // 2. Within 24h TTL: serves from cache with zero new iTunes calls, and Include BGM returns BGM tracks
+    const searchesBeforeCacheHit = albumSearches;
+    const withBgm = await fetchIndustryTrendingFeed('rebelwood', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS - 60_000,
+      includeBgm: true,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(withBgm.fromCache, true);
+    assert.equal(withBgm.stale, false);
+    assert.equal(albumSearches, searchesBeforeCacheHit);
+    assert.equal(withBgm.tracks.length, 3);
+    assert.equal(withBgm.tracks.some((t) => t.isBgm), true);
+
+    // 3. Export & hydrate round-trips Rebelwood in persisted cache
+    const snapshot = exportIndustryTrendingCache();
+    assert.ok(snapshot.rebelwood && snapshot.rebelwood.tracks.length === 3);
+    clearIndustryTrendingCacheForTest();
+    assert.equal(hydrateIndustryTrendingCache(snapshot), 1);
+
+    // 4. Stale fallback if force refresh fails when >24h expired
+    shouldFailItunes = true;
+    const staleRes = await fetchIndustryTrendingFeed('rebelwood', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS + 10_000,
+      forceRefresh: true,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(staleRes.tracks.length, 2);
+
+    // 5. Blocked-content rule covers Rebelwood formatted song title ("Bhairava Anthem (From \"Kalki 2898 AD\")")
+    const afterBlock = filterBlockedTracks(staleRes.tracks, [
+      {
+        id: 'blk-1',
+        kind: 'song',
+        targetKey: 'song:meta:bhairava anthem',
+        title: 'Bhairava Anthem',
+        artistName: null,
+        blockedBy: 'admin',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(afterBlock.length, 1);
+    assert.equal(afterBlock[0].movieTitle, 'Mirchi');
+
+    // 6. Verify /api/home/trending?industry=rebelwood serves >20 tracks without truncating to 20
+    const manyTracks: Track[] = Array.from({ length: 28 }, (_, idx) => ({
+      id: `it-rw-${8000 + idx}`,
+      externalId: `itunes:rebelwood:${8000 + idx}`,
+      source: 'itunes',
+      needsVideoResolution: true,
+      albumId: `it-alb-${idx}`,
+      albumTitle: idx % 2 === 0 ? 'Salaar: Part 1' : 'Darling',
+      artistId: 'yt-art-ravi-basrur',
+      artistName: idx % 2 === 0 ? 'Ravi Basrur' : 'G. V. Prakash Kumar',
+      title: `Song ${idx + 1} (From "${idx % 2 === 0 ? 'Salaar: Part 1' : 'Darling'}")`,
+      durationSeconds: 210,
+      audioUrl: '',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+      genre: 'Tollywood',
+      moods: ['rebelwood', 'prabhas', 'tollywood'],
+      region: 'India',
+      industry: 'tollywood',
+      movieTitle: idx % 2 === 0 ? 'Salaar: Part 1' : 'Darling',
+      movieYear: idx % 2 === 0 ? 2023 : 2010,
+      isBgm: false,
+      itunesRank: idx + 1,
+      playCount: 50_000 - idx * 1000,
+      isTrending: true,
+      approvalStatus: 'approved',
+      isExternal: true,
+      externalSource: 'iTunes Catalog',
+      rights: {
+        licenseType: 'Official Music Catalog',
+        rightsHolder: 'Ravi Basrur',
+        territories: ['WORLDWIDE'],
+        verified: true,
+      },
+      createdAt: idx % 2 === 0 ? '2023-12-01T00:00:00Z' : '2010-04-23T00:00:00Z',
+    }));
+    hydrateIndustryTrendingCache({
+      rebelwood: {
+        tracks: manyTracks,
+        fetchedAtMs: Date.now(),
+        expiresAtMs: Date.now() + REBELWOOD_CACHE_TTL_MS,
+      },
+    });
+    const app = express();
+    registerHomeRoutes(app, {
+      attachOptionalAuth: (_req, _res, next) => next(),
+      rateLimit: () => (_req, _res, next) => next(),
+    });
+    const httpSrv = http.createServer(app);
+    await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (httpSrv.address() as { port: number }).port;
+      const resp = await origFetch(`http://127.0.0.1:${port}/api/home/trending?industry=rebelwood`);
+      assert.equal(resp.status, 200);
+      const json = (await resp.json()) as { industry: string; tracks: Track[] };
+      assert.equal(json.industry, 'rebelwood');
+      assert.equal(json.tracks.length, 28, 'Rebelwood must return full catalog (>20 tracks)');
+      assert.equal(json.tracks[0].movieYear, 2023, 'Default Rebelwood sort is latest movies first');
+    } finally {
+      await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = prevYtKey;
+    clearIndustryTrendingCacheForTest();
+  }
+});
+
 
 

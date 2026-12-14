@@ -3,17 +3,20 @@ import type {
   AdminAuditLog,
   Album,
   Artist,
+  ArtistReleaseAlertRecord,
   FriendRequest,
   JamRoom,
   ListeningHistoryEntry,
   ModerationReport,
   NotificationItem,
   Playlist,
+  PlaylistImportUsageRecord,
   SongOfTheDayRecord,
   StoredPushSubscription,
   Track,
   TrackLyrics,
   TransliterationCacheRecord,
+  UserAchievementsRecord,
   UserFeedbackEntry,
   UserPreferences,
   UserProfile,
@@ -466,6 +469,7 @@ function defaultUserPreferencesRow(raw?: Partial<UserPreferences> | null): UserP
     notifyJamStarted: raw?.notifyJamStarted !== false,
     notifyPlaylistInvite: raw?.notifyPlaylistInvite !== false,
     notifyArtistReleases: raw?.notifyArtistReleases !== false,
+    hideBadgesFromFriends: Boolean(raw?.hideBadgesFromFriends),
     quietHoursEnabled: Boolean(raw?.quietHoursEnabled),
     quietHoursStart: typeof raw?.quietHoursStart === 'string' ? raw.quietHoursStart : '23:00',
     quietHoursEnd: typeof raw?.quietHoursEnd === 'string' ? raw.quietHoursEnd : '07:00',
@@ -2388,6 +2392,201 @@ export async function deleteShareLinkFromSupabase(code: string): Promise<boolean
   );
   return Boolean(resp && resp.ok);
 }
+
+// ---------------------------------------------------------------------------
+// MIGRATION 0013 TABLES: BLENDS, QUEUES, PLAYLIST IMPORTS, ACHIEVEMENTS, FOLLOWS & RELEASES
+// ---------------------------------------------------------------------------
+
+export interface PersistedFriendBlendRow {
+  pairKey: string;
+  userA: string;
+  userB: string;
+  dateKey: string;
+  matchPercent: number;
+  sharedArtists: string[];
+  trackIds: string[];
+  tracksSnapshot: Track[];
+  updatedAt: string;
+}
+
+export interface PersistedUserQueueRow {
+  userId: string;
+  queueTracks: Track[];
+  currentIndex: number;
+  updatedAt: string;
+}
+
+export async function upsertFriendBlendToSupabase(row: PersistedFriendBlendRow): Promise<boolean> {
+  if (!isSupabaseConfigured() || !row.pairKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/friend_blends?on_conflict=pair_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4000,
+    body: [
+      {
+        pair_key: row.pairKey,
+        user_a: row.userA,
+        user_b: row.userB,
+        date_key: row.dateKey,
+        match_percent: row.matchPercent,
+        shared_artists: row.sharedArtists,
+        track_ids: row.trackIds,
+        tracks_snapshot: row.tracksSnapshot,
+        updated_at: row.updatedAt || new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertUserQueueToSupabase(row: PersistedUserQueueRow): Promise<boolean> {
+  if (!isSupabaseConfigured() || !row.userId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/user_queues?on_conflict=user_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4000,
+    body: [
+      {
+        user_id: row.userId,
+        queue_tracks: row.queueTracks.slice(0, 100),
+        current_index: row.currentIndex,
+        updated_at: row.updatedAt || new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadUserQueueFromSupabase(userId: string): Promise<PersistedUserQueueRow | null> {
+  if (!isSupabaseConfigured() || !userId) return null;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/user_queues?user_id=eq.${encodeURIComponent(userId)}&select=*&limit=1`,
+    { timeoutMs: 3500 }
+  );
+  if (!resp || !resp.ok) return null;
+  try {
+    const rows = (await resp.json()) as Array<{
+      user_id?: string;
+      queue_tracks?: Track[];
+      current_index?: number;
+      updated_at?: string;
+    }>;
+    const r = Array.isArray(rows) ? rows[0] : undefined;
+    if (!r?.user_id || !Array.isArray(r.queue_tracks)) return null;
+    return {
+      userId: String(r.user_id),
+      queueTracks: r.queue_tracks.slice(0, 100),
+      currentIndex: typeof r.current_index === 'number' ? r.current_index : -1,
+      updatedAt: r.updated_at || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertPlaylistImportUsageToSupabase(
+  record: PlaylistImportUsageRecord
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.userId || !record.dateKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/playlist_import_usage?on_conflict=user_id,date_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        id: `piu-${record.userId}-${record.dateKey}`,
+        user_id: record.userId,
+        date_key: record.dateKey,
+        import_count: record.count,
+        updated_at: record.updatedAt || new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertUserAchievementsToSupabase(
+  record: UserAchievementsRecord
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.userId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/user_achievements?on_conflict=user_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        user_id: record.userId,
+        unlocked_badges: record.unlockedBadges,
+        first_jam_at: record.firstJamAt ?? null,
+        updated_at: record.updatedAt || new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertArtistFollowToSupabase(params: {
+  userId: string;
+  artistId: string;
+  artistName: string;
+  avatarUrl: string;
+}): Promise<boolean> {
+  if (!isSupabaseConfigured() || !params.userId || !params.artistId) return false;
+  const resp = await supabaseRestRequest('/rest/v1/artist_follows?on_conflict=user_id,artist_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 3500,
+    body: [
+      {
+        user_id: params.userId,
+        artist_id: params.artistId,
+        artist_name: params.artistName || '',
+        avatar_url: params.avatarUrl || '',
+        created_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function deleteArtistFollowFromSupabase(
+  userId: string,
+  artistId: string
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !userId || !artistId) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/artist_follows?user_id=eq.${encodeURIComponent(userId)}&artist_id=eq.${encodeURIComponent(artistId)}`,
+    { method: 'DELETE', timeoutMs: 3500 }
+  );
+  return Boolean(resp && resp.ok);
+}
+
+export async function upsertArtistReleaseAlertToSupabase(
+  record: ArtistReleaseAlertRecord
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !record.userId || !record.releaseKey) return false;
+  const resp = await supabaseRestRequest(
+    '/rest/v1/artist_release_alerts?on_conflict=user_id,release_key',
+    {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      timeoutMs: 3500,
+      body: [
+        {
+          id: record.id,
+          user_id: record.userId,
+          artist_id: record.artistId,
+          artist_name: record.artistName,
+          release_key: record.releaseKey,
+          date_key: record.dateKey,
+          created_at: record.createdAt || new Date().toISOString(),
+        },
+      ],
+    }
+  );
+  return Boolean(resp && resp.ok);
+}
+
 
 
 

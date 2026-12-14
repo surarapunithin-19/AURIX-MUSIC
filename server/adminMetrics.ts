@@ -290,7 +290,12 @@ export function isTrackBlocked(
     if (item.title) {
       const blockedTitle = normalizeBlockText(item.title);
       const blockedArtist = normalizeBlockText(item.artistName);
-      if (blockedTitle && titleNorm === blockedTitle) {
+      const strippedTitleNorm = titleNorm.replace(/\s*\bfrom\b\s+.*$/, '').trim();
+      const titleMatched =
+        Boolean(blockedTitle) &&
+        (titleNorm === blockedTitle ||
+          (strippedTitleNorm.length >= 2 && strippedTitleNorm === blockedTitle));
+      if (titleMatched) {
         if (!blockedArtist || !artistNorm || artistNorm.includes(blockedArtist) || blockedArtist.includes(artistNorm)) {
           return true;
         }

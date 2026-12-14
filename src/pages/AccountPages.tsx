@@ -45,6 +45,7 @@ import { AvatarPickerModal } from '../components/common/AvatarPickerModal';
 import { PasswordStrengthMeter } from '../components/common/PasswordStrengthMeter';
 import { PWAInstallButton } from '../components/common/PWAInstallButton';
 import { UserAvatar } from '../components/common/UserAvatar';
+import { AchievementsPanel } from '../components/profile/AchievementsPanel';
 import { WrappedStatsPanel } from '../components/profile/WrappedStatsPanel';
 
 export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notifications' }> = ({
@@ -605,6 +606,16 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
                 className="w-4 h-4 accent-white"
               />
             </label>
+            <label className="flex items-center justify-between gap-4 cursor-pointer min-h-[36px]">
+              <span className="text-[#A0A0A0]">Hide badges from friends</span>
+              <input
+                type="checkbox"
+                data-testid="hide-badges-toggle"
+                checked={Boolean(user.preferences.hideBadgesFromFriends)}
+                onChange={(e) => void updatePref({ hideBadgesFromFriends: e.target.checked })}
+                className="w-4 h-4 accent-white"
+              />
+            </label>
           </div>
         </section>
 
@@ -1134,6 +1145,9 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
           </div>
         )}
       </div>
+
+      {/* Achievements & Streaks */}
+      <AchievementsPanel />
 
       {/* Wrapped Listening Stats */}
       <WrappedStatsPanel />

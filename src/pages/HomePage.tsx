@@ -1,16 +1,19 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
   Check,
   Compass,
+  Film,
   Heart,
   History,
+  ListMusic,
   ListPlus,
   Play,
   Radio,
   RotateCw,
   Search,
+  Shuffle,
   Sparkles,
   TrendingUp,
   UserCheck,
@@ -24,6 +27,7 @@ import {
   isResolvableCatalogTrack,
 } from '../utils/audioSync';
 import { INDUSTRY_OPTIONS } from '../utils/industryTrending';
+import { groupRebelwoodByMovie, sortRebelwoodTracks } from '../utils/rebelwood';
 import {
   buildTasteProfile,
   dedupeRecentHistory,
@@ -70,6 +74,12 @@ export const HomePage: React.FC = () => {
     sectionStatus,
     trendingIndustry,
     setTrendingIndustry,
+    rebelwoodSort,
+    setRebelwoodSort,
+    rebelwoodView,
+    setRebelwoodView,
+    rebelwoodIncludeBgm,
+    setRebelwoodIncludeBgm,
     tastePrefs,
     saveTastePreferences,
     markNotInterested,
@@ -88,6 +98,14 @@ export const HomePage: React.FC = () => {
   const [notInterestedTarget, setNotInterestedTarget] = useState<Track | null>(null);
   const cardHoldTimerRef = useRef<number | null>(null);
   const cardStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const chipRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  useEffect(() => {
+    const activeChip = chipRefs.current[trendingIndustry];
+    if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+      activeChip.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
+  }, [trendingIndustry]);
   const suppressCardClickRef = useRef(false);
 
   const trackMap = useMemo(() => {
@@ -160,6 +178,18 @@ export const HomePage: React.FC = () => {
       return true;
     });
   }, [homeFeed?.trendingIndia]);
+  const isRebelwoodActive = trendingIndustry === 'rebelwood';
+  const displayedTrendingTracks = useMemo(() => {
+    if (!isRebelwoodActive) return trendingIndia;
+    const base = rebelwoodIncludeBgm
+      ? trendingIndia
+      : trendingIndia.filter((t) => !t.isBgm);
+    return sortRebelwoodTracks(base, rebelwoodSort);
+  }, [isRebelwoodActive, trendingIndia, rebelwoodIncludeBgm, rebelwoodSort]);
+  const rebelwoodMovieGroups = useMemo(() => {
+    if (!isRebelwoodActive || rebelwoodView !== 'by-movie') return [];
+    return groupRebelwoodByMovie(displayedTrendingTracks, rebelwoodSort);
+  }, [isRebelwoodActive, rebelwoodView, displayedTrendingTracks, rebelwoodSort]);
   const activeIndustryOption =
     INDUSTRY_OPTIONS.find((opt) => opt.id === trendingIndustry) ?? INDUSTRY_OPTIONS[0];
   const topArtists = useMemo(() => {
@@ -739,8 +769,9 @@ export const HomePage: React.FC = () => {
         </motion.section>
       )}
 
-      {/* Four-Industry Trending Section (Tollywood, Bollywood, Kollywood, Sandalwood) */}
+      {/* Trending Section (All, Tollywood, Bollywood, Kollywood, Sandalwood, Rebelwood) */}
       {(trendingIndia.length > 0 ||
+        isRebelwoodActive ||
         sectionStatus.trending.status === 'loading' ||
         sectionStatus.trending.status === 'timeout' ||
         sectionStatus.trending.status === 'error' ||
@@ -773,13 +804,16 @@ export const HomePage: React.FC = () => {
           <div
             role="group"
             aria-label="Filter trending by film industry"
-            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+            className="flex items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {INDUSTRY_OPTIONS.map((opt) => {
               const active = trendingIndustry === opt.id;
               return (
                 <button
                   key={opt.id}
+                  ref={(el) => {
+                    chipRefs.current[opt.id] = el;
+                  }}
                   type="button"
                   aria-pressed={active}
                   onClick={() => setTrendingIndustry(opt.id)}
@@ -795,7 +829,108 @@ export const HomePage: React.FC = () => {
             })}
           </div>
 
-          {homeFeed?.quotaLimited && homeFeed.notice && (
+          {isRebelwoodActive && (
+            <div
+              data-testid="rebelwood-controls"
+              className="flex flex-wrap items-center justify-between gap-2 pt-0.5"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Sort control */}
+                <div
+                  role="group"
+                  aria-label="Sort Rebelwood songs"
+                  className="inline-flex items-center p-0.5 rounded-xl bg-white/[0.06] border border-white/[0.1]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={rebelwoodSort === 'latest'}
+                    data-testid="rebelwood-sort-latest"
+                    onClick={() => setRebelwoodSort('latest')}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
+                      rebelwoodSort === 'latest'
+                        ? 'bg-[#F5F5F7] text-[#08080A]'
+                        : 'text-[#C8C8D2] hover:text-white'
+                    }`}
+                  >
+                    Latest movies
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={rebelwoodSort === 'popular'}
+                    data-testid="rebelwood-sort-popular"
+                    onClick={() => setRebelwoodSort('popular')}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
+                      rebelwoodSort === 'popular'
+                        ? 'bg-[#F5F5F7] text-[#08080A]'
+                        : 'text-[#C8C8D2] hover:text-white'
+                    }`}
+                  >
+                    Most popular
+                  </button>
+                </div>
+
+                {/* View control */}
+                <div
+                  role="group"
+                  aria-label="Rebelwood view mode"
+                  className="inline-flex items-center p-0.5 rounded-xl bg-white/[0.06] border border-white/[0.1]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={rebelwoodView === 'list'}
+                    data-testid="rebelwood-view-list"
+                    onClick={() => setRebelwoodView('list')}
+                    className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
+                      rebelwoodView === 'list'
+                        ? 'bg-[#F5F5F7] text-[#08080A]'
+                        : 'text-[#C8C8D2] hover:text-white'
+                    }`}
+                  >
+                    <ListMusic className="w-3.5 h-3.5" />
+                    <span>Songs</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={rebelwoodView === 'by-movie'}
+                    data-testid="rebelwood-view-by-movie"
+                    onClick={() => setRebelwoodView('by-movie')}
+                    className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
+                      rebelwoodView === 'by-movie'
+                        ? 'bg-[#F5F5F7] text-[#08080A]'
+                        : 'text-[#C8C8D2] hover:text-white'
+                    }`}
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    <span>By movie</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Include BGM toggle */}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={rebelwoodIncludeBgm}
+                data-testid="rebelwood-include-bgm"
+                onClick={() => setRebelwoodIncludeBgm(!rebelwoodIncludeBgm)}
+                className={`glass-tap min-h-[36px] inline-flex items-center gap-2 px-3 py-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                  rebelwoodIncludeBgm
+                    ? 'bg-[#F5F5F7] text-[#08080A] border-transparent'
+                    : 'bg-white/[0.06] text-[#C8C8D2] border-white/[0.1] hover:text-white'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`w-2 h-2 rounded-full ${
+                    rebelwoodIncludeBgm ? 'bg-[#08080A]' : 'bg-[#8E8E98]'
+                  }`}
+                />
+                <span>Include BGM</span>
+              </button>
+            </div>
+          )}
+
+          {homeFeed?.quotaLimited && homeFeed.notice && !isRebelwoodActive && (
             <div
               role="status"
               data-testid="home-quota-notice"
@@ -806,7 +941,7 @@ export const HomePage: React.FC = () => {
             </div>
           )}
 
-          {sectionStatus.trending.status === 'loading' && trendingIndia.length === 0 ? (
+          {sectionStatus.trending.status === 'loading' && displayedTrendingTracks.length === 0 ? (
             <div
               data-testid="trending-skeleton"
               className="liquid-glass rounded-[24px] p-3 space-y-2.5"
@@ -815,7 +950,7 @@ export const HomePage: React.FC = () => {
                 <div key={n} className="h-14 rounded-xl aurix-skeleton" />
               ))}
             </div>
-          ) : trendingIndia.length === 0 &&
+          ) : displayedTrendingTracks.length === 0 &&
             (sectionStatus.trending.status === 'timeout' ||
               sectionStatus.trending.status === 'error') ? (
             <div
@@ -837,17 +972,118 @@ export const HomePage: React.FC = () => {
                 <span>Retry</span>
               </button>
             </div>
-          ) : trendingIndia.length > 0 ? (
+          ) : isRebelwoodActive && rebelwoodView === 'by-movie' && rebelwoodMovieGroups.length > 0 ? (
+            <div data-testid="rebelwood-by-movie-list" className="space-y-4">
+              {rebelwoodMovieGroups.map((group) => {
+                const handlePlayMovieAll = () => {
+                  if (group.tracks.length === 0) return;
+                  mergeCatalogTracks(group.tracks);
+                  playTrack(group.tracks[0], group.tracks);
+                };
+                const handleShuffleMovie = () => {
+                  if (group.tracks.length === 0) return;
+                  const copy = [...group.tracks];
+                  for (let i = copy.length - 1; i > 0; i -= 1) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [copy[i], copy[j]] = [copy[j], copy[i]];
+                  }
+                  mergeCatalogTracks(copy);
+                  playTrack(copy[0], copy);
+                };
+                return (
+                  <div
+                    key={`${group.movieTitle}-${group.movieYear}`}
+                    data-testid="rebelwood-movie-card"
+                    className="liquid-glass rounded-[24px] p-3.5 sm:p-4 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Artwork
+                          src={group.posterUrl}
+                          alt={`${group.movieTitle} poster`}
+                          className="w-16 h-16 sm:w-20 sm:h-20 shrink-0 ring-1 ring-white/15"
+                          rounded="xl"
+                        />
+                        <div className="min-w-0">
+                          <h3 className="text-base font-semibold text-[#F5F5F7] truncate">
+                            {group.movieTitle}
+                          </h3>
+                          <p className="text-xs text-[#A8A8B2] mt-0.5">
+                            {group.movieYear > 0 ? `${group.movieYear} · ` : ''}
+                            {group.tracks.length} {group.tracks.length === 1 ? 'song' : 'songs'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handlePlayMovieAll}
+                          className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white transition-colors whitespace-nowrap"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Play all</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleShuffleMovie}
+                          className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full liquid-glass-pill text-xs font-medium text-[#F5F5F7] hover:bg-white/15 transition-colors whitespace-nowrap"
+                        >
+                          <Shuffle className="w-3.5 h-3.5" />
+                          <span>Shuffle</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-white/[0.06] border-t border-white/[0.08] pt-1">
+                      {group.tracks.map((track, idx) => (
+                        <TrackRow
+                          key={track.id}
+                          track={track}
+                          index={idx}
+                          queueContext={group.tracks}
+                          subtitleExtra={group.movieYear > 0 ? String(group.movieYear) : undefined}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : displayedTrendingTracks.length > 0 ? (
             <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">
-              {trendingIndia.map((track, idx) => (
+              {displayedTrendingTracks.map((track, idx) => (
                 <TrackRow
                   key={track.id}
                   track={track}
                   index={idx}
-                  queueContext={trendingIndia}
-                  subtitleExtra={formatIndustryLabel(track.industry) || track.albumTitle}
+                  queueContext={displayedTrendingTracks}
+                  subtitleExtra={
+                    isRebelwoodActive
+                      ? track.movieYear
+                        ? `${track.movieTitle || track.albumTitle} · ${track.movieYear}`
+                        : track.movieTitle || track.albumTitle
+                      : formatIndustryLabel(track.industry) || track.albumTitle
+                  }
                 />
               ))}
+            </div>
+          ) : isRebelwoodActive ? (
+            <div
+              data-testid="rebelwood-empty"
+              className="liquid-glass rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
+            >
+              <p className="text-xs sm:text-sm text-[#B8B8C2]">
+                No Rebelwood songs are currently available. Try refreshing the list.
+              </p>
+              <button
+                type="button"
+                onClick={() => void retryHomeSection('trending')}
+                className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white transition-colors shrink-0"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                <span>Refresh</span>
+              </button>
             </div>
           ) : null}
         </motion.section>

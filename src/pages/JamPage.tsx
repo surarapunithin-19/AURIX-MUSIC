@@ -188,6 +188,7 @@ export const JamPage: React.FC = () => {
       await bootstrap();
       joinRoomById(res.room.id);
       pushToast(`Created Jam Room "${res.room.name}" (${res.room.roomCode})`);
+      void useAurixStore.getState().syncAchievements();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Unable to create Jam Room', 'error');
     } finally {
@@ -203,6 +204,7 @@ export const JamPage: React.FC = () => {
       setJoinCode('');
       joinRoomById(res.room.id);
       pushToast(`Joined "${res.room.name}"`);
+      void useAurixStore.getState().syncAchievements();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Room code not found', 'error');
     }

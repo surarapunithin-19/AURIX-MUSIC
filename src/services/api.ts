@@ -1,12 +1,16 @@
 import type {
+  AchievementBadge,
+  AchievementsSummary,
   AiPlaylistResult,
   Album,
   Artist,
   ConsolePanelDescriptor,
   DeviceSessionSummary,
   FriendActivityItem,
+  FriendBlend,
   FriendRequest,
   HomeFeedResponse,
+  ImportedPlaylistPreview,
   IndustryFilter,
   JamRoom,
   ListeningHistoryEntry,
@@ -566,7 +570,17 @@ export const aurixApi = {
   fetchArtistTracks(artistId: string, signal?: AbortSignal, artistName?: string) {
     const qs = artistName ? `?name=${encodeURIComponent(artistName)}` : '';
     return request<{
+      artist?: Artist | null;
       tracks: Track[];
+      albums?: Array<{
+        id: string;
+        title: string;
+        artistName: string;
+        coverUrl: string;
+        trackCount: number;
+        tracks: Track[];
+      }>;
+      similarArtists?: Artist[];
       quotaLimited?: boolean;
       notice?: string | null;
     }>(`/api/artists/${encodeURIComponent(artistId)}/tracks${qs}`, { signal });
@@ -647,6 +661,8 @@ export const aurixApi = {
   fetchHomeTrending(
     params: {
       industry?: IndustryFilter;
+      includeBgm?: boolean;
+      sort?: 'latest' | 'popular';
       notInterestedTrackIds?: string[];
       notInterestedArtists?: string[];
     } = {},
@@ -655,6 +671,12 @@ export const aurixApi = {
     const qs = new URLSearchParams();
     if (params.industry) {
       qs.set('industry', params.industry);
+    }
+    if (params.includeBgm) {
+      qs.set('includeBgm', '1');
+    }
+    if (params.sort) {
+      qs.set('sort', params.sort);
     }
     if (params.notInterestedTrackIds && params.notInterestedTrackIds.length > 0) {
       qs.set('notInterestedTrack', params.notInterestedTrackIds.slice(0, 60).join(','));
@@ -714,6 +736,8 @@ export const aurixApi = {
   fetchHomeFeed(
     params: {
       industry?: IndustryFilter;
+      includeBgm?: boolean;
+      sort?: 'latest' | 'popular';
       artists?: string[];
       notInterestedTrackIds?: string[];
       notInterestedArtists?: string[];
@@ -723,6 +747,12 @@ export const aurixApi = {
     const qs = new URLSearchParams();
     if (params.industry) {
       qs.set('industry', params.industry);
+    }
+    if (params.includeBgm) {
+      qs.set('includeBgm', '1');
+    }
+    if (params.sort) {
+      qs.set('sort', params.sort);
     }
     if (params.artists && params.artists.length > 0) {
       qs.set('artists', params.artists.join(','));
@@ -801,11 +831,19 @@ export const aurixApi = {
     });
   },
 
-  toggleFollowArtist(artistId: string) {
-    return request<{ follows: string[]; following: boolean; followerCount: number }>(
-      `/api/artists/${encodeURIComponent(artistId)}/follow`,
-      { method: 'POST' }
-    );
+  toggleFollowArtist(
+    artistId: string,
+    meta?: { artistName?: string; avatarUrl?: string; region?: string; genres?: string[] }
+  ) {
+    return request<{
+      follows: string[];
+      following: boolean;
+      followerCount: number;
+      artist?: Artist;
+    }>(`/api/artists/${encodeURIComponent(artistId)}/follow`, {
+      method: 'POST',
+      body: JSON.stringify(meta ?? {}),
+    });
   },
 
   createPlaylist(payload: {
@@ -1218,6 +1256,95 @@ export const aurixApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // Friend Blend & Badges
+  fetchFriendBlend(friendId: string, signal?: AbortSignal) {
+    return request<{ blend: FriendBlend }>(
+      `/api/friends/${encodeURIComponent(friendId)}/blend`,
+      { signal }
+    );
+  },
+
+  saveFriendBlend(friendId: string, payload?: { title?: string; isPublic?: boolean }) {
+    return request<{ playlist: Playlist }>(
+      `/api/friends/${encodeURIComponent(friendId)}/blend/save`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  fetchFriendBadges(friendId: string, signal?: AbortSignal) {
+    return request<{
+      hidden: boolean;
+      streakDays: number;
+      unlockedCount: number;
+      badges: AchievementBadge[];
+    }>(`/api/friends/${encodeURIComponent(friendId)}/badges`, { signal });
+  },
+
+  // YouTube / YT Music Playlist Import
+  previewPlaylistImport(url: string) {
+    return request<{ preview: ImportedPlaylistPreview }>('/api/playlists/import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+  },
+
+  commitPlaylistImport(payload: {
+    title: string;
+    description?: string;
+    isPublic?: boolean;
+    tracks: Track[];
+  }) {
+    return request<{ playlist: Playlist; importedCount: number }>('/api/playlists/import/commit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Persistent Queue
+  fetchUserQueue(signal?: AbortSignal) {
+    return request<{ queue: Track[]; currentIndex: number; updatedAt: string }>('/api/queue', {
+      cache: 'no-store',
+      signal,
+    });
+  },
+
+  saveUserQueue(queue: Track[], currentIndex: number) {
+    return request<{ queue: Track[]; currentIndex: number; updatedAt: string }>('/api/queue', {
+      method: 'PUT',
+      body: JSON.stringify({ queue, currentIndex }),
+    });
+  },
+
+  // Achievements & Streaks
+  fetchAchievements(
+    tz?: { timeZone?: string; tzOffsetMinutes?: number },
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    if (tz?.timeZone) qs.set('timeZone', tz.timeZone);
+    if (typeof tz?.tzOffsetMinutes === 'number') {
+      qs.set('tzOffsetMinutes', String(tz.tzOffsetMinutes));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ summary: AchievementsSummary; newlyUnlocked: AchievementBadge[] }>(
+      `/api/achievements${suffix}`,
+      { cache: 'no-store', signal }
+    );
+  },
+
+  syncAchievements(tz?: { timeZone?: string; tzOffsetMinutes?: number }) {
+    return request<{ summary: AchievementsSummary; newlyUnlocked: AchievementBadge[] }>(
+      '/api/achievements/sync',
+      {
+        method: 'POST',
+        body: JSON.stringify(tz ?? {}),
+      }
+    );
   },
 };
 

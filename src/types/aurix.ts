@@ -1,7 +1,7 @@
 export type UserRole = 'listener' | 'artist' | 'admin';
 
 export type FilmIndustry = 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood';
-export type IndustryFilter = 'all' | FilmIndustry;
+export type IndustryFilter = 'all' | FilmIndustry | 'rebelwood';
 
 export interface UserPreferences {
   showListeningActivity: 'everyone' | 'friends' | 'nobody';
@@ -17,6 +17,7 @@ export interface UserPreferences {
   notifyJamStarted?: boolean;
   notifyPlaylistInvite?: boolean;
   notifyArtistReleases: boolean;
+  hideBadgesFromFriends?: boolean;
   quietHoursEnabled?: boolean;
   quietHoursStart?: string; // HH:MM (24h, e.g. "23:00")
   quietHoursEnd?: string;   // HH:MM (24h, e.g. "07:00")
@@ -114,6 +115,10 @@ export interface Track {
   moods: string[];
   region: string;
   industry?: FilmIndustry;
+  movieTitle?: string;
+  movieYear?: number;
+  isBgm?: boolean;
+  itunesRank?: number;
   playCount: number;
   isTrending?: boolean;
   approvalStatus: 'pending' | 'approved' | 'rejected';
@@ -466,7 +471,12 @@ export interface StoredPushSubscription {
 export interface PushDeliveryLogEntry {
   id: string;
   userId: string;
-  category: 'jam_started' | 'jam_invite' | 'playlist_invite' | 'friend_request';
+  category:
+    | 'jam_started'
+    | 'jam_invite'
+    | 'playlist_invite'
+    | 'friend_request'
+    | 'artist_release';
   sentAt: string;
 }
 
@@ -504,6 +514,117 @@ export interface PublicSignupPolicy {
   allowSignups: boolean;
   requireInviteCode: boolean;
 }
+
+export type PlaybackSpeed = 0.75 | 1 | 1.25 | 1.5;
+
+export interface FriendBlend {
+  pairKey: string;
+  friendId: string;
+  friendName: string;
+  friendUsername: string;
+  friendAvatarUrl: string;
+  dateKey: string;
+  matchPercent: number;
+  sharedArtists: string[];
+  tracks: Track[];
+  updatedAt: string;
+}
+
+export interface ImportedPlaylistTrackItem {
+  index: number;
+  videoId: string;
+  title: string;
+  artistName: string;
+  albumTitle: string;
+  durationSeconds: number;
+  coverUrl: string;
+  matchedSource: 'cache' | 'catalog' | 'youtube_playlist';
+  playable: boolean;
+  track: Track | null;
+  reason?: string;
+}
+
+export interface ImportedPlaylistPreview {
+  playlistId: string;
+  title: string;
+  sourceUrl: string;
+  totalItemsFound: number;
+  playableCount: number;
+  tracks: Track[];
+  items: ImportedPlaylistTrackItem[];
+  remainingDailyImports: number;
+  dailyLimit: number;
+  cached?: boolean;
+}
+
+export interface PersistentQueueState {
+  queue: Track[];
+  currentIndex: number;
+  updatedAt: string;
+}
+
+export type AchievementBadgeId =
+  | 'first_jam'
+  | 'streak_7'
+  | 'plays_100'
+  | 'night_owl'
+  | 'explorer'
+  | 'social_5';
+
+export interface AchievementBadge {
+  id: AchievementBadgeId;
+  title: string;
+  description: string;
+  current: number;
+  target: number;
+  unlocked: boolean;
+  unlockedAt: string | null;
+  accentColor: string;
+  glyph: 'jam' | 'flame' | 'disc' | 'moon' | 'compass' | 'users';
+}
+
+export interface AchievementsSummary {
+  userId: string;
+  streakDays: number;
+  longestStreakDays: number;
+  lastActiveDateKey: string | null;
+  qualifiedPlays: number;
+  badges: AchievementBadge[];
+  unlockedCount: number;
+  nextBadge: {
+    id: AchievementBadgeId;
+    title: string;
+    description: string;
+    current: number;
+    target: number;
+    percent: number;
+  } | null;
+}
+
+export interface UserAchievementsRecord {
+  userId: string;
+  unlockedBadges: Record<string, string>;
+  firstJamAt: string | null;
+  updatedAt: string;
+}
+
+export interface PlaylistImportUsageRecord {
+  userId: string;
+  dateKey: string;
+  count: number;
+  updatedAt: string;
+}
+
+export interface ArtistReleaseAlertRecord {
+  id: string;
+  userId: string;
+  artistId: string;
+  artistName: string;
+  releaseKey: string;
+  dateKey: string;
+  createdAt: string;
+}
+
 
 
 

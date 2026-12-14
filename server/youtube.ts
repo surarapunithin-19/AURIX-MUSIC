@@ -11,7 +11,11 @@ import {
   isExcludedRegionText,
   isExcludedTrendingCandidate,
 } from '../src/utils/industryTrending.ts';
-import { mapYouTubeVideoToTrack, parseIso8601Duration } from '../src/utils/youtubeParsing.ts';
+import {
+  mapYouTubeVideoToTrack,
+  parseIso8601Duration,
+  parseYouTubeTitleAndArtist,
+} from '../src/utils/youtubeParsing.ts';
 import {
   PLAYBACK_QUOTA_EXCEEDED_MESSAGE,
   PLAYBACK_UNEMBEDDABLE_MESSAGE,
@@ -711,6 +715,290 @@ export async function fetchYouTubePlaylistVideos(
     );
     return { videos: [], quotaLimited: false };
   }
+}
+
+export interface ImportedYouTubePlaylistEntry {
+  videoId: string;
+  title: string;
+  artistName: string;
+  albumTitle: string;
+  durationSeconds: number;
+  coverUrl: string;
+  embeddable: boolean;
+  track: Track | null;
+}
+
+/**
+ * Fetches up to `maxItems` (default 100) songs from a public/unlisted YouTube playlist
+ * using ONLY `playlistItems.list` (1 unit per 50-item page) and `videos.list` (1 unit per 50 IDs).
+ * NEVER calls `search.list`.
+ */
+export async function fetchYouTubePlaylistImportItems(
+  playlistId: string,
+  options: {
+    maxItems?: number;
+    apiKey?: string | null;
+    apiKeys?: string[];
+    keyPool?: YouTubeApiKeyPool;
+    fetchFn?: typeof fetch;
+    quotaManager?: YouTubeQuotaManager;
+    nowMs?: number;
+  } = {}
+): Promise<{
+  ok: boolean;
+  playlistTitle: string;
+  items: ImportedYouTubePlaylistEntry[];
+  errorReason?: 'private_or_unavailable' | 'empty' | 'quota_limited' | 'error';
+  message?: string;
+}> {
+  const cleanId = String(playlistId || '').trim();
+  if (!cleanId) {
+    return {
+      ok: false,
+      playlistTitle: '',
+      items: [],
+      errorReason: 'private_or_unavailable',
+      message: 'Invalid YouTube playlist ID.',
+    };
+  }
+
+  const maxItems = Math.max(1, Math.min(options.maxItems ?? 100, 100));
+  const keys = resolveYouTubeKeyList(options);
+  const quota = options.quotaManager ?? youtubeQuota;
+  const keyPool = options.keyPool ?? youtubeKeyPool;
+  const fetchFn = options.fetchFn ?? fetch;
+  const nowMs = options.nowMs ?? Date.now();
+
+  if (keys.length === 0) {
+    return {
+      ok: false,
+      playlistTitle: '',
+      items: [],
+      errorReason: 'error',
+      message: 'YouTube playlist import requires a configured YouTube API key on the server.',
+    };
+  }
+
+  if (
+    !keyPool.hasAnyAvailableKey(keys, nowMs) ||
+    !quota.canCallLowCost(PLAYLIST_ITEMS_LIST_COST * 2, nowMs, keys.length)
+  ) {
+    return {
+      ok: false,
+      playlistTitle: '',
+      items: [],
+      errorReason: 'quota_limited',
+      message: QUOTA_LIMITED_USER_MESSAGE,
+    };
+  }
+
+  interface RawSnippetPlaylistItem extends RawPlaylistItem {
+    snippet?: {
+      title?: string;
+      channelTitle?: string;
+      videoOwnerChannelTitle?: string;
+      thumbnails?: {
+        maxres?: { url?: string };
+        high?: { url?: string };
+        medium?: { url?: string };
+      };
+      resourceId?: { videoId?: string };
+    };
+  }
+
+  const rawEntries: Array<{
+    videoId: string;
+    rawTitle: string;
+    ownerChannel: string;
+    coverUrl: string;
+  }> = [];
+  const seenVideoIds = new Set<string>();
+  let pageToken = '';
+  let pages = 0;
+
+  while (rawEntries.length < maxItems && pages < 2) {
+    pages += 1;
+    const perPage = Math.min(50, maxItems - rawEntries.length);
+    const tokenForPage = pageToken;
+    const result = await fetchYouTubeWithKeyRotation({
+      endpoint: 'playlistItems.list',
+      unitCost: PLAYLIST_ITEMS_LIST_COST,
+      keys,
+      keyPool,
+      quota,
+      fetchFn,
+      nowMs,
+      timeoutMs: 7000,
+      buildUrl: (apiKey) => {
+        const plUrl = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
+        plUrl.searchParams.set('key', apiKey);
+        plUrl.searchParams.set('part', 'contentDetails,snippet');
+        plUrl.searchParams.set('playlistId', cleanId);
+        plUrl.searchParams.set('maxResults', String(perPage));
+        if (tokenForPage) {
+          plUrl.searchParams.set('pageToken', tokenForPage);
+        }
+        return plUrl.toString();
+      },
+    });
+
+    if (!result.ok) {
+      if (result.quotaLimited) {
+        return {
+          ok: false,
+          playlistTitle: '',
+          items: [],
+          errorReason: 'quota_limited',
+          message: QUOTA_LIMITED_USER_MESSAGE,
+        };
+      }
+      if (result.error?.status === 404 || result.error?.status === 403) {
+        return {
+          ok: false,
+          playlistTitle: '',
+          items: [],
+          errorReason: 'private_or_unavailable',
+          message:
+            'This playlist is private, deleted, or unavailable. Change its YouTube visibility to Public or Unlisted and try again.',
+        };
+      }
+      return {
+        ok: false,
+        playlistTitle: '',
+        items: [],
+        errorReason: 'error',
+        message: 'Could not load that YouTube playlist right now. Please try again.',
+      };
+    }
+
+    const payload = (await result.response.json()) as {
+      nextPageToken?: string;
+      items?: RawSnippetPlaylistItem[];
+    };
+
+    for (const item of payload.items ?? []) {
+      const vid = String(item.contentDetails?.videoId || item.snippet?.resourceId?.videoId || '').trim();
+      const rawTitle = String(item.snippet?.title || '').trim();
+      if (!isValidYouTubeVideoId(vid) || seenVideoIds.has(vid)) continue;
+      if (/^private video$|^deleted video$/i.test(rawTitle)) continue;
+      seenVideoIds.add(vid);
+      const ownerChannel = String(
+        item.snippet?.videoOwnerChannelTitle || item.snippet?.channelTitle || 'YouTube Artist'
+      ).trim();
+      const coverUrl =
+        item.snippet?.thumbnails?.high?.url ||
+        item.snippet?.thumbnails?.medium?.url ||
+        `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+      rawEntries.push({
+        videoId: vid,
+        rawTitle: rawTitle || 'Untitled Track',
+        ownerChannel,
+        coverUrl,
+      });
+    }
+
+    pageToken = payload.nextPageToken || '';
+    if (!pageToken) break;
+  }
+
+  if (rawEntries.length === 0) {
+    return {
+      ok: false,
+      playlistTitle: '',
+      items: [],
+      errorReason: 'empty',
+      message: 'This playlist is empty or has no available videos to import.',
+    };
+  }
+
+  // Optional playlist metadata lookup (1 quota unit) for clean playlist title
+  let playlistTitle = 'Imported YouTube Playlist';
+  if (quota.canCallLowCost(1, nowMs, keys.length)) {
+    const metaRes = await fetchYouTubeWithKeyRotation({
+      endpoint: 'playlists.list',
+      unitCost: 1,
+      keys,
+      keyPool,
+      quota,
+      fetchFn,
+      nowMs,
+      timeoutMs: 4500,
+      buildUrl: (apiKey) => {
+        const metaUrl = new URL('https://www.googleapis.com/youtube/v3/playlists');
+        metaUrl.searchParams.set('key', apiKey);
+        metaUrl.searchParams.set('part', 'snippet');
+        metaUrl.searchParams.set('id', cleanId);
+        return metaUrl.toString();
+      },
+    });
+    if (metaRes.ok) {
+      try {
+        const metaPayload = (await metaRes.response.json()) as {
+          items?: Array<{ snippet?: { title?: string } }>;
+        };
+        const t = metaPayload.items?.[0]?.snippet?.title?.trim();
+        if (t) playlistTitle = t.slice(0, 80);
+      } catch {
+        // Ignore title lookup error
+      }
+    }
+  }
+
+  // Batch fetch embeddability & duration details via videos.list (1 unit per 50 IDs)
+  const detailsById = new Map<string, YouTubeVideoItemDetails>();
+  for (let i = 0; i < rawEntries.length; i += 50) {
+    const chunkIds = rawEntries.slice(i, i + 50).map((e) => e.videoId);
+    const detailRes = await fetchYouTubeVideosByIds(chunkIds, {
+      apiKeys: keys,
+      keyPool,
+      fetchFn,
+      quotaManager: quota,
+      nowMs,
+    });
+    for (const vid of detailRes.videos) {
+      detailsById.set(vid.id, vid);
+    }
+  }
+
+  const items: ImportedYouTubePlaylistEntry[] = rawEntries.map((entry) => {
+    const detail = detailsById.get(entry.videoId);
+    const parsedMeta = parseYouTubeTitleAndArtist(
+      detail?.title || entry.rawTitle,
+      detail?.channelTitle || entry.ownerChannel
+    );
+    const mapped = detail
+      ? mapYouTubeVideoToTrack(
+          {
+            id: detail.id,
+            title: detail.title,
+            channelTitle: detail.channelTitle,
+            publishedAt: detail.publishedAt,
+            durationIso: `PT${Math.max(0, detail.durationSeconds)}S`,
+            thumbnailUrl: detail.thumbnailUrl || entry.coverUrl,
+            viewCount: detail.viewCount,
+            embeddable: detail.embeddable,
+          },
+          { region: 'Global' }
+        )
+      : null;
+
+    return {
+      videoId: entry.videoId,
+      title: mapped?.title || parsedMeta.title || entry.rawTitle,
+      artistName: mapped?.artistName || parsedMeta.artistName || entry.ownerChannel,
+      albumTitle: mapped?.albumTitle || playlistTitle,
+      durationSeconds: mapped?.durationSeconds || detail?.durationSeconds || 210,
+      coverUrl: mapped?.coverUrl || detail?.thumbnailUrl || entry.coverUrl,
+      embeddable: detail ? detail.embeddable : true,
+      track: mapped,
+    };
+  });
+
+  return {
+    ok: true,
+    playlistTitle,
+    items,
+  };
 }
 
 /**

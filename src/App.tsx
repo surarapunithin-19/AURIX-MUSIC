@@ -53,7 +53,7 @@ import { useAurixStore } from './store/useAurixStore';
 import { isRunningInIframe, shouldClearSessionOnStatus } from './utils/embeddedSession';
 import { SERVER_WAKE_MESSAGE } from './utils/homeCache';
 
-const WHATS_NEW_SEEN_KEY = 'aurix_whats_new_v2_seen';
+const WHATS_NEW_SEEN_KEY = 'aurix_whats_new_v3_seen';
 
 class AurixErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -171,6 +171,7 @@ const AurixShell: React.FC = () => {
           avatarUrl: latestUser.avatarUrl || '',
         });
         pushToast(`Joined "${res.room.name}"`);
+        void useAurixStore.getState().syncAchievements();
         try {
           if (window.location.pathname.startsWith('/j/')) {
             window.history.replaceState({}, '', '/');
@@ -833,8 +834,8 @@ const AurixShell: React.FC = () => {
                     <div className="space-y-0.5 min-w-0">
                       <p className="font-semibold text-white">What&apos;s new in AURIX</p>
                       <p className="text-[#C4C4CE] leading-relaxed">
-                        Friends activity, Collaborative playlists, Wrapped stats, English-letter
-                        lyrics, QR Jam invites, and Song of the Day are now live.
+                        Friend Blends, YouTube playlist imports, Queue Manager, playback speed,
+                        streaks &amp; badges, and artist release alerts are now live.
                       </p>
                     </div>
                   </div>

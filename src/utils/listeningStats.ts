@@ -46,30 +46,97 @@ export function getTimeframeStartMs(timeframe: StatsTimeframe, nowMs = Date.now(
   return 0;
 }
 
-function toUtcDateKey(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+export interface TimezoneOptions {
+  /** IANA timezone name (e.g. 'Asia/Kolkata', 'America/New_York') */
+  timeZone?: string;
+  /** Client JS getTimezoneOffset() value in minutes (UTC minus local, e.g. -330 for IST +05:30) */
+  tzOffsetMinutes?: number;
+}
+
+export function getLocalDateKeyAndHour(
+  ms: number,
+  tz?: TimezoneOptions
+): { dateKey: string; hour: number } {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  if (tz?.timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz.timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date(safeMs));
+      const lookup: Record<string, string> = {};
+      for (const p of parts) {
+        if (p.type !== 'literal') lookup[p.type] = p.value;
+      }
+      if (lookup.year && lookup.month && lookup.day) {
+        const rawHour = Number.parseInt(lookup.hour || '0', 10);
+        const hour = Number.isFinite(rawHour) ? rawHour % 24 : 0;
+        return {
+          dateKey: `${lookup.year}-${lookup.month}-${lookup.day}`,
+          hour,
+        };
+      }
+    } catch {
+      // Invalid IANA timezone string -> fall back to tzOffsetMinutes or UTC
+    }
+  }
+  if (
+    typeof tz?.tzOffsetMinutes === 'number' &&
+    Number.isFinite(tz.tzOffsetMinutes) &&
+    Math.abs(tz.tzOffsetMinutes) <= 840
+  ) {
+    // getTimezoneOffset() returns UTC - local in minutes (e.g., -330 for +05:30).
+    // Local epoch = UTC ms - tzOffsetMinutes * 60_000.
+    const shifted = new Date(safeMs - tz.tzOffsetMinutes * 60_000);
+    return {
+      dateKey: shifted.toISOString().slice(0, 10),
+      hour: shifted.getUTCHours(),
+    };
+  }
+  const utc = new Date(safeMs);
+  return {
+    dateKey: utc.toISOString().slice(0, 10),
+    hour: utc.getUTCHours(),
+  };
+}
+
+function dateKeyToDayNum(dateKey: string): number {
+  return Math.floor(Date.parse(`${dateKey}T00:00:00.000Z`) / MS_PER_DAY);
 }
 
 /**
- * Computes current consecutive-day listening streak (UTC days) and longest streak
- * from qualified plays.
+ * Computes current consecutive-day listening streak (in the user's timezone when supplied,
+ * otherwise UTC) and longest streak from qualified plays.
  */
 export function computeListeningStreak(
   qualifiedEntries: ListeningHistoryEntry[],
-  nowMs = Date.now()
-): { currentStreakDays: number; longestStreakDays: number } {
-  const uniqueDayNums = Array.from(
-    new Set(
-      qualifiedEntries
-        .map((e) => Date.parse(e.playedAt))
-        .filter((ts) => Number.isFinite(ts))
-        .map((ts) => Math.floor(Date.parse(`${toUtcDateKey(ts)}T00:00:00.000Z`) / MS_PER_DAY))
-    )
-  ).sort((a, b) => a - b);
+  nowMs = Date.now(),
+  tz?: TimezoneOptions
+): { currentStreakDays: number; longestStreakDays: number; lastActiveDateKey: string | null } {
+  const dated = qualifiedEntries
+    .map((e) => Date.parse(e.playedAt))
+    .filter((ts) => Number.isFinite(ts))
+    .map((ts) => {
+      const { dateKey } = getLocalDateKeyAndHour(ts, tz);
+      return { dateKey, dayNum: dateKeyToDayNum(dateKey) };
+    })
+    .filter((d) => Number.isFinite(d.dayNum));
 
-  if (uniqueDayNums.length === 0) {
-    return { currentStreakDays: 0, longestStreakDays: 0 };
+  if (dated.length === 0) {
+    return { currentStreakDays: 0, longestStreakDays: 0, lastActiveDateKey: null };
   }
+
+  const dayMap = new Map<number, string>();
+  for (const item of dated) {
+    dayMap.set(item.dayNum, item.dateKey);
+  }
+  const uniqueDayNums = Array.from(dayMap.keys()).sort((a, b) => a - b);
+  const lastDay = uniqueDayNums[uniqueDayNums.length - 1];
+  const lastActiveDateKey = dayMap.get(lastDay) ?? null;
 
   let longest = 1;
   let running = 1;
@@ -82,11 +149,11 @@ export function computeListeningStreak(
     }
   }
 
-  const todayNum = Math.floor(Date.parse(`${toUtcDateKey(nowMs)}T00:00:00.000Z`) / MS_PER_DAY);
-  const lastDay = uniqueDayNums[uniqueDayNums.length - 1];
-  // Active streak counts if user listened today or yesterday
+  const todayKey = getLocalDateKeyAndHour(nowMs, tz).dateKey;
+  const todayNum = dateKeyToDayNum(todayKey);
+  // Active streak counts if user listened today or yesterday in their timezone
   if (todayNum - lastDay > 1) {
-    return { currentStreakDays: 0, longestStreakDays: longest };
+    return { currentStreakDays: 0, longestStreakDays: longest, lastActiveDateKey };
   }
 
   let current = 1;
@@ -98,7 +165,7 @@ export function computeListeningStreak(
     }
   }
 
-  return { currentStreakDays: current, longestStreakDays: longest };
+  return { currentStreakDays: current, longestStreakDays: longest, lastActiveDateKey };
 }
 
 export function computeListeningStats(params: {
@@ -106,8 +173,14 @@ export function computeListeningStats(params: {
   catalogTracks?: Track[];
   timeframe: StatsTimeframe;
   nowMs?: number;
+  timeZone?: string;
+  tzOffsetMinutes?: number;
 }): ListeningStatsSummary {
   const nowMs = params.nowMs ?? Date.now();
+  const tz: TimezoneOptions | undefined =
+    params.timeZone || typeof params.tzOffsetMinutes === 'number'
+      ? { timeZone: params.timeZone, tzOffsetMinutes: params.tzOffsetMinutes }
+      : undefined;
   const startMs = getTimeframeStartMs(params.timeframe, nowMs);
   const trackMap = new Map<string, Track>();
   for (const t of params.catalogTracks ?? []) {
@@ -211,8 +284,8 @@ export function computeListeningStats(params: {
       minutesListened: Math.max(1, Math.round(a.seconds / 60)),
     }));
 
-  // Streak is computed across the user's qualified plays overall (or within timeframe for all-time)
-  const { currentStreakDays, longestStreakDays } = computeListeningStreak(allQualified, nowMs);
+  // Streak is computed across the user's qualified plays overall (in user timezone when provided)
+  const { currentStreakDays, longestStreakDays } = computeListeningStreak(allQualified, nowMs, tz);
 
   return {
     timeframe: params.timeframe,

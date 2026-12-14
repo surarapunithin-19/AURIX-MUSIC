@@ -6,18 +6,21 @@ import type {
   AdminAuditLog,
   Album,
   Artist,
+  ArtistReleaseAlertRecord,
   FriendRequest,
   JamRoom,
   ListeningHistoryEntry,
   ModerationReport,
   NotificationItem,
   Playlist,
+  PlaylistImportUsageRecord,
   PushDeliveryLogEntry,
   SongOfTheDayRecord,
   StoredPushSubscription,
   Track,
   TrackLyrics,
   TransliterationCacheRecord,
+  UserAchievementsRecord,
   UserFeedbackEntry,
   UserPreferences,
   UserProfile,
@@ -51,6 +54,7 @@ import {
   incrementShareLinkOpenCountInSupabase,
   insertAdminAuditLogToSupabase,
   isSupabaseConfigured,
+  deleteArtistFollowFromSupabase,
   loadAdminSettingsFromSupabase,
   loadAllShareLinksFromSupabase,
   loadAppCacheStateFromSupabase,
@@ -65,6 +69,7 @@ import {
   loadTransliterationFromSupabase,
   loadUserByIdFromSupabaseDetailed,
   loadUserFeedbackFromSupabase,
+  loadUserQueueFromSupabase,
   loadUserShareLinksFromSupabase,
   loadUsersFromSupabaseDetailed,
   loadYouTubeDailyQuotaFromSupabase,
@@ -73,19 +78,27 @@ import {
   saveAppStateToSupabase,
   touchUserLastSeenInSupabase,
   updateUserFeedbackStatusInSupabase,
+  upsertArtistFollowToSupabase,
+  upsertArtistReleaseAlertToSupabase,
   upsertBlockedContentToSupabase,
   upsertDailyMetricToSupabase,
   upsertFriendActivityToSupabase,
+  upsertFriendBlendToSupabase,
+  upsertPlaylistImportUsageToSupabase,
   upsertPushSubscriptionToSupabase,
   upsertSearchQueryCacheToSupabase,
   upsertShareLinkToSupabase,
   upsertSongOfTheDayToSupabase,
   upsertTrackVideoCacheToSupabase,
   upsertTransliterationToSupabase,
+  upsertUserAchievementsToSupabase,
   upsertUserFeedbackToSupabase,
+  upsertUserQueueToSupabase,
   upsertUserToSupabaseDetailed,
   upsertYouTubeDailyQuotaToSupabase,
   type PersistedAdminSettings,
+  type PersistedFriendBlendRow,
+  type PersistedUserQueueRow,
   type SupabaseLookupResult,
   type SupabaseUserWriteResult,
 } from './supabaseSync.ts';
@@ -207,6 +220,11 @@ export interface DatabaseSchema {
   userFeedback?: UserFeedbackEntry[];
   industryTrendingCache?: PersistedIndustryCacheSnapshot;
   homeSuggestionsCache?: Record<string, SwrCacheEntry<HomeSuggestionsPayload>>;
+  friendBlends?: Record<string, PersistedFriendBlendRow>;
+  userQueues?: Record<string, PersistedUserQueueRow>;
+  playlistImportUsage?: PlaylistImportUsageRecord[];
+  userAchievements?: Record<string, UserAchievementsRecord>;
+  artistReleaseAlerts?: ArtistReleaseAlertRecord[];
 }
 
 let activeDataDir = process.env.AURIX_DATA_DIR
@@ -270,6 +288,7 @@ export function defaultPreferences(): UserPreferences {
     notifyJamStarted: true,
     notifyPlaylistInvite: true,
     notifyArtistReleases: true,
+    hideBadgesFromFriends: false,
     quietHoursEnabled: false,
     quietHoursStart: '23:00',
     quietHoursEnd: '07:00',
@@ -328,6 +347,11 @@ export function createEmptyDatabase(): DatabaseSchema {
     userFeedback: [],
     industryTrendingCache: {},
     homeSuggestionsCache: {},
+    friendBlends: {},
+    userQueues: {},
+    playlistImportUsage: [],
+    userAchievements: {},
+    artistReleaseAlerts: [],
   };
 }
 
@@ -654,6 +678,24 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
         schema.homeSuggestionsCache && typeof schema.homeSuggestionsCache === 'object'
           ? schema.homeSuggestionsCache
           : {},
+      friendBlends:
+        schema.friendBlends && typeof schema.friendBlends === 'object'
+          ? schema.friendBlends
+          : {},
+      userQueues:
+        schema.userQueues && typeof schema.userQueues === 'object'
+          ? schema.userQueues
+          : {},
+      playlistImportUsage: Array.isArray(schema.playlistImportUsage)
+        ? schema.playlistImportUsage
+        : [],
+      userAchievements:
+        schema.userAchievements && typeof schema.userAchievements === 'object'
+          ? schema.userAchievements
+          : {},
+      artistReleaseAlerts: Array.isArray(schema.artistReleaseAlerts)
+        ? schema.artistReleaseAlerts
+        : [],
     },
     changed,
   };
@@ -1048,6 +1090,21 @@ class AurixDatabase {
     }
     if (Array.isArray(this.data.songOfTheDayHistory)) {
       this.data.songOfTheDayHistory = this.data.songOfTheDayHistory.filter((s) => s.userId !== userId);
+    }
+    if (this.data.userQueues) delete this.data.userQueues[userId];
+    if (this.data.userAchievements) delete this.data.userAchievements[userId];
+    if (Array.isArray(this.data.playlistImportUsage)) {
+      this.data.playlistImportUsage = this.data.playlistImportUsage.filter((r) => r.userId !== userId);
+    }
+    if (Array.isArray(this.data.artistReleaseAlerts)) {
+      this.data.artistReleaseAlerts = this.data.artistReleaseAlerts.filter((r) => r.userId !== userId);
+    }
+    if (this.data.friendBlends) {
+      for (const [k, b] of Object.entries(this.data.friendBlends)) {
+        if (b.userA === userId || b.userB === userId) {
+          delete this.data.friendBlends[k];
+        }
+      }
     }
     for (const room of this.data.jamRooms) {
       room.participants = room.participants.filter((p) => p.userId !== userId);
@@ -1875,6 +1932,163 @@ class AurixDatabase {
     }
     if (isSupabaseConfigured()) {
       void upsertUserFeedbackToSupabase(entry).catch(() => {});
+    }
+    this.save();
+  }
+
+  public getFriendBlendRecord(pairKey: string): PersistedFriendBlendRow | null {
+    return this.data.friendBlends?.[pairKey] ?? null;
+  }
+
+  public saveFriendBlendRecord(row: PersistedFriendBlendRow): void {
+    if (!this.data.friendBlends) this.data.friendBlends = {};
+    this.data.friendBlends[row.pairKey] = row;
+    if (isSupabaseConfigured()) {
+      void upsertFriendBlendToSupabase(row).catch(() => {});
+    }
+    this.save();
+  }
+
+  public async getUserQueue(userId: string): Promise<PersistedUserQueueRow> {
+    if (!this.data.userQueues) this.data.userQueues = {};
+    const local = this.data.userQueues[userId];
+    if (local) return local;
+    if (isSupabaseConfigured()) {
+      const remote = await loadUserQueueFromSupabase(userId);
+      if (remote) {
+        this.data.userQueues[userId] = remote;
+        return remote;
+      }
+    }
+    return {
+      userId,
+      queueTracks: [],
+      currentIndex: -1,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  public saveUserQueue(userId: string, queueTracks: Track[], currentIndex: number): PersistedUserQueueRow {
+    if (!this.data.userQueues) this.data.userQueues = {};
+    const cleaned = queueTracks.filter((t) => isPlayableYouTubeTrack(t)).slice(0, 100);
+    const boundedIndex =
+      cleaned.length === 0 ? -1 : Math.max(-1, Math.min(currentIndex, cleaned.length - 1));
+    const record: PersistedUserQueueRow = {
+      userId,
+      queueTracks: cleaned,
+      currentIndex: boundedIndex,
+      updatedAt: new Date().toISOString(),
+    };
+    this.data.userQueues[userId] = record;
+    if (isSupabaseConfigured()) {
+      void upsertUserQueueToSupabase(record).catch(() => {});
+    }
+    this.save();
+    return record;
+  }
+
+  public getImportUsageRecords(): PlaylistImportUsageRecord[] {
+    if (!Array.isArray(this.data.playlistImportUsage)) this.data.playlistImportUsage = [];
+    return this.data.playlistImportUsage;
+  }
+
+  public incrementImportUsage(userId: string, dateKey: string): PlaylistImportUsageRecord {
+    const list = this.getImportUsageRecords();
+    const nowIso = new Date().toISOString();
+    const existing = list.find((r) => r.userId === userId && r.dateKey === dateKey);
+    if (existing) {
+      existing.count += 1;
+      existing.updatedAt = nowIso;
+      if (isSupabaseConfigured()) {
+        void upsertPlaylistImportUsageToSupabase(existing).catch(() => {});
+      }
+      this.save();
+      return existing;
+    }
+    const created: PlaylistImportUsageRecord = {
+      userId,
+      dateKey,
+      count: 1,
+      updatedAt: nowIso,
+    };
+    list.unshift(created);
+    if (list.length > 500) list.length = 500;
+    if (isSupabaseConfigured()) {
+      void upsertPlaylistImportUsageToSupabase(created).catch(() => {});
+    }
+    this.save();
+    return created;
+  }
+
+  public getUserAchievementsRecord(userId: string): UserAchievementsRecord | null {
+    return this.data.userAchievements?.[userId] ?? null;
+  }
+
+  public saveUserAchievementsRecord(record: UserAchievementsRecord): void {
+    if (!this.data.userAchievements) this.data.userAchievements = {};
+    this.data.userAchievements[record.userId] = record;
+    if (isSupabaseConfigured()) {
+      void upsertUserAchievementsToSupabase(record).catch(() => {});
+    }
+    this.save();
+  }
+
+  public recordUserJamParticipation(userId: string): void {
+    if (!userId || userId.startsWith('guest-')) return;
+    const isRegistered = this.data.users.some((u) => u.id === userId);
+    if (!isRegistered) return;
+    if (!this.data.userAchievements) this.data.userAchievements = {};
+    const nowIso = new Date().toISOString();
+    const prev = this.data.userAchievements[userId] ?? {
+      userId,
+      unlockedBadges: {},
+      firstJamAt: null,
+      updatedAt: nowIso,
+    };
+    if (prev.firstJamAt && prev.unlockedBadges.first_jam) return;
+    const next: UserAchievementsRecord = {
+      userId,
+      unlockedBadges: {
+        ...prev.unlockedBadges,
+        first_jam: prev.unlockedBadges.first_jam || nowIso,
+      },
+      firstJamAt: prev.firstJamAt || nowIso,
+      updatedAt: nowIso,
+    };
+    this.saveUserAchievementsRecord(next);
+  }
+
+  public syncArtistFollowSupabase(params: {
+    userId: string;
+    artistId: string;
+    artistName: string;
+    avatarUrl: string;
+    following: boolean;
+  }): void {
+    if (!isSupabaseConfigured()) return;
+    if (params.following) {
+      void upsertArtistFollowToSupabase({
+        userId: params.userId,
+        artistId: params.artistId,
+        artistName: params.artistName,
+        avatarUrl: params.avatarUrl,
+      }).catch(() => {});
+    } else {
+      void deleteArtistFollowFromSupabase(params.userId, params.artistId).catch(() => {});
+    }
+  }
+
+  public getArtistReleaseAlerts(): ArtistReleaseAlertRecord[] {
+    if (!Array.isArray(this.data.artistReleaseAlerts)) this.data.artistReleaseAlerts = [];
+    return this.data.artistReleaseAlerts;
+  }
+
+  public addArtistReleaseAlert(record: ArtistReleaseAlertRecord): void {
+    const list = this.getArtistReleaseAlerts();
+    list.unshift(record);
+    if (list.length > 2000) list.length = 2000;
+    if (isSupabaseConfigured()) {
+      void upsertArtistReleaseAlertToSupabase(record).catch(() => {});
     }
     this.save();
   }
