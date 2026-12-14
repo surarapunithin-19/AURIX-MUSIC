@@ -28,6 +28,7 @@
     "dist-server",
     "tests",
     "scripts",
+    "src/utils/homeCache.ts",
     "src/utils/liquidGlass.ts",
     "src/utils/shareCardCanvas.ts",
     "src/utils/songShareLink.ts",

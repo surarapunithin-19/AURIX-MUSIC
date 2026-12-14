@@ -1,7 +1,9 @@
 import { EMBEDDED_SESSION_STORAGE_KEY, type StorageLike } from './embeddedSession';
+import { HOME_CACHE_STORAGE_KEY } from './homeCache';
 
 export const USER_SCOPED_LOCAL_STORAGE_KEYS = [
   EMBEDDED_SESSION_STORAGE_KEY,
+  HOME_CACHE_STORAGE_KEY,
   'aurix_offline_catalog_v1',
   'aurix_library_tracks_v1',
   'aurix_recent_searches_v1',

@@ -9,6 +9,7 @@ import {
   ListPlus,
   Play,
   Radio,
+  RotateCw,
   Search,
   Sparkles,
   TrendingUp,
@@ -66,13 +67,14 @@ export const HomePage: React.FC = () => {
     listeningHistory,
     guestHistory,
     homeFeed,
-    homeFeedLoading,
+    sectionStatus,
     trendingIndustry,
     setTrendingIndustry,
     tastePrefs,
     saveTastePreferences,
     markNotInterested,
-    fetchHomeFeed,
+    fetchSuggestionsSection,
+    retryHomeSection,
     toggleFavourite,
     mergeCatalogTracks,
     openArtist,
@@ -475,9 +477,13 @@ export const HomePage: React.FC = () => {
         </motion.section>
       )}
 
-      {/* Shimmer placeholders on initial feed load */}
-      {homeFeedLoading && !homeFeed && (
-        <section aria-label="Loading personalized music" className="space-y-4">
+      {/* Made For You — independent loading, cached instant render, or 8s timeout Retry */}
+      {madeForYou.length === 0 && sectionStatus.madeForYou.status === 'loading' && (
+        <section
+          aria-label="Loading Made for you"
+          data-testid="made-for-you-skeleton"
+          className="space-y-4"
+        >
           <div className="h-6 w-44 rounded-lg aurix-skeleton" />
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {Array.from({ length: 4 }).map((_, i) => (
@@ -497,6 +503,39 @@ export const HomePage: React.FC = () => {
         </section>
       )}
 
+      {madeForYou.length === 0 &&
+        (sectionStatus.madeForYou.status === 'timeout' ||
+          sectionStatus.madeForYou.status === 'error') && (
+          <section
+            aria-labelledby="made-for-you-retry-heading"
+            data-testid="made-for-you-error"
+            className="liquid-glass rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#F5F5F7]" />
+                <h2 id="made-for-you-retry-heading" className="text-base font-semibold text-[#F5F5F7]">
+                  Made for you
+                </h2>
+              </div>
+              <p className="mt-1 text-xs sm:text-sm text-[#B8B8C2]">
+                {sectionStatus.madeForYou.status === 'timeout'
+                  ? 'Suggestions took too long to load.'
+                  : sectionStatus.madeForYou.error || 'Could not load personalized picks.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="retry-section-madeForYou"
+              onClick={() => void retryHomeSection('madeForYou')}
+              className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white transition-colors shrink-0"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </section>
+        )}
+
       {/* Made For You (only shown when non-empty) */}
       {madeForYou.length > 0 && (
         <motion.section
@@ -515,7 +554,7 @@ export const HomePage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => void fetchHomeFeed(true)}
+              onClick={() => void fetchSuggestionsSection(true)}
               className="text-xs text-[#A8A8B2] hover:text-[#F5F5F7]"
             >
               Refresh mix
@@ -701,7 +740,11 @@ export const HomePage: React.FC = () => {
       )}
 
       {/* Four-Industry Trending Section (Tollywood, Bollywood, Kollywood, Sandalwood) */}
-      {(trendingIndia.length > 0 || homeFeedLoading || homeFeed?.quotaLimited) && (
+      {(trendingIndia.length > 0 ||
+        sectionStatus.trending.status === 'loading' ||
+        sectionStatus.trending.status === 'timeout' ||
+        sectionStatus.trending.status === 'error' ||
+        homeFeed?.quotaLimited) && (
         <motion.section
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -763,11 +806,36 @@ export const HomePage: React.FC = () => {
             </div>
           )}
 
-          {homeFeedLoading && trendingIndia.length === 0 ? (
-            <div className="liquid-glass rounded-[24px] p-3 space-y-2.5">
+          {sectionStatus.trending.status === 'loading' && trendingIndia.length === 0 ? (
+            <div
+              data-testid="trending-skeleton"
+              className="liquid-glass rounded-[24px] p-3 space-y-2.5"
+            >
               {[1, 2, 3, 4].map((n) => (
                 <div key={n} className="h-14 rounded-xl aurix-skeleton" />
               ))}
+            </div>
+          ) : trendingIndia.length === 0 &&
+            (sectionStatus.trending.status === 'timeout' ||
+              sectionStatus.trending.status === 'error') ? (
+            <div
+              data-testid="trending-error"
+              className="liquid-glass rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
+            >
+              <p className="text-xs sm:text-sm text-[#B8B8C2]">
+                {sectionStatus.trending.status === 'timeout'
+                  ? 'Trending songs took too long to load.'
+                  : sectionStatus.trending.error || 'Could not load trending songs.'}
+              </p>
+              <button
+                type="button"
+                data-testid="retry-section-trending"
+                onClick={() => void retryHomeSection('trending')}
+                className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white transition-colors shrink-0"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
             </div>
           ) : trendingIndia.length > 0 ? (
             <div className="liquid-glass rounded-[24px] p-2 divide-y divide-white/[0.06]">

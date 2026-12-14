@@ -38,6 +38,7 @@ import { getCachedSignedAvatarUrlSync } from './avatarService.ts';
 import { hashPasswordBcrypt, verifyPasswordHash } from './authSecurity.ts';
 import { resolveServerMode } from './security.ts';
 import {
+  checkUserConflictInSupabase,
   deleteAllSearchQueryCacheFromSupabase,
   deleteBlockedContentFromSupabase,
   deletePushSubscriptionFromSupabase,
@@ -45,13 +46,15 @@ import {
   deleteTrackVideoCacheEntryFromSupabase,
   deleteUserFeedbackFromSupabase,
   deleteUserFromSupabase,
+  findUserByIdentifierFromSupabase,
   getMissingSupabaseEnvVars,
   incrementShareLinkOpenCountInSupabase,
   insertAdminAuditLogToSupabase,
   isSupabaseConfigured,
   loadAdminSettingsFromSupabase,
   loadAllShareLinksFromSupabase,
-  loadAppStateFromSupabase,
+  loadAppCacheStateFromSupabase,
+  loadAppStateFromSupabaseDetailed,
   loadBlockedContentFromSupabase,
   loadDailyMetricsFromSupabase,
   loadSearchQueryCacheFromSupabase,
@@ -60,13 +63,15 @@ import {
   loadSingleTrackVideoCacheFromSupabase,
   loadTrackVideoCacheFromSupabase,
   loadTransliterationFromSupabase,
-  loadUserByIdFromSupabase,
+  loadUserByIdFromSupabaseDetailed,
   loadUserFeedbackFromSupabase,
   loadUserShareLinksFromSupabase,
-  loadUsersFromSupabase,
+  loadUsersFromSupabaseDetailed,
   loadYouTubeDailyQuotaFromSupabase,
   saveAdminSettingsToSupabase,
+  saveAppCacheStateToSupabase,
   saveAppStateToSupabase,
+  touchUserLastSeenInSupabase,
   updateUserFeedbackStatusInSupabase,
   upsertBlockedContentToSupabase,
   upsertDailyMetricToSupabase,
@@ -78,10 +83,19 @@ import {
   upsertTrackVideoCacheToSupabase,
   upsertTransliterationToSupabase,
   upsertUserFeedbackToSupabase,
-  upsertUserToSupabase,
+  upsertUserToSupabaseDetailed,
   upsertYouTubeDailyQuotaToSupabase,
   type PersistedAdminSettings,
+  type SupabaseLookupResult,
+  type SupabaseUserWriteResult,
 } from './supabaseSync.ts';
+import type { HomeSuggestionsPayload, SwrCacheEntry } from './homeCache.ts';
+import {
+  clearIndustryTrendingCacheForTest,
+  hydrateIndustryTrendingCache,
+  setIndustryTrendingPersistHandler,
+  type PersistedIndustryCacheSnapshot,
+} from './industryTrending.ts';
 import {
   buildBlockedTargetKey,
   dailyMetrics,
@@ -191,6 +205,8 @@ export interface DatabaseSchema {
   pushDeliveryLog?: PushDeliveryLogEntry[];
   songOfTheDayHistory?: SongOfTheDayRecord[];
   userFeedback?: UserFeedbackEntry[];
+  industryTrendingCache?: PersistedIndustryCacheSnapshot;
+  homeSuggestionsCache?: Record<string, SwrCacheEntry<HomeSuggestionsPayload>>;
 }
 
 let activeDataDir = process.env.AURIX_DATA_DIR
@@ -310,6 +326,8 @@ export function createEmptyDatabase(): DatabaseSchema {
     pushDeliveryLog: [],
     songOfTheDayHistory: [],
     userFeedback: [],
+    industryTrendingCache: {},
+    homeSuggestionsCache: {},
   };
 }
 
@@ -434,7 +452,7 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
         changed = true;
         return false;
       }
-      return validUserIds.has(p.ownerId);
+      return true;
     })
     .map((p) => {
       const nextTrackIds = (p.trackIds ?? []).filter((tid) => validTrackIds.has(tid));
@@ -453,7 +471,7 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
 
   const favourites: Record<string, string[]> = {};
   for (const [uid, list] of Object.entries(schema.favourites ?? {})) {
-    if (!validUserIds.has(uid)) {
+    if (DEMO_USER_IDS.has(uid)) {
       changed = true;
       continue;
     }
@@ -464,7 +482,7 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
 
   const likedPlaylists: Record<string, string[]> = {};
   for (const [uid, list] of Object.entries(schema.likedPlaylists ?? {})) {
-    if (!validUserIds.has(uid)) {
+    if (DEMO_USER_IDS.has(uid)) {
       changed = true;
       continue;
     }
@@ -475,7 +493,7 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
 
   const follows: Record<string, string[]> = {};
   for (const [uid, list] of Object.entries(schema.follows ?? {})) {
-    if (!validUserIds.has(uid)) {
+    if (DEMO_USER_IDS.has(uid)) {
       changed = true;
       continue;
     }
@@ -535,16 +553,16 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
     });
 
   const friendships = (schema.friendships ?? []).filter(
-    (f) => validUserIds.has(f.userA) && validUserIds.has(f.userB)
+    (f) => !DEMO_USER_IDS.has(f.userA) && !DEMO_USER_IDS.has(f.userB)
   );
   if (friendships.length !== (schema.friendships ?? []).length) changed = true;
 
   const friendRequests = (schema.friendRequests ?? []).filter(
-    (fr) => validUserIds.has(fr.senderId) && validUserIds.has(fr.receiverId)
+    (fr) => !DEMO_USER_IDS.has(fr.senderId) && !DEMO_USER_IDS.has(fr.receiverId)
   );
   if (friendRequests.length !== (schema.friendRequests ?? []).length) changed = true;
 
-  const notifications = (schema.notifications ?? []).filter((n) => validUserIds.has(n.userId));
+  const notifications = (schema.notifications ?? []).filter((n) => !DEMO_USER_IDS.has(n.userId));
   if (notifications.length !== (schema.notifications ?? []).length) changed = true;
 
   const lyrics: Record<string, TrackLyrics> = {};
@@ -628,6 +646,14 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
       pushDeliveryLog: Array.isArray(schema.pushDeliveryLog) ? schema.pushDeliveryLog : [],
       songOfTheDayHistory: Array.isArray(schema.songOfTheDayHistory) ? schema.songOfTheDayHistory : [],
       userFeedback: Array.isArray(schema.userFeedback) ? schema.userFeedback : [],
+      industryTrendingCache:
+        schema.industryTrendingCache && typeof schema.industryTrendingCache === 'object'
+          ? schema.industryTrendingCache
+          : {},
+      homeSuggestionsCache:
+        schema.homeSuggestionsCache && typeof schema.homeSuggestionsCache === 'object'
+          ? schema.homeSuggestionsCache
+          : {},
     },
     changed,
   };
@@ -637,6 +663,7 @@ class AurixDatabase {
   private data: DatabaseSchema;
   private supabaseSyncTimer: NodeJS.Timeout | null = null;
   private supabaseHydrated = false;
+  private supabaseHydrationPromise: Promise<boolean> | null = null;
 
   constructor() {
     this.data = this.load();
@@ -655,6 +682,12 @@ class AurixDatabase {
     if (this.data.searchQueryCache) {
       sharedSearchCache.hydrate(this.data.searchQueryCache);
     }
+    if (this.data.industryTrendingCache) {
+      hydrateIndustryTrendingCache(this.data.industryTrendingCache);
+    }
+    setIndustryTrendingPersistHandler((snapshot) => {
+      this.persistIndustryTrendingCache(snapshot);
+    });
     youtubeQuota.setOnChange((quotaState) => {
       this.data.youtubeDailyQuota = quotaState;
       this.save();
@@ -769,7 +802,11 @@ class AurixDatabase {
     const nextMs = Date.parse(nowIso);
     user.lastSeenAt = nowIso;
     if (!Number.isFinite(prevMs) || nextMs - prevMs >= 60_000) {
-      void this.persistUser(user).catch(() => {});
+      if (isSupabaseConfigured()) {
+        void touchUserLastSeenInSupabase(userId, nowIso).catch(() => {});
+      } else {
+        this.save();
+      }
     }
   }
 
@@ -888,6 +925,40 @@ class AurixDatabase {
     this.save();
   }
 
+  public getPersistedHomeSuggestionsCache(): Record<
+    string,
+    SwrCacheEntry<HomeSuggestionsPayload>
+  > {
+    return this.data.homeSuggestionsCache ?? {};
+  }
+
+  public persistIndustryTrendingCache(snapshot: PersistedIndustryCacheSnapshot): void {
+    this.data.industryTrendingCache = snapshot;
+    if (isSupabaseConfigured()) {
+      void saveAppCacheStateToSupabase('home_trending_cache_v1', snapshot).catch(() => false);
+    }
+    this.save();
+  }
+
+  public persistHomeSuggestionsCache(
+    snapshot: Record<string, SwrCacheEntry<HomeSuggestionsPayload>>
+  ): void {
+    this.data.homeSuggestionsCache = snapshot;
+    if (isSupabaseConfigured()) {
+      void saveAppCacheStateToSupabase('home_suggestions_cache_v1', snapshot).catch(() => false);
+    }
+    this.save();
+  }
+
+  public async clearTrendingCachesPersisted(): Promise<void> {
+    clearIndustryTrendingCacheForTest();
+    this.data.industryTrendingCache = {};
+    if (isSupabaseConfigured()) {
+      await saveAppCacheStateToSupabase('home_trending_cache_v1', {}).catch(() => false);
+    }
+    this.save();
+  }
+
   public async updateFeedbackStatus(
     id: string,
     status: 'new' | 'done'
@@ -1002,29 +1073,70 @@ class AurixDatabase {
     }
   }
 
+  public isSupabaseHydrated(): boolean {
+    return this.supabaseHydrated;
+  }
+
+  public async ensureHydratedFromSupabase(): Promise<boolean> {
+    if (!isSupabaseConfigured()) return false;
+    if (this.supabaseHydrated) return true;
+    if (this.supabaseHydrationPromise) {
+      return this.supabaseHydrationPromise;
+    }
+    this.supabaseHydrationPromise = this.hydrateFromSupabase().finally(() => {
+      this.supabaseHydrationPromise = null;
+    });
+    return this.supabaseHydrationPromise;
+  }
+
   public async hydrateFromSupabase(): Promise<boolean> {
     if (!isSupabaseConfigured()) return false;
     try {
       const todayKey = getYouTubeQuotaDateKey();
       const [
-        remoteUsers,
-        remoteState,
+        remoteUsersResult,
+        remoteStateResult,
         remoteVideoCache,
         remoteQuota,
         remoteAdminSettings,
         remoteBlocked,
         remoteDailyMetrics,
         remoteFeedback,
+        remoteTrendingCache,
+        remoteHomeSuggestionsCache,
       ] = await Promise.all([
-        loadUsersFromSupabase(),
-        loadAppStateFromSupabase(),
+        loadUsersFromSupabaseDetailed(),
+        loadAppStateFromSupabaseDetailed(),
         loadTrackVideoCacheFromSupabase(),
         loadYouTubeDailyQuotaFromSupabase(todayKey),
         loadAdminSettingsFromSupabase(),
         loadBlockedContentFromSupabase(),
         loadDailyMetricsFromSupabase(30),
         loadUserFeedbackFromSupabase(),
+        loadAppCacheStateFromSupabase<PersistedIndustryCacheSnapshot>('home_trending_cache_v1'),
+        loadAppCacheStateFromSupabase<Record<string, SwrCacheEntry<HomeSuggestionsPayload>>>(
+          'home_suggestions_cache_v1'
+        ),
       ]);
+
+      // CRITICAL: If either public.users or aurix_app_state 'primary' failed transiently,
+      // abort full hydration so we NEVER overwrite persisted cloud state with partial/empty data.
+      if (!remoteUsersResult.ok || !remoteStateResult.ok) {
+        if (remoteUsersResult.ok && Array.isArray(remoteUsersResult.data)) {
+          for (const ru of remoteUsersResult.data) {
+            if (!this.data.users.some((u) => u.id === ru.id)) {
+              this.data.users.push(ru);
+            }
+          }
+        }
+        console.warn(
+          `[AURIX] Supabase hydration deferred (usersOk=${remoteUsersResult.ok}: ${remoteUsersResult.error ?? 'ok'}, stateOk=${remoteStateResult.ok}: ${remoteStateResult.error ?? 'ok'}). Remote state preserved; will retry.`
+        );
+        return false;
+      }
+
+      const remoteUsers = remoteUsersResult.data ?? [];
+      const remoteState = remoteStateResult.data;
 
       const mergedAdminSettings: PersistedAdminSettings = {
         ...defaultAdminSettings(),
@@ -1078,17 +1190,32 @@ class AurixDatabase {
         adminAuditLogs: Array.isArray(remoteState?.adminAuditLogs)
           ? remoteState.adminAuditLogs
           : [],
+        industryTrendingCache:
+          remoteTrendingCache ?? remoteState?.industryTrendingCache ?? {},
+        homeSuggestionsCache:
+          remoteHomeSuggestionsCache ?? remoteState?.homeSuggestionsCache ?? {},
       };
 
-      // Authoritative users come from public.users when available; backfill from legacy snapshot if empty.
-      if (remoteUsers && remoteUsers.length > 0) {
-        merged.users = remoteUsers;
-      } else if (Array.isArray(remoteState?.users) && remoteState.users.length > 0) {
-        merged.users = remoteState.users;
-        for (const legacyUser of remoteState.users) {
-          void upsertUserToSupabase(legacyUser).catch(() => {});
+      // Merge users safely across public.users (authoritative), aurix_app_state.users (legacy backfill),
+      // and any in-memory registrations created during boot. Never drop accounts.
+      const mergedUserMap = new Map<string, StoredUser>();
+      for (const localUser of this.data.users) {
+        if (localUser?.id) mergedUserMap.set(localUser.id, localUser);
+      }
+      const remoteUserIds = new Set(remoteUsers.map((u) => u.id));
+      for (const legacyUser of remoteState?.users ?? []) {
+        if (!legacyUser?.id) continue;
+        mergedUserMap.set(legacyUser.id, legacyUser);
+        if (!remoteUserIds.has(legacyUser.id)) {
+          void upsertUserToSupabaseDetailed(legacyUser).catch(() => {});
         }
       }
+      for (const authoritativeUser of remoteUsers) {
+        if (authoritativeUser?.id) {
+          mergedUserMap.set(authoritativeUser.id, authoritativeUser);
+        }
+      }
+      merged.users = Array.from(mergedUserMap.values());
 
       const { cleaned, changed } = sanitizePersistedCatalog(merged);
       this.data = cleaned;
@@ -1098,6 +1225,7 @@ class AurixDatabase {
       }
       dailyMetrics.hydrate(cleaned.dailyMetricsHistory);
       sharedSearchCache.hydrate(cleaned.searchQueryCache);
+      hydrateIndustryTrendingCache(cleaned.industryTrendingCache);
       this.supabaseHydrated = true;
       if (changed || !remoteState) {
         await saveAppStateToSupabase(this.data);
@@ -1106,7 +1234,7 @@ class AurixDatabase {
     } catch (err) {
       console.warn(
         IS_PRODUCTION_STORE
-          ? '[AURIX] Supabase hydration failed in production; accounts will not persist locally:'
+          ? '[AURIX] Supabase hydration failed in production; will retry and preserve remote state:'
           : '[AURIX] Supabase hydration failed; continuing with local .aurix-data store:',
         err
       );
@@ -1114,23 +1242,97 @@ class AurixDatabase {
     }
   }
 
-  public async ensureUserLoaded(userId: string): Promise<StoredUser | null> {
+  public async ensureUserLoadedDetailed(userId: string): Promise<SupabaseLookupResult<StoredUser>> {
     const existing = this.data.users.find((u) => u.id === userId);
-    if (existing) return existing;
-    if (!isSupabaseConfigured()) return null;
-    const remote = await loadUserByIdFromSupabase(userId);
-    if (!remote) return null;
-    if (!this.data.users.some((u) => u.id === remote.id)) {
-      this.data.users.push(remote);
+    if (existing) return { ok: true, data: existing };
+    if (!isSupabaseConfigured()) return { ok: true, data: null };
+    const remote = await loadUserByIdFromSupabaseDetailed(userId);
+    if (!remote.ok) return remote;
+    if (!remote.data) return { ok: true, data: null };
+    if (!this.data.users.some((u) => u.id === remote.data!.id)) {
+      this.data.users.push(remote.data);
     }
-    return remote;
+    return { ok: true, data: remote.data };
+  }
+
+  public async ensureUserLoaded(userId: string): Promise<StoredUser | null> {
+    const res = await this.ensureUserLoadedDetailed(userId);
+    return res.ok ? res.data : null;
+  }
+
+  public async findOrLoadUserByIdentifier(
+    identifier: string
+  ): Promise<SupabaseLookupResult<StoredUser>> {
+    const normalizedId = identifier.trim().toLowerCase();
+    const localMatch = this.data.users.find(
+      (u) =>
+        u.email.trim().toLowerCase() === normalizedId ||
+        u.username.trim().toLowerCase() === normalizedId
+    );
+    if (localMatch) {
+      return { ok: true, data: localMatch };
+    }
+    if (!isSupabaseConfigured()) {
+      return { ok: true, data: null };
+    }
+    const remoteRes = await findUserByIdentifierFromSupabase(normalizedId);
+    if (!remoteRes.ok) {
+      return remoteRes;
+    }
+    if (!remoteRes.data) {
+      return { ok: true, data: null };
+    }
+    const idx = this.data.users.findIndex((u) => u.id === remoteRes.data!.id);
+    if (idx >= 0) {
+      this.data.users[idx] = remoteRes.data;
+    } else {
+      this.data.users.push(remoteRes.data);
+    }
+    return { ok: true, data: remoteRes.data };
+  }
+
+  public async checkUserAvailability(
+    email: string,
+    username: string
+  ): Promise<{
+    ok: boolean;
+    conflict?: 'email' | 'username';
+    transient?: boolean;
+    error?: string;
+  }> {
+    const normEmail = email.trim().toLowerCase();
+    const normUsername = username.trim().toLowerCase();
+    if (this.data.users.some((u) => u.email.trim().toLowerCase() === normEmail)) {
+      return { ok: true, conflict: 'email' };
+    }
+    if (this.data.users.some((u) => u.username.trim().toLowerCase() === normUsername)) {
+      return { ok: true, conflict: 'username' };
+    }
+    if (!isSupabaseConfigured()) {
+      return { ok: true };
+    }
+    return checkUserConflictInSupabase(normEmail, normUsername);
+  }
+
+  public async persistUserStrict(user: StoredUser): Promise<SupabaseUserWriteResult> {
+    if (isSupabaseConfigured()) {
+      const writeRes = await upsertUserToSupabaseDetailed(user);
+      if (!writeRes.ok) {
+        return writeRes;
+      }
+    }
+    this.save();
+    return { ok: true };
+  }
+
+  public rollbackUnpersistedUser(userId: string): void {
+    this.data.users = this.data.users.filter((u) => u.id !== userId);
+    this.data.artists = this.data.artists.filter((a) => a.ownerUserId !== userId);
+    this.data.notifications = this.data.notifications.filter((n) => n.userId !== userId);
   }
 
   public async persistUser(user: StoredUser): Promise<void> {
-    if (isSupabaseConfigured()) {
-      await upsertUserToSupabase(user);
-    }
-    this.save();
+    await this.persistUserStrict(user);
   }
 
   public async removeUser(userId: string): Promise<void> {

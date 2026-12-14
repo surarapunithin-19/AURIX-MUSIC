@@ -45,7 +45,7 @@ export interface ItunesChartCandidate {
 
 export type YouTubeVideoCandidate = YouTubeVideoItemDetails;
 
-interface CachedIndustryEntry {
+export interface CachedIndustryEntry {
   tracks: Track[];
   fetchedAtMs: number;
   expiresAtMs: number;
@@ -53,10 +53,61 @@ interface CachedIndustryEntry {
   notice?: string | null;
 }
 
+export type PersistedIndustryCacheSnapshot = Partial<Record<IndustryFilter, CachedIndustryEntry>>;
+
 const industryCache = new Map<IndustryFilter, CachedIndustryEntry>();
+const inFlightRefresh = new Map<IndustryFilter, Promise<unknown>>();
+let industryPersistHandler: ((snapshot: PersistedIndustryCacheSnapshot) => void) | null = null;
+
+export function setIndustryTrendingPersistHandler(
+  handler: ((snapshot: PersistedIndustryCacheSnapshot) => void) | null
+): void {
+  industryPersistHandler = handler;
+}
+
+export function exportIndustryTrendingCache(): PersistedIndustryCacheSnapshot {
+  const out: PersistedIndustryCacheSnapshot = {};
+  for (const [key, entry] of industryCache.entries()) {
+    if (entry && Array.isArray(entry.tracks) && entry.tracks.length > 0) {
+      out[key] = entry;
+    }
+  }
+  return out;
+}
+
+export function hydrateIndustryTrendingCache(
+  snapshot?: PersistedIndustryCacheSnapshot | null
+): number {
+  if (!snapshot || typeof snapshot !== 'object') return 0;
+  let loaded = 0;
+  for (const key of ['all', ...FOUR_INDUSTRIES] as const) {
+    const entry = snapshot[key];
+    if (
+      entry &&
+      Array.isArray(entry.tracks) &&
+      entry.tracks.length > 0 &&
+      Number.isFinite(entry.fetchedAtMs) &&
+      Number.isFinite(entry.expiresAtMs)
+    ) {
+      industryCache.set(key, entry);
+      loaded += 1;
+    }
+  }
+  return loaded;
+}
+
+function notifyIndustryCachePersisted(): void {
+  if (!industryPersistHandler) return;
+  try {
+    industryPersistHandler(exportIndustryTrendingCache());
+  } catch {
+    // Non-fatal persistence hook failure
+  }
+}
 
 export function clearIndustryTrendingCacheForTest(): void {
   industryCache.clear();
+  inFlightRefresh.clear();
 }
 
 export function normalizeIndustryFilter(raw?: string | null): IndustryFilter {
@@ -580,6 +631,7 @@ export interface IndustryTrendingDeps {
   ) => Promise<{ videos: YouTubeVideoCandidate[]; quotaLimited?: boolean }>;
   onResolvedTracks?: (tracks: Track[]) => void;
   nowMs?: number;
+  forceRefresh?: boolean;
 }
 
 async function refreshSingleIndustryTop20(
@@ -589,7 +641,7 @@ async function refreshSingleIndustryTop20(
 ): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null }> {
   const nowMs = deps.nowMs ?? Date.now();
   const cached = industryCache.get(industry);
-  if (cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
+  if (!deps.forceRefresh && cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
     return {
       tracks: cached.tracks,
       quotaLimited: Boolean(cached.quotaLimited),
@@ -771,6 +823,7 @@ async function refreshSingleIndustryTop20(
       quotaLimited,
       notice,
     });
+    notifyIndustryCachePersisted();
     return { tracks: sortedTop20, quotaLimited, notice };
   }
 
@@ -782,10 +835,150 @@ async function refreshSingleIndustryTop20(
   return { tracks: [], quotaLimited, notice };
 }
 
+async function buildFreshSingleIndustry(
+  filter: FilmIndustry,
+  deps: IndustryTrendingDeps
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }> {
+  const existing = inFlightRefresh.get(filter) as
+    | Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }>
+    | undefined;
+  if (existing) return existing;
+
+  const task = (async () => {
+    const nowMs = deps.nowMs ?? Date.now();
+    const rss = await (deps.fetchAppleRss ? deps.fetchAppleRss() : fetchAppleMusicIndiaRssCandidates());
+    const single = await refreshSingleIndustryTop20(filter, rss, deps);
+    return {
+      tracks: single.tracks,
+      quotaLimited: single.quotaLimited,
+      notice: single.notice,
+      cachedAt: new Date(industryCache.get(filter)?.fetchedAtMs ?? nowMs).toISOString(),
+    };
+  })().finally(() => {
+    if (inFlightRefresh.get(filter) === task) {
+      inFlightRefresh.delete(filter);
+    }
+  });
+
+  inFlightRefresh.set(filter, task);
+  return task;
+}
+
+async function buildFreshAllIndustries(
+  deps: IndustryTrendingDeps
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }> {
+  const existing = inFlightRefresh.get('all') as
+    | Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }>
+    | undefined;
+  if (existing) return existing;
+
+  const task = (async () => {
+    const nowMs = deps.nowMs ?? Date.now();
+    const cachedAll = industryCache.get('all');
+    const needsRefresh =
+      deps.forceRefresh ||
+      FOUR_INDUSTRIES.some((ind) => {
+        const c = industryCache.get(ind);
+        return !c || c.expiresAtMs <= nowMs || c.tracks.length === 0;
+      });
+
+    let rss: ItunesChartCandidate[] = [];
+    if (needsRefresh) {
+      try {
+        rss = await (deps.fetchAppleRss ? deps.fetchAppleRss() : fetchAppleMusicIndiaRssCandidates());
+      } catch {
+        if (cachedAll && cachedAll.tracks.length > 0 && !deps.forceRefresh) {
+          return {
+            tracks: cachedAll.tracks,
+            cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
+            quotaLimited: Boolean(cachedAll.quotaLimited),
+            notice: cachedAll.notice ?? null,
+          };
+        }
+      }
+    }
+
+    const settled = await Promise.all(
+      FOUR_INDUSTRIES.map(async (ind) => {
+        try {
+          const res = await refreshSingleIndustryTop20(ind, rss, deps);
+          return [ind, res] as const;
+        } catch {
+          const prev = industryCache.get(ind);
+          return [
+            ind,
+            {
+              tracks: prev?.tracks ?? [],
+              quotaLimited: Boolean(prev?.quotaLimited),
+              notice: prev?.notice ?? null,
+            },
+          ] as const;
+        }
+      })
+    );
+
+    const byIndustry = {
+      tollywood: [] as Track[],
+      bollywood: [] as Track[],
+      kollywood: [] as Track[],
+      sandalwood: [] as Track[],
+    };
+    let anyQuotaLimited = false;
+    let firstNotice: string | null = null;
+    for (const [ind, res] of settled) {
+      byIndustry[ind] = res.tracks;
+      if (res.quotaLimited) anyQuotaLimited = true;
+      if (!firstNotice && res.notice) firstNotice = res.notice;
+    }
+
+    const balanced = buildBalancedAllIndustriesTop20(byIndustry, 20);
+    if (balanced.length > 0) {
+      industryCache.set('all', {
+        tracks: balanced,
+        fetchedAtMs: nowMs,
+        expiresAtMs: nowMs + INDUSTRY_CACHE_TTL_MS,
+        quotaLimited: anyQuotaLimited,
+        notice: firstNotice,
+      });
+      notifyIndustryCachePersisted();
+      return {
+        tracks: balanced,
+        cachedAt: new Date(nowMs).toISOString(),
+        quotaLimited: anyQuotaLimited,
+        notice: firstNotice,
+      };
+    }
+
+    if (cachedAll && cachedAll.tracks.length > 0) {
+      return {
+        tracks: cachedAll.tracks,
+        cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
+        quotaLimited: Boolean(cachedAll.quotaLimited),
+        notice: cachedAll.notice ?? null,
+      };
+    }
+
+    return {
+      tracks: [],
+      cachedAt: new Date(nowMs).toISOString(),
+      quotaLimited: anyQuotaLimited,
+      notice: firstNotice,
+    };
+  })().finally(() => {
+    if (inFlightRefresh.get('all') === task) {
+      inFlightRefresh.delete('all');
+    }
+  });
+
+  inFlightRefresh.set('all', task);
+  return task;
+}
+
 /**
  * Fetches Top-20 trending songs for a specific film industry or a balanced mix of all four
- * (Tollywood, Bollywood, Kollywood, Sandalwood). Cached server-side for 6 hours per chip with
- * stale-cache fallback if a refresh fails. Makes ZERO YouTube `search.list` calls.
+ * (Tollywood, Bollywood, Kollywood, Sandalwood). Uses stale-while-revalidate caching (6h TTL)
+ * so cached/stale results return immediately (<300 ms) while expired caches refresh in background.
+ * Makes ZERO YouTube `search.list` calls.
  */
 export async function fetchIndustryTrendingFeed(
   industryFilter: IndustryFilter = 'all',
@@ -796,6 +989,8 @@ export async function fetchIndustryTrendingFeed(
   cachedAt: string;
   quotaLimited: boolean;
   notice: string | null;
+  fromCache?: boolean;
+  stale?: boolean;
 }> {
   const nowMs = deps.nowMs ?? Date.now();
   const filter = normalizeIndustryFilter(industryFilter);
@@ -816,25 +1011,39 @@ export async function fetchIndustryTrendingFeed(
 
   if (filter !== 'all') {
     const cached = industryCache.get(filter);
-    if (cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
+    if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
+      const isFresh = cached.expiresAtMs > nowMs;
+      if (!isFresh) {
+        // Stale-while-revalidate: serve immediately and refresh once in background
+        queueMicrotask(() => {
+          void buildFreshSingleIndustry(filter, {
+            ...deps,
+            nowMs: Date.now(),
+            forceRefresh: true,
+          }).catch(() => {});
+        });
+      }
       return {
         tracks: personalizeAndSort(cached.tracks),
         industry: filter,
         cachedAt: new Date(cached.fetchedAtMs).toISOString(),
         quotaLimited: Boolean(cached.quotaLimited),
         notice: cached.notice ?? null,
+        fromCache: true,
+        stale: !isFresh,
       };
     }
 
     try {
-      const rss = await (deps.fetchAppleRss ? deps.fetchAppleRss() : fetchAppleMusicIndiaRssCandidates());
-      const single = await refreshSingleIndustryTop20(filter, rss, deps);
+      const fresh = await buildFreshSingleIndustry(filter, deps);
       return {
-        tracks: personalizeAndSort(single.tracks),
+        tracks: personalizeAndSort(fresh.tracks),
         industry: filter,
-        cachedAt: new Date(industryCache.get(filter)?.fetchedAtMs ?? nowMs).toISOString(),
-        quotaLimited: single.quotaLimited,
-        notice: single.notice,
+        cachedAt: fresh.cachedAt,
+        quotaLimited: fresh.quotaLimited,
+        notice: fresh.notice,
+        fromCache: false,
+        stale: false,
       };
     } catch {
       if (cached && cached.tracks.length > 0) {
@@ -844,6 +1053,8 @@ export async function fetchIndustryTrendingFeed(
           cachedAt: new Date(cached.fetchedAtMs).toISOString(),
           quotaLimited: Boolean(cached.quotaLimited),
           notice: cached.notice ?? null,
+          fromCache: true,
+          stale: true,
         };
       }
       return {
@@ -852,110 +1063,122 @@ export async function fetchIndustryTrendingFeed(
         cachedAt: new Date(nowMs).toISOString(),
         quotaLimited: false,
         notice: null,
+        fromCache: false,
+        stale: false,
       };
     }
   }
 
   // "All": mix Tollywood, Bollywood, Kollywood, and Sandalwood evenly
   const cachedAll = industryCache.get('all');
-  if (cachedAll && cachedAll.expiresAtMs > nowMs && cachedAll.tracks.length > 0) {
+  if (cachedAll && cachedAll.tracks.length > 0 && !deps.forceRefresh) {
+    const isFresh = cachedAll.expiresAtMs > nowMs;
+    if (!isFresh) {
+      queueMicrotask(() => {
+        void buildFreshAllIndustries({
+          ...deps,
+          nowMs: Date.now(),
+          forceRefresh: true,
+        }).catch(() => {});
+      });
+    }
     return {
       tracks: personalizeAndSort(cachedAll.tracks),
       industry: 'all',
       cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
       quotaLimited: Boolean(cachedAll.quotaLimited),
       notice: cachedAll.notice ?? null,
+      fromCache: true,
+      stale: !isFresh,
     };
   }
 
-  const needsRefresh = FOUR_INDUSTRIES.some((ind) => {
-    const c = industryCache.get(ind);
-    return !c || c.expiresAtMs <= nowMs || c.tracks.length === 0;
-  });
+  const built = await buildFreshAllIndustries(deps);
+  return {
+    tracks: personalizeAndSort(built.tracks),
+    industry: 'all',
+    cachedAt: built.cachedAt,
+    quotaLimited: built.quotaLimited,
+    notice: built.notice,
+    fromCache: false,
+    stale: false,
+  };
+}
 
-  let rss: ItunesChartCandidate[] = [];
-  if (needsRefresh) {
-    try {
-      rss = await (deps.fetchAppleRss ? deps.fetchAppleRss() : fetchAppleMusicIndiaRssCandidates());
-    } catch {
-      if (cachedAll && cachedAll.tracks.length > 0) {
-        return {
-          tracks: personalizeAndSort(cachedAll.tracks),
-          industry: 'all',
-          cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
-          quotaLimited: Boolean(cachedAll.quotaLimited),
-          notice: cachedAll.notice ?? null,
-        };
-      }
+/**
+ * Pre-warms trending lists for all four industries + combined 'all' mix in the background.
+ * Safe to invoke on startup; skips fresh (<6h) hydrated entries unless forceRefresh is true.
+ */
+export async function prewarmIndustryTrending(
+  deps: IndustryTrendingDeps = {}
+): Promise<{
+  industriesWarmed: IndustryFilter[];
+  totalTracks: number;
+}> {
+  const nowMs = deps.nowMs ?? Date.now();
+  const force = Boolean(deps.forceRefresh);
+  const needsAny =
+    force ||
+    (['all', ...FOUR_INDUSTRIES] as const).some((ind) => {
+      const entry = industryCache.get(ind);
+      return !entry || entry.tracks.length === 0 || entry.expiresAtMs <= nowMs;
+    });
+
+  if (needsAny) {
+    await buildFreshAllIndustries({ ...deps, forceRefresh: force });
+  }
+
+  const warmed: IndustryFilter[] = [];
+  let totalTracks = 0;
+  for (const key of ['all', ...FOUR_INDUSTRIES] as const) {
+    const entry = industryCache.get(key);
+    if (entry && entry.tracks.length > 0) {
+      warmed.push(key);
+      totalTracks += entry.tracks.length;
     }
   }
+  return { industriesWarmed: warmed, totalTracks };
+}
 
-  const settled = await Promise.all(
-    FOUR_INDUSTRIES.map(async (ind) => {
-      try {
-        const res = await refreshSingleIndustryTop20(ind, rss, deps);
-        return [ind, res] as const;
-      } catch {
-        const prev = industryCache.get(ind);
-        return [
-          ind,
-          {
-            tracks: prev?.tracks ?? [],
-            quotaLimited: Boolean(prev?.quotaLimited),
-            notice: prev?.notice ?? null,
-          },
-        ] as const;
-      }
-    })
-  );
-
-  const byIndustry = {
-    tollywood: [] as Track[],
-    bollywood: [] as Track[],
-    kollywood: [] as Track[],
-    sandalwood: [] as Track[],
+/**
+ * Launches background startup pre-warming immediately without blocking HTTP startup
+ * and keeps all 4 industry trending lists refreshed every 6 hours.
+ */
+export function startTrendingPrewarmScheduler(
+  getDeps: () => IndustryTrendingDeps,
+  options: { intervalMs?: number } = {}
+): { stop: () => void; initialPromise: Promise<void> } {
+  const intervalMs = options.intervalMs ?? INDUSTRY_CACHE_TTL_MS;
+  const runWarm = async (forceRefresh: boolean) => {
+    try {
+      const summary = await prewarmIndustryTrending({
+        ...getDeps(),
+        forceRefresh,
+      });
+      console.log(
+        `[AURIX] Industry trending pre-warm ready (${summary.industriesWarmed.join(', ') || 'none'}, ${summary.totalTracks} tracks).`
+      );
+    } catch (err) {
+      console.warn('[AURIX] Background trending pre-warm warning:', err);
+    }
   };
-  let anyQuotaLimited = false;
-  let firstNotice: string | null = null;
-  for (const [ind, res] of settled) {
-    byIndustry[ind] = res.tracks;
-    if (res.quotaLimited) anyQuotaLimited = true;
-    if (!firstNotice && res.notice) firstNotice = res.notice;
-  }
 
-  const balanced = buildBalancedAllIndustriesTop20(byIndustry, 20);
-  if (balanced.length > 0) {
-    industryCache.set('all', {
-      tracks: balanced,
-      fetchedAtMs: nowMs,
-      expiresAtMs: nowMs + INDUSTRY_CACHE_TTL_MS,
-      quotaLimited: anyQuotaLimited,
-      notice: firstNotice,
+  const initialPromise = new Promise<void>((resolve) => {
+    queueMicrotask(() => {
+      void runWarm(false).finally(resolve);
     });
-    return {
-      tracks: personalizeAndSort(balanced),
-      industry: 'all',
-      cachedAt: new Date(nowMs).toISOString(),
-      quotaLimited: anyQuotaLimited,
-      notice: firstNotice,
-    };
-  }
+  });
 
-  if (cachedAll && cachedAll.tracks.length > 0) {
-    return {
-      tracks: personalizeAndSort(cachedAll.tracks),
-      industry: 'all',
-      cachedAt: new Date(cachedAll.fetchedAtMs).toISOString(),
-      quotaLimited: Boolean(cachedAll.quotaLimited),
-      notice: cachedAll.notice ?? null,
-    };
+  const timer = setInterval(() => {
+    void runWarm(true);
+  }, intervalMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
   }
 
   return {
-    tracks: [],
-    industry: 'all',
-    cachedAt: new Date(nowMs).toISOString(),
-    quotaLimited: anyQuotaLimited,
-    notice: firstNotice,
+    stop: () => clearInterval(timer),
+    initialPromise,
   };
 }
+

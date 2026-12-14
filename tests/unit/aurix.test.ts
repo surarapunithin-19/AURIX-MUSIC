@@ -150,7 +150,7 @@ import {
   clearAllUserLocalCaches,
   USER_SCOPED_LOCAL_STORAGE_KEYS,
 } from '../../src/utils/userCacheCleanup';
-import { toStableUuid } from '../../server/supabaseSync';
+import { saveAppStateToSupabase, toStableUuid } from '../../server/supabaseSync';
 import { resolveApiUrl, resolveJamWebSocketUrl } from '../../src/utils/endpoints';
 import {
   buildSearchSuggestions,
@@ -218,6 +218,7 @@ import {
   aurixDb,
   createEmptyDatabase,
   evaluatePersistenceStatus,
+  hashSecret,
   sanitizePersistedCatalog,
 } from '../../server/store';
 import {
@@ -254,9 +255,28 @@ import {
 } from '../../src/utils/industryTrending';
 import {
   clearIndustryTrendingCacheForTest,
+  exportIndustryTrendingCache,
   fetchIndustryTrendingFeed,
+  hydrateIndustryTrendingCache,
   INDUSTRY_CACHE_TTL_MS,
+  prewarmIndustryTrending,
+  startTrendingPrewarmScheduler,
 } from '../../server/industryTrending';
+import { StaleWhileRevalidateCache } from '../../server/homeCache';
+import { registerHomeRoutes } from '../../server/homeRoutes';
+import {
+  buildHomeFeedFromCache,
+  createServerWakeTracker,
+  HOME_CACHE_STORAGE_KEY,
+  loadHomeCache,
+  loadStartupHomeCache,
+  runWithTimeout,
+  saveHomeCache,
+  SECTION_TIMEOUT_MS,
+  SectionTimeoutError,
+  SERVER_WAKE_DELAY_MS,
+  SERVER_WAKE_MESSAGE,
+} from '../../src/utils/homeCache';
 import fs from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -6776,3 +6796,854 @@ test('Public production bundle and PWA precache contain zero admin dashboard cod
     assert.equal(swContent.includes('/api/admin'), false, 'PWA SW must never reference /api/admin');
   }
 });
+
+test('prewarmIndustryTrending warms all four industries and hydrates across server restarts', async () => {
+  clearIndustryTrendingCacheForTest();
+  const sampleFor = (ind: 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood') => [
+    {
+      id: `yt-${ind}-warm-1`,
+      youtubeVideoId: `${ind.slice(0, 4)}0001234`,
+      title: `${ind} Anthem`,
+      artistId: `art-${ind}-1`,
+      artistName: `${ind} Artist`,
+      albumId: `alb-${ind}-1`,
+      albumTitle: `${ind} OST`,
+      audioUrl: `https://www.youtube.com/watch?v=${ind.slice(0, 4)}0001234`,
+      coverUrl: `https://i.ytimg.com/vi/${ind.slice(0, 4)}0001234/hqdefault.jpg`,
+      durationSeconds: 215,
+      genre: 'Indian Film Music',
+      moods: ['energetic'],
+      region: 'India',
+      industry: ind,
+      approvalStatus: 'approved' as const,
+      source: 'youtube' as const,
+      playCount: 100,
+      likesCount: 10,
+      rights: {
+        licenseType: 'Official Music Video',
+        rightsHolder: 'Official Label',
+        territories: ['WORLDWIDE'],
+        verified: true,
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const seededCatalog = [
+    ...sampleFor('tollywood'),
+    ...sampleFor('bollywood'),
+    ...sampleFor('kollywood'),
+    ...sampleFor('sandalwood'),
+  ];
+
+  const summary = await prewarmIndustryTrending({
+    nowMs: 1_750_000_000_000,
+    cachedCatalog: seededCatalog,
+    fetchAppleRss: async () => [],
+    fetchItunesIndustry: async () => [],
+    fetchLabelPlaylist: async () => ({ videos: [] }),
+  });
+
+  assert.equal(summary.industriesWarmed.includes('all'), true);
+  assert.equal(summary.industriesWarmed.includes('tollywood'), true);
+  assert.equal(summary.industriesWarmed.includes('bollywood'), true);
+  assert.equal(summary.industriesWarmed.includes('kollywood'), true);
+  assert.equal(summary.industriesWarmed.includes('sandalwood'), true);
+
+  const exported = exportIndustryTrendingCache();
+  clearIndustryTrendingCacheForTest();
+  assert.equal(Object.keys(exportIndustryTrendingCache()).length, 0);
+
+  const hydratedCount = hydrateIndustryTrendingCache(exported);
+  assert.equal(hydratedCount, 5);
+
+  // Reading stale hydrated entry must return immediately (<50 ms) even if upstream refresh is slow
+  let slowRefreshStarted = false;
+  const t0 = Date.now();
+  const staleRes = await fetchIndustryTrendingFeed('tollywood', {
+    nowMs: 1_750_000_000_000 + INDUSTRY_CACHE_TTL_MS + 5000,
+    cachedCatalog: seededCatalog,
+    fetchAppleRss: async () => {
+      slowRefreshStarted = true;
+      await new Promise((r) => setTimeout(r, 250));
+      return [];
+    },
+    fetchItunesIndustry: async () => [],
+    fetchLabelPlaylist: async () => ({ videos: [] }),
+  });
+  const elapsedMs = Date.now() - t0;
+
+  assert.ok(elapsedMs < 100, `Expected SWR stale hit < 100ms, got ${elapsedMs}ms`);
+  assert.equal(staleRes.fromCache, true);
+  assert.equal(staleRes.stale, true);
+  assert.ok(staleRes.tracks.length >= 1);
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(slowRefreshStarted, true, 'Stale read must schedule background refresh');
+
+  const scheduler = startTrendingPrewarmScheduler(
+    () => ({
+      cachedCatalog: seededCatalog,
+      fetchAppleRss: async () => [],
+      fetchItunesIndustry: async () => [],
+      fetchLabelPlaylist: async () => ({ videos: [] }),
+    }),
+    { intervalMs: INDUSTRY_CACHE_TTL_MS }
+  );
+  await scheduler.initialPromise;
+  scheduler.stop();
+  clearIndustryTrendingCacheForTest();
+});
+
+test('StaleWhileRevalidateCache returns stale hit immediately and deduplicates background refresh', async () => {
+  const cache = new StaleWhileRevalidateCache<{ label: string }>({
+    defaultTtlMs: 1000,
+    maxEntries: 5,
+  });
+
+  const t0 = 1_760_000_000_000;
+  cache.set('usr-1:all', { label: 'initial-cached' }, t0, 1000);
+
+  let buildCount = 0;
+  const startedAt = Date.now();
+  const res1 = await cache.getOrRefresh(
+    'usr-1:all',
+    async () => {
+      buildCount += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return { label: 'refreshed-v2' };
+    },
+    { nowMs: t0 + 2000 }
+  );
+  const res2 = await cache.getOrRefresh(
+    'usr-1:all',
+    async () => {
+      buildCount += 1;
+      return { label: 'should-dedupe' };
+    },
+    { nowMs: t0 + 2005 }
+  );
+  const elapsed = Date.now() - startedAt;
+
+  assert.ok(elapsed < 35, `Stale read should return immediately, took ${elapsed}ms`);
+  assert.equal(res1.value.label, 'initial-cached');
+  assert.equal(res1.fromCache, true);
+  assert.equal(res1.stale, true);
+  assert.equal(res2.value.label, 'initial-cached');
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(buildCount, 1, 'Concurrent stale reads must coalesce to 1 background refresh');
+
+  const res3 = await cache.getOrRefresh(
+    'usr-1:all',
+    async () => {
+      buildCount += 1;
+      return { label: 'unused' };
+    },
+    { nowMs: Date.now() + 10 }
+  );
+  assert.equal(res3.value.label, 'refreshed-v2');
+  assert.equal(res3.fromCache, true);
+  assert.equal(res3.stale, false);
+});
+
+test('Home API /api/health, /api/home/trending, and /api/home/suggestions serve cached data in <300ms independently', async () => {
+  clearIndustryTrendingCacheForTest();
+  const sampleTrack = {
+    id: 'yt-tol-api-1',
+    youtubeVideoId: 'api00012345',
+    title: 'Fast Home Track',
+    artistId: 'art-anirudh',
+    artistName: 'Anirudh Ravichander',
+    albumId: 'alb-fast',
+    albumTitle: 'Fast Album',
+    audioUrl: 'https://www.youtube.com/watch?v=api00012345',
+    coverUrl: 'https://i.ytimg.com/vi/api00012345/hqdefault.jpg',
+    durationSeconds: 205,
+    genre: 'Tollywood',
+    moods: ['energetic'],
+    region: 'India',
+    industry: 'tollywood' as const,
+    approvalStatus: 'approved' as const,
+    source: 'youtube' as const,
+    playCount: 42,
+    likesCount: 5,
+    rights: {
+      licenseType: 'Official Music Video',
+      rightsHolder: 'Official Label',
+      territories: ['WORLDWIDE'],
+      verified: true,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  hydrateIndustryTrendingCache({
+    tollywood: {
+      tracks: [sampleTrack],
+      fetchedAtMs: Date.now(),
+      expiresAtMs: Date.now() + INDUSTRY_CACHE_TTL_MS,
+    },
+    all: {
+      tracks: [sampleTrack],
+      fetchedAtMs: Date.now(),
+      expiresAtMs: Date.now() + INDUSTRY_CACHE_TTL_MS,
+    },
+  });
+
+  const tracksBackup = aurixDb.state.tracks;
+  aurixDb.state.tracks = [sampleTrack, ...tracksBackup];
+
+  const app = express();
+  app.use(express.json());
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      status: 'ok',
+      uptimeSeconds: Math.floor(process.uptime()),
+      timestamp: Date.now(),
+    });
+  });
+
+  registerHomeRoutes(app, {
+    attachOptionalAuth: (req, _res, next) => {
+      const testUser = req.header('x-test-user');
+      if (testUser) {
+        (req as unknown as { user?: { id: string; preferredArtists?: string[] } }).user = {
+          id: testUser,
+          preferredArtists: [],
+        };
+      }
+      next();
+    },
+    rateLimit: () => (_req, _res, next) => next(),
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const hStart = Date.now();
+    const healthResp = await fetch(`${baseUrl}/api/health`);
+    const healthElapsed = Date.now() - hStart;
+    assert.equal(healthResp.status, 200);
+    assert.ok(healthElapsed < 150);
+    const healthBody = (await healthResp.json()) as { ok: boolean; status: string };
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.status, 'ok');
+
+    const tStart = Date.now();
+    const trendResp = await fetch(`${baseUrl}/api/home/trending?industry=tollywood`);
+    const trendElapsed = Date.now() - tStart;
+    assert.equal(trendResp.status, 200);
+    assert.ok(trendElapsed < 300, `Expected /api/home/trending < 300ms, got ${trendElapsed}ms`);
+    const trendBody = (await trendResp.json()) as {
+      tracks: Array<{ id: string }>;
+      industry: string;
+      fromCache: boolean;
+    };
+    assert.equal(trendBody.industry, 'tollywood');
+    assert.equal(trendBody.fromCache, true);
+    assert.equal(trendBody.tracks[0]?.id, 'yt-tol-api-1');
+
+    const sStart = Date.now();
+    const sugResp = await fetch(`${baseUrl}/api/home/suggestions`, {
+      headers: { 'x-test-user': 'usr-home-test' },
+    });
+    const sugElapsed = Date.now() - sStart;
+    assert.equal(sugResp.status, 200);
+    assert.ok(sugElapsed < 300, `Expected /api/home/suggestions < 300ms, got ${sugElapsed}ms`);
+    const sugBody = (await sugResp.json()) as { madeForYou: unknown[]; hasHistory: boolean };
+    assert.ok(Array.isArray(sugBody.madeForYou));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    aurixDb.state.tracks = tracksBackup;
+    clearIndustryTrendingCacheForTest();
+  }
+});
+
+test('Client Home localStorage cache hydrates immediately, isolates per account, and cleans up on sign-out', async () => {
+  const backing = new Map<string, string>();
+  const storage: StorageLike = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: (k) => {
+      backing.delete(k);
+    },
+  };
+
+  assert.equal(USER_SCOPED_LOCAL_STORAGE_KEYS.includes(HOME_CACHE_STORAGE_KEY), true);
+
+  const track = {
+    id: 'yt-cache-1',
+    youtubeVideoId: 'cache123456',
+    title: 'Cached Hit',
+    artistId: 'art-dsp',
+    artistName: 'DSP',
+    albumId: 'alb-hit',
+    albumTitle: 'Hit OST',
+    audioUrl: 'https://www.youtube.com/watch?v=cache123456',
+    coverUrl: 'https://i.ytimg.com/vi/cache123456/hqdefault.jpg',
+    durationSeconds: 210,
+    genre: 'Tollywood',
+    moods: ['energetic'],
+    region: 'India',
+    industry: 'tollywood' as const,
+    approvalStatus: 'approved' as const,
+    source: 'youtube' as const,
+    playCount: 1,
+    likesCount: 0,
+    rights: {
+      licenseType: 'Official Music Video',
+      rightsHolder: 'Official Label',
+      territories: ['WORLDWIDE'],
+      verified: true,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  saveHomeCache(
+    {
+      trending: {
+        industry: 'tollywood',
+        bucket: { tracks: [track], cachedAt: '2026-06-01T00:00:00.000Z' },
+      },
+      songOfTheDay: {
+        userId: 'usr-alice',
+        dateKey: '2026-06-01',
+        trackId: track.id,
+        track,
+        source: 'taste',
+        reason: 'Alice pick',
+        createdAt: '2026-06-01T00:00:00.000Z',
+      },
+      suggestions: {
+        madeForYou: [{ track, reason: 'Alice mix' }],
+        topArtists: [],
+        hasHistory: true,
+      },
+    },
+    'usr-alice',
+    storage
+  );
+
+  const aliceStartup = loadStartupHomeCache(storage);
+  assert.ok(aliceStartup);
+  assert.equal(aliceStartup.songOfTheDay?.reason, 'Alice pick');
+  const feed = buildHomeFeedFromCache(aliceStartup, 'tollywood');
+  assert.equal(feed?.trendingIndia.length, 1);
+  assert.equal(feed?.madeForYou.length, 1);
+
+  // Another account must NEVER receive Alice's private suggestions/songOfTheDay
+  const bobView = loadHomeCache('usr-bob', storage);
+  assert.ok(bobView);
+  assert.equal(bobView.trendingByIndustry.tollywood?.tracks.length, 1);
+  assert.equal(bobView.songOfTheDay, null);
+  assert.equal(bobView.suggestions, null);
+
+  await clearAllUserLocalCaches({ localStorage: storage, sessionStorage: null, cacheStorage: null, swController: null });
+  assert.equal(storage.getItem(HOME_CACHE_STORAGE_KEY), null);
+});
+
+test('Home 8-second section timeout aborts hung requests and 5-second server wake tracker toggles banner state', async () => {
+  assert.equal(SECTION_TIMEOUT_MS, 8000);
+  assert.equal(SERVER_WAKE_DELAY_MS, 5000);
+  assert.equal(SERVER_WAKE_MESSAGE, 'Waking up the server, one moment...');
+
+  let aborted = false;
+  await assert.rejects(
+    () =>
+      runWithTimeout(
+        (signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              aborted = true;
+              reject(new Error('aborted'));
+            });
+          }),
+        25
+      ),
+    (err: unknown) => err instanceof SectionTimeoutError && err.isTimeout === true
+  );
+  assert.equal(aborted, true);
+
+  const states: boolean[] = [];
+  const tracker = createServerWakeTracker({
+    delayMs: 25,
+    onChange: (waking) => states.push(waking),
+  });
+  tracker.beginWait();
+  assert.equal(tracker.isWaking(), false);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(tracker.isWaking(), true);
+  tracker.markAwake();
+  assert.equal(tracker.isWaking(), false);
+  assert.deepEqual(states, [true, false]);
+  tracker.dispose();
+});
+
+test('Supabase account persistence: atomic signup rollback, remote duplicate check, cold-restart login, /api/auth/me transient 503 safety, and hydration guards', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origFetch = globalThis.fetch;
+  const usersBackup = [...aurixDb.state.users];
+  const notifBackup = [...aurixDb.state.notifications];
+  const artistsBackup = [...aurixDb.state.artists];
+  const playlistsBackup = [...aurixDb.state.playlists];
+  const favouritesBackup = { ...aurixDb.state.favourites };
+  const supabaseHydratedBackup = (aurixDb as unknown as { supabaseHydrated: boolean }).supabaseHydrated;
+
+  const remoteUsers = new Map<string, Record<string, unknown>>();
+  const remoteSessions = new Map<string, Record<string, unknown>>();
+  const remoteAppState = new Map<string, Record<string, unknown>>();
+
+  let failUserUpsertStatus: number | null = null;
+  let failSessionUpsertStatus: number | null = null;
+  let failSessionLookupStatus: number | null = null;
+  let failUserLookupStatus: number | null = null;
+  let failAppStateReadStatus: number | null = null;
+  let primaryAppStateWrites = 0;
+
+  process.env.SUPABASE_URL = 'https://aurix-test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+
+  const makeJsonResp = (status: number, body: unknown) =>
+    new Response(body === null ? '' : JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://aurix-test.supabase.co/')) {
+      return origFetch(input, init);
+    }
+
+    const parsed = new URL(urlStr);
+    const method = (init?.method || 'GET').toUpperCase();
+    const rawBody = typeof init?.body === 'string' ? init.body : '';
+
+    if (parsed.pathname === '/rest/v1/users') {
+      if (method === 'POST') {
+        if (failUserUpsertStatus) {
+          return makeJsonResp(failUserUpsertStatus, { message: 'Temporary database error' });
+        }
+        const rows = JSON.parse(rawBody || '[]') as Array<Record<string, unknown>>;
+        for (const r of rows) {
+          const email = String(r.email || '').toLowerCase();
+          const username = String(r.username || '').toLowerCase();
+          for (const [id, existing] of remoteUsers.entries()) {
+            if (id !== r.id && String(existing.email || '').toLowerCase() === email) {
+              return makeJsonResp(409, { message: 'duplicate key value violates unique constraint idx_aurix_users_email_lower' });
+            }
+            if (id !== r.id && String(existing.username || '').toLowerCase() === username) {
+              return makeJsonResp(409, { message: 'duplicate key value violates unique constraint idx_aurix_users_username_lower' });
+            }
+          }
+          remoteUsers.set(String(r.id), r);
+        }
+        return makeJsonResp(201, []);
+      }
+
+      if (method === 'GET') {
+        if (failUserLookupStatus) {
+          return makeJsonResp(failUserLookupStatus, { message: 'Upstream timeout' });
+        }
+        const idEq = parsed.searchParams.get('id');
+        if (idEq?.startsWith('eq.')) {
+          const targetId = idEq.slice(3);
+          const row = remoteUsers.get(targetId);
+          return makeJsonResp(200, row ? [row] : []);
+        }
+        const orParam = parsed.searchParams.get('or');
+        if (orParam) {
+          const inner = orParam.replace(/^\(/, '').replace(/\)$/, '');
+          const clauses = inner.split(',');
+          const matched: Array<Record<string, unknown>> = [];
+          for (const row of remoteUsers.values()) {
+            const hit = clauses.some((c) => {
+              if (c.startsWith('email.ilike.')) {
+                return String(row.email || '').toLowerCase() === decodeURIComponent(c.slice(12)).toLowerCase();
+              }
+              if (c.startsWith('username.ilike.')) {
+                return String(row.username || '').toLowerCase() === decodeURIComponent(c.slice(15)).toLowerCase();
+              }
+              return false;
+            });
+            if (hit) matched.push(row);
+          }
+          return makeJsonResp(200, matched);
+        }
+        return makeJsonResp(200, Array.from(remoteUsers.values()));
+      }
+
+      if (method === 'DELETE') {
+        const idEq = parsed.searchParams.get('id');
+        if (idEq?.startsWith('eq.')) {
+          remoteUsers.delete(idEq.slice(3));
+        }
+        return makeJsonResp(204, null);
+      }
+    }
+
+    if (parsed.pathname === '/rest/v1/sessions') {
+      if (method === 'POST') {
+        if (failSessionUpsertStatus) {
+          return makeJsonResp(failSessionUpsertStatus, { message: 'Session DB error' });
+        }
+        const rows = JSON.parse(rawBody || '[]') as Array<Record<string, unknown>>;
+        for (const r of rows) {
+          remoteSessions.set(String(r.token_hash), r);
+        }
+        return makeJsonResp(201, []);
+      }
+      if (method === 'PATCH') {
+        const hashEq = parsed.searchParams.get('token_hash');
+        if (hashEq?.startsWith('eq.')) {
+          const existing = remoteSessions.get(hashEq.slice(3));
+          if (existing) {
+            const patch = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+            remoteSessions.set(hashEq.slice(3), { ...existing, ...patch });
+          }
+        }
+        return makeJsonResp(204, null);
+      }
+      if (method === 'DELETE') {
+        const hashEq = parsed.searchParams.get('token_hash');
+        const userEq = parsed.searchParams.get('user_id');
+        if (hashEq?.startsWith('eq.')) {
+          remoteSessions.delete(hashEq.slice(3));
+        } else if (userEq?.startsWith('eq.')) {
+          const uid = userEq.slice(3);
+          for (const [k, v] of remoteSessions.entries()) {
+            if (v.user_id === uid) remoteSessions.delete(k);
+          }
+        }
+        return makeJsonResp(204, null);
+      }
+      if (method === 'GET') {
+        if (failSessionLookupStatus) {
+          return makeJsonResp(failSessionLookupStatus, { message: 'Session read failed' });
+        }
+        const hashEq = parsed.searchParams.get('token_hash');
+        if (hashEq?.startsWith('eq.')) {
+          const row = remoteSessions.get(hashEq.slice(3));
+          return makeJsonResp(200, row ? [row] : []);
+        }
+        return makeJsonResp(200, Array.from(remoteSessions.values()));
+      }
+    }
+
+    if (parsed.pathname === '/rest/v1/aurix_app_state') {
+      if (method === 'POST') {
+        const rows = JSON.parse(rawBody || '[]') as Array<Record<string, unknown>>;
+        for (const r of rows) {
+          const key = String(r.state_key || '');
+          if (key === 'primary') primaryAppStateWrites += 1;
+          remoteAppState.set(key, r.payload as Record<string, unknown>);
+        }
+        return makeJsonResp(201, []);
+      }
+      if (method === 'GET') {
+        if (failAppStateReadStatus) {
+          return makeJsonResp(failAppStateReadStatus, { message: 'aurix_app_state temporarily unavailable' });
+        }
+        const keyEq = parsed.searchParams.get('state_key');
+        const key = keyEq?.startsWith('eq.') ? keyEq.slice(3) : '';
+        const payload = remoteAppState.get(key);
+        return makeJsonResp(200, payload ? [{ payload }] : []);
+      }
+    }
+
+    // Default empty success for auxiliary mirror/telemetry tables
+    return makeJsonResp(200, []);
+  }) as typeof fetch;
+
+  const startTestApp = async () => {
+    const app = express();
+    app.use(express.json());
+    const auth = createAuthManager({
+      sessionSecret: 'test-supabase-account-lifecycle-secret-0123456789abcdef',
+      allowedOrigins: new Set(),
+      isProduction: false,
+    });
+    registerAuthRoutes(app, auth);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    return { server, auth, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  let srv1: Awaited<ReturnType<typeof startTestApp>> | null = null;
+  let srv2: Awaited<ReturnType<typeof startTestApp>> | null = null;
+
+  try {
+    srv1 = await startTestApp();
+    const email = `persist_${Date.now()}@example.com`;
+    const username = `persist_${Date.now().toString(36)}`;
+
+    // 1a. Signup rollback when public.users upsert fails (503) — never leaves RAM-only ghost account
+    failUserUpsertStatus = 503;
+    const failedUserReg = await origFetch(`${srv1.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Rollback One',
+        username,
+        email,
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(failedUserReg.status, 503);
+    assert.equal(
+      aurixDb.state.users.some((u) => u.email.toLowerCase() === email.toLowerCase()),
+      false,
+      'Ghost account must be rolled back from memory when Supabase user insert fails'
+    );
+    assert.equal(remoteUsers.size, 0);
+    failUserUpsertStatus = null;
+
+    // 1b. Signup rollback when session insert fails (503)
+    failSessionUpsertStatus = 503;
+    const failedSessionReg = await origFetch(`${srv1.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Rollback Two',
+        username,
+        email,
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(failedSessionReg.status, 503);
+    assert.equal(
+      aurixDb.state.users.some((u) => u.email.toLowerCase() === email.toLowerCase()),
+      false,
+      'Account must be rolled back from memory if session creation fails'
+    );
+    assert.equal(remoteUsers.size, 0, 'User row must also be cleaned up in Supabase if session creation fails');
+    failSessionUpsertStatus = null;
+
+    // 1c. Successful atomic signup writes user + session to Supabase
+    const okReg = await origFetch(`${srv1.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Persistent Listener',
+        username,
+        email,
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(okReg.status, 201);
+    const regData = (await okReg.json()) as { token: string; user: { id: string; username: string } };
+    const cookieHeader = (okReg.headers.get('set-cookie') || '').split(';')[0];
+    assert.equal(remoteUsers.size, 1);
+    assert.equal(remoteSessions.size, 1);
+
+    // 2 & 3 & 4. Simulate server restart / sleeping backend + closed/reopened browser
+    await new Promise<void>((resolve) => srv1!.server.close(() => resolve()));
+    srv1 = null;
+    aurixDb.state.users = [];
+    srv2 = await startTestApp();
+    assert.equal(srv2.auth.activeSessions.size, 0);
+
+    // Remote duplicate check catches existing email even when RAM cache is empty
+    const dupRes = await origFetch(`${srv2.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'AURIX-App' },
+      body: JSON.stringify({
+        displayName: 'Dup User',
+        username: `${username.slice(0, 14)}_2`,
+        email: email.toUpperCase(),
+        password: 'StrongPassword1',
+        confirmPassword: 'StrongPassword1',
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // 4. Restore via cookie across server restart
+    const meCookie = await origFetch(`${srv2.baseUrl}/api/auth/me`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(meCookie.status, 200);
+    const meJson = (await meCookie.json()) as { user: { id: string } };
+    assert.equal(meJson.user.id, regData.user.id);
+
+    // 5. Transient Supabase 503 during /api/auth/me returns 503 (NEVER 401 and NEVER clears cookies!)
+    srv2.auth.activeSessions.clear();
+    aurixDb.state.users = [];
+    failSessionLookupStatus = 503;
+    const meTransient = await origFetch(`${srv2.baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${regData.token}` },
+    });
+    assert.equal(meTransient.status, 503);
+    assert.equal(shouldClearSessionOnStatus(meTransient.status), false);
+    assert.equal(meTransient.headers.get('set-cookie'), null, '503 must not issue Clear-Cookie');
+    failSessionLookupStatus = null;
+
+    // 7. Transient 503 during login must return 503, NEVER "No account found"
+    failUserLookupStatus = 503;
+    const loginTransient = await origFetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: email, password: 'StrongPassword1' }),
+    });
+    assert.equal(loginTransient.status, 503);
+    failUserLookupStatus = null;
+
+    // 2. Case-insensitive email login restores account directly from Supabase
+    const loginUpper = await origFetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: ` ${email.toUpperCase()} `, password: 'StrongPassword1' }),
+    });
+    assert.equal(loginUpper.status, 200);
+
+    // 5b. Cold-boot hydrateFromSupabase() aborts cleanly on aurix_app_state 503 without overwriting remote snapshot
+    failAppStateReadStatus = 503;
+    const writesBefore = primaryAppStateWrites;
+    const hydratedOk = await aurixDb.hydrateFromSupabase();
+    assert.equal(hydratedOk, false);
+    assert.equal(primaryAppStateWrites, writesBefore, 'Failed cold-boot read must never overwrite aurix_app_state');
+    failAppStateReadStatus = null;
+
+    // 8. Legacy aurix_app_state 'primary' user backfill + scrypt auto-upgrade + slim snapshot check
+    const legacyId = 'usr-legacy-scrypt';
+    const legacyEmail = `legacy_${Date.now()}@example.com`;
+    const legacyUsername = `legacy_${Date.now().toString(36)}`;
+    const baseSnapshot = createEmptyDatabase();
+    remoteAppState.set('primary', {
+      ...baseSnapshot,
+      users: [
+        {
+          ...JSON.parse(JSON.stringify(Array.from(remoteUsers.values())[0])),
+          id: legacyId,
+          email: legacyEmail,
+          username: legacyUsername,
+          displayName: 'Legacy User',
+          passwordHash: hashSecret('LegacyPass123!'),
+          avatarUrl: '',
+          roles: ['listener'],
+          isSuspended: false,
+          isOnline: false,
+          currentTrackId: null,
+          preferences: {
+            showListeningActivity: 'friends',
+            allowFriendRequests: true,
+            allowJamInvites: true,
+            publicPlaylistsDefault: true,
+            appearOnline: true,
+            notifyFriendRequests: true,
+            notifyJamInvites: true,
+            notifyArtistReleases: true,
+            keepScreenOn: false,
+            privateSession: false,
+            quietHoursEnabled: false,
+            quietHoursStart: '23:00',
+            quietHoursEnd: '07:00',
+          },
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      favourites: { [legacyId]: ['yt-abc12345678'] },
+    });
+
+    aurixDb.state.users = [];
+    const legacyLogin = await origFetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: legacyEmail, password: 'LegacyPass123!' }),
+    });
+    assert.equal(legacyLogin.status, 200);
+    // Allow microtask backfill to complete
+    await new Promise((r) => setTimeout(r, 20));
+    const backfilledRow = remoteUsers.get(legacyId);
+    assert.ok(backfilledRow, 'Legacy aurix_app_state user must be backfilled to public.users');
+    assert.match(String(backfilledRow?.password_hash || ''), /^\$2/, 'Legacy scrypt hash must auto-upgrade to bcrypt');
+
+    // Slim primary snapshot omits large caches while preserving user favourites
+    await saveAppStateToSupabase({
+      ...createEmptyDatabase(),
+      users: aurixDb.state.users,
+      favourites: { [legacyId]: ['yt-keep123'] },
+      matchedVideoCache: { 'a::b': {} as never },
+      searchQueryCache: { q: {} as never },
+      industryTrendingCache: { all: {} as never },
+    });
+    const savedPrimary = remoteAppState.get('primary') as Record<string, unknown>;
+    assert.deepEqual(savedPrimary.matchedVideoCache, {});
+    assert.deepEqual(savedPrimary.searchQueryCache, {});
+    assert.deepEqual(savedPrimary.industryTrendingCache, {});
+    assert.deepEqual(savedPrimary.favourites, { [legacyId]: ['yt-keep123'] });
+
+    // sanitizePersistedCatalog never drops real user favourites/playlists even if users list is empty
+    const partialSnapshot = createEmptyDatabase();
+    partialSnapshot.users = [];
+    partialSnapshot.tracks = [
+      {
+        id: 'yt-keep123',
+        albumId: 'alb-1',
+        albumTitle: 'Keep Album',
+        artistId: 'art-1',
+        artistName: 'Real Artist',
+        title: 'Keep Track',
+        durationSeconds: 195,
+        source: 'youtube',
+        youtubeVideoId: 'dQw4w9WgXcQ',
+        audioUrl: 'youtube:dQw4w9WgXcQ',
+        coverUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+        genre: 'Pop',
+        moods: [],
+        region: 'Global',
+        playCount: 1,
+        approvalStatus: 'approved',
+        rights: {
+          licenseType: 'Official',
+          rightsHolder: 'Label',
+          territories: ['WORLDWIDE'],
+          verified: true,
+        },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    partialSnapshot.favourites = {
+      'usr-real-account': ['yt-keep123'],
+      'usr-kaito': ['yt-keep123'],
+    };
+    partialSnapshot.notifications = [
+      { id: 'n1', userId: 'usr-real-account', category: 'security', title: 'Hi', body: 'Keep me', isRead: false, createdAt: '2026-01-01T00:00:00.000Z' },
+      { id: 'n2', userId: 'usr-kaito', category: 'security', title: 'Demo', body: 'Strip me', isRead: false, createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    const { cleaned } = sanitizePersistedCatalog(partialSnapshot);
+    assert.deepEqual(cleaned.favourites['usr-real-account'], ['yt-keep123']);
+    assert.equal('usr-kaito' in cleaned.favourites, false);
+    assert.equal(cleaned.notifications.some((n) => n.userId === 'usr-real-account'), true);
+    assert.equal(cleaned.notifications.some((n) => n.userId === 'usr-kaito'), false);
+  } finally {
+    if (srv1) await new Promise<void>((resolve) => srv1!.server.close(() => resolve()));
+    if (srv2) await new Promise<void>((resolve) => srv2!.server.close(() => resolve()));
+    globalThis.fetch = origFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.notifications = notifBackup;
+    aurixDb.state.artists = artistsBackup;
+    aurixDb.state.playlists = playlistsBackup;
+    aurixDb.state.favourites = favouritesBackup;
+    (aurixDb as unknown as { supabaseHydrated: boolean }).supabaseHydrated = supabaseHydratedBackup;
+    aurixDb.save();
+  }
+});
+
+

@@ -30,6 +30,8 @@ import type {
   BlockedContentItem,
   DailyMetricPoint,
 } from './adminMetrics.ts';
+import type { HomeSuggestionsPayload, SwrCacheEntry } from './homeCache.ts';
+import type { PersistedIndustryCacheSnapshot } from './industryTrending.ts';
 
 export interface SupabaseSyncResult {
   configured: boolean;
@@ -321,6 +323,8 @@ export interface PersistedDatabaseSnapshot {
   matchedVideoCache?: Record<string, Track>;
   searchQueryCache?: Record<string, PersistedSearchCacheEntry>;
   youtubeDailyQuota?: PersistedYouTubeQuotaState | null;
+  industryTrendingCache?: PersistedIndustryCacheSnapshot;
+  homeSuggestionsCache?: Record<string, SwrCacheEntry<HomeSuggestionsPayload>>;
 }
 
 export interface PersistedSessionRow {
@@ -508,10 +512,27 @@ function mapSupabaseRowToUser(row: SupabaseUserTableRow): PersistedUserRecord | 
   };
 }
 
-function mapUserToSupabaseRow(u: PersistedUserRecord) {
+export interface SupabaseLookupResult<T> {
+  ok: boolean;
+  data: T | null;
+  transient?: boolean;
+  status?: number;
+  error?: string;
+}
+
+export interface SupabaseUserWriteResult {
+  ok: boolean;
+  conflict?: 'email' | 'username' | 'unique';
+  transient?: boolean;
+  status?: number;
+  error?: string;
+}
+
+function mapUserToSupabaseRow(u: PersistedUserRecord): Record<string, unknown> {
   return {
     id: u.id,
     email: u.email,
+    email_verified: u.emailVerified !== false,
     username: u.username,
     display_name: u.displayName,
     password_hash: u.passwordHash,
@@ -537,65 +558,414 @@ function mapUserToSupabaseRow(u: PersistedUserRecord) {
   };
 }
 
-export async function loadUsersFromSupabase(): Promise<PersistedUserRecord[] | null> {
-  if (!isSupabaseConfigured()) return null;
-  const resp = await supabaseRestRequest('/rest/v1/users?select=*&order=created_at.asc&limit=5000');
-  if (!resp || !resp.ok) return null;
+function sanitizePostgrestEqToken(raw: string): string {
+  return raw
+    .trim()
+    .slice(0, 140)
+    .replace(/[,()*%"'\\]/g, '')
+    .trim();
+}
+
+async function safeReadResponseText(resp: Response): Promise<string> {
+  try {
+    return await resp.text();
+  } catch {
+    return '';
+  }
+}
+
+function isTransientHttpStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+export async function loadUsersFromSupabaseDetailed(): Promise<
+  SupabaseLookupResult<PersistedUserRecord[]>
+> {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, data: null, transient: false, error: 'Supabase is not configured.' };
+  }
+  let resp = await supabaseRestRequest('/rest/v1/users?select=*&order=created_at.asc&limit=5000', {
+    timeoutMs: 12000,
+  });
+  if (!resp || isTransientHttpStatus(resp.status)) {
+    await new Promise((r) => setTimeout(r, 300));
+    resp = await supabaseRestRequest('/rest/v1/users?select=*&order=created_at.asc&limit=5000', {
+      timeoutMs: 12000,
+    });
+  }
+  if (!resp) {
+    return {
+      ok: false,
+      data: null,
+      transient: true,
+      error: 'Unable to reach Supabase public.users (network/timeout).',
+    };
+  }
+  if (!resp.ok) {
+    return {
+      ok: false,
+      data: null,
+      transient: isTransientHttpStatus(resp.status),
+      status: resp.status,
+      error: `Supabase public.users read returned HTTP ${resp.status}.`,
+    };
+  }
   try {
     const rows = (await resp.json()) as SupabaseUserTableRow[];
-    if (!Array.isArray(rows)) return null;
-    return rows
-      .map(mapSupabaseRowToUser)
-      .filter((u): u is PersistedUserRecord => Boolean(u));
+    if (!Array.isArray(rows)) {
+      return { ok: false, data: null, transient: true, error: 'Unexpected response format from Supabase users.' };
+    }
+    return {
+      ok: true,
+      data: rows.map(mapSupabaseRowToUser).filter((u): u is PersistedUserRecord => Boolean(u)),
+    };
   } catch {
-    return null;
+    return { ok: false, data: null, transient: true, error: 'Invalid JSON from Supabase public.users.' };
+  }
+}
+
+export async function loadUsersFromSupabase(): Promise<PersistedUserRecord[] | null> {
+  const res = await loadUsersFromSupabaseDetailed();
+  return res.ok ? res.data : null;
+}
+
+export async function loadUserByIdFromSupabaseDetailed(
+  userId: string
+): Promise<SupabaseLookupResult<PersistedUserRecord>> {
+  if (!isSupabaseConfigured() || !userId) {
+    return { ok: false, data: null, transient: false, error: 'Supabase not configured or invalid ID.' };
+  }
+  const resp = await supabaseRestRequest(
+    `/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`,
+    { timeoutMs: 8000 }
+  );
+  if (!resp) {
+    return { ok: false, data: null, transient: true, error: 'Network/timeout fetching user by id.' };
+  }
+  if (!resp.ok) {
+    return {
+      ok: false,
+      data: null,
+      transient: isTransientHttpStatus(resp.status),
+      status: resp.status,
+      error: `Supabase user lookup returned HTTP ${resp.status}.`,
+    };
+  }
+  try {
+    const rows = (await resp.json()) as SupabaseUserTableRow[];
+    if (!Array.isArray(rows)) {
+      return { ok: false, data: null, transient: true, error: 'Unexpected JSON shape from Supabase user lookup.' };
+    }
+    const found = rows[0] ? mapSupabaseRowToUser(rows[0]) : null;
+    if (found) {
+      return { ok: true, data: found };
+    }
+    // Check legacy aurix_app_state snapshot before concluding user does not exist
+    const legacyState = await loadAppStateFromSupabaseDetailed();
+    if (!legacyState.ok) {
+      return {
+        ok: false,
+        data: null,
+        transient: Boolean(legacyState.transient),
+        status: legacyState.status,
+        error: legacyState.error,
+      };
+    }
+    const legacyUser = (legacyState.data?.users ?? []).find((u) => u && u.id === userId) ?? null;
+    if (legacyUser) {
+      void upsertUserToSupabaseDetailed(legacyUser).catch(() => {});
+      return { ok: true, data: legacyUser };
+    }
+    return { ok: true, data: null };
+  } catch {
+    return { ok: false, data: null, transient: true, error: 'Failed parsing Supabase user response.' };
   }
 }
 
 export async function loadUserByIdFromSupabase(
   userId: string
 ): Promise<PersistedUserRecord | null> {
-  if (!isSupabaseConfigured() || !userId) return null;
+  const res = await loadUserByIdFromSupabaseDetailed(userId);
+  return res.ok ? res.data : null;
+}
+
+export async function findUserByIdentifierFromSupabase(
+  identifier: string
+): Promise<SupabaseLookupResult<PersistedUserRecord>> {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, data: null, transient: false, error: 'Supabase is not configured.' };
+  }
+  const normalized = identifier.trim().toLowerCase();
+  if (!normalized) {
+    return { ok: true, data: null };
+  }
+  const safeToken = sanitizePostgrestEqToken(normalized);
+  if (safeToken) {
+    const encoded = encodeURIComponent(safeToken);
+    const resp = await supabaseRestRequest(
+      `/rest/v1/users?or=(email.ilike.${encoded},username.ilike.${encoded})&select=*&limit=10`,
+      { timeoutMs: 8000 }
+    );
+    if (!resp) {
+      return { ok: false, data: null, transient: true, error: 'Network/timeout searching Supabase users.' };
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        data: null,
+        transient: isTransientHttpStatus(resp.status),
+        status: resp.status,
+        error: `Supabase identifier lookup returned HTTP ${resp.status}.`,
+      };
+    }
+    try {
+      const rows = (await resp.json()) as SupabaseUserTableRow[];
+      if (!Array.isArray(rows)) {
+        return { ok: false, data: null, transient: true, error: 'Invalid response array from Supabase users.' };
+      }
+      const mapped = rows
+        .map(mapSupabaseRowToUser)
+        .filter((u): u is PersistedUserRecord => Boolean(u));
+      const exact = mapped.find(
+        (u) =>
+          u.email.trim().toLowerCase() === normalized ||
+          u.username.trim().toLowerCase() === normalized
+      );
+      if (exact) {
+        return { ok: true, data: exact };
+      }
+    } catch {
+      return { ok: false, data: null, transient: true, error: 'Failed to parse Supabase user lookup.' };
+    }
+  }
+
+  // Fallback: check aurix_app_state 'primary' snapshot in case legacy accounts were stored there and not yet backfilled
+  const legacyState = await loadAppStateFromSupabaseDetailed();
+  if (!legacyState.ok) {
+    return {
+      ok: false,
+      data: null,
+      transient: Boolean(legacyState.transient),
+      status: legacyState.status,
+      error: legacyState.error,
+    };
+  }
+  const legacyMatch =
+    (legacyState.data?.users ?? []).find(
+      (u) =>
+        u &&
+        (String(u.email || '').trim().toLowerCase() === normalized ||
+          String(u.username || '').trim().toLowerCase() === normalized)
+    ) ?? null;
+  if (legacyMatch) {
+    void upsertUserToSupabaseDetailed(legacyMatch).catch(() => {});
+    return { ok: true, data: legacyMatch };
+  }
+
+  return { ok: true, data: null };
+}
+
+export async function checkUserConflictInSupabase(
+  email: string,
+  username: string
+): Promise<{
+  ok: boolean;
+  conflict?: 'email' | 'username';
+  transient?: boolean;
+  error?: string;
+}> {
+  if (!isSupabaseConfigured()) {
+    return { ok: true };
+  }
+  const normEmail = email.trim().toLowerCase();
+  const normUsername = username.trim().toLowerCase();
+  const safeEmail = sanitizePostgrestEqToken(normEmail);
+  const safeUsername = sanitizePostgrestEqToken(normUsername);
+  if (!safeEmail && !safeUsername) return { ok: true };
+
+  const clauses: string[] = [];
+  if (safeEmail) clauses.push(`email.ilike.${encodeURIComponent(safeEmail)}`);
+  if (safeUsername) clauses.push(`username.ilike.${encodeURIComponent(safeUsername)}`);
+
   const resp = await supabaseRestRequest(
-    `/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`
+    `/rest/v1/users?or=(${clauses.join(',')})&select=id,email,username&limit=10`,
+    { timeoutMs: 8000 }
   );
-  if (!resp || !resp.ok) return null;
+  if (!resp) {
+    return { ok: false, transient: true, error: 'Network/timeout checking existing accounts.' };
+  }
+  if (!resp.ok) {
+    return {
+      ok: false,
+      transient: isTransientHttpStatus(resp.status),
+      error: `Supabase conflict check failed with HTTP ${resp.status}.`,
+    };
+  }
   try {
-    const rows = (await resp.json()) as SupabaseUserTableRow[];
-    if (!Array.isArray(rows) || !rows[0]) return null;
-    return mapSupabaseRowToUser(rows[0]);
+    const rows = (await resp.json()) as Array<{ email?: string; username?: string }>;
+    if (!Array.isArray(rows)) {
+      return { ok: false, transient: true, error: 'Invalid Supabase conflict check response.' };
+    }
+    for (const r of rows) {
+      if (r.email && String(r.email).trim().toLowerCase() === normEmail) {
+        return { ok: true, conflict: 'email' };
+      }
+      if (r.username && String(r.username).trim().toLowerCase() === normUsername) {
+        return { ok: true, conflict: 'username' };
+      }
+    }
+    return { ok: true };
   } catch {
-    return null;
+    return { ok: false, transient: true, error: 'Failed parsing conflict check response.' };
   }
 }
 
+const OPTIONAL_USER_COLUMNS = new Set([
+  'email_verified',
+  'last_seen_at',
+  'avatar_id',
+  'previous_avatar_id',
+  'avatar_storage_path',
+  'avatar_updated_at',
+  'preferred_artists',
+  'taste_onboarding_completed',
+  'not_interested_track_ids',
+  'not_interested_artists',
+  'updated_at',
+]);
+
+function detectMissingColumnFromPostgrestError(errText: string): string | null {
+  if (!errText) return null;
+  const pgrstMatch = errText.match(/Could not find the '([a-z0-9_]+)' column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+  const pgMatch = errText.match(/column "([a-z0-9_]+)" of relation/i);
+  if (pgMatch?.[1]) return pgMatch[1];
+  return null;
+}
+
+export async function upsertUserToSupabaseDetailed(
+  user: PersistedUserRecord
+): Promise<SupabaseUserWriteResult> {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, transient: false, error: 'Supabase is not configured.' };
+  }
+
+  const payloadRow: Record<string, unknown> = mapUserToSupabaseRow(user);
+  let attemptResp: Response | null = null;
+  let lastErrorText = '';
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    attemptResp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      timeoutMs: 10000,
+      body: [payloadRow],
+    });
+
+    if (!attemptResp) {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
+      console.error('[AURIX] Supabase public.users upsert timed out or network unreachable.');
+      return { ok: false, transient: true, error: 'Database connection timed out while saving account.' };
+    }
+
+    if (attemptResp.ok) {
+      return { ok: true };
+    }
+
+    lastErrorText = await safeReadResponseText(attemptResp);
+
+    if (attemptResp.status === 409) {
+      const lower = lastErrorText.toLowerCase();
+      const conflict: 'email' | 'username' | 'unique' = lower.includes('email')
+        ? 'email'
+        : lower.includes('username')
+          ? 'username'
+          : 'unique';
+      return {
+        ok: false,
+        conflict,
+        transient: false,
+        status: 409,
+        error: lastErrorText || 'Account already exists.',
+      };
+    }
+
+    if (isTransientHttpStatus(attemptResp.status)) {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      console.error(
+        `[AURIX] Supabase public.users upsert transient failure (HTTP ${attemptResp.status}):`,
+        lastErrorText.slice(0, 240)
+      );
+      return {
+        ok: false,
+        transient: true,
+        status: attemptResp.status,
+        error: `Supabase returned HTTP ${attemptResp.status}.`,
+      };
+    }
+
+    // Strip missing optional column if schema lags behind migrations
+    const missingCol = detectMissingColumnFromPostgrestError(lastErrorText);
+    if (missingCol && OPTIONAL_USER_COLUMNS.has(missingCol) && missingCol in payloadRow) {
+      delete payloadRow[missingCol];
+      console.warn(
+        `[AURIX] Supabase public.users missing optional column "${missingCol}"; retrying upsert without it. Run migration 0012.`
+      );
+      continue;
+    }
+
+    // Legacy fallback if 400 error didn't identify exact column name
+    if ((attemptResp.status === 400 || attemptResp.status === 404) && 'last_seen_at' in payloadRow) {
+      delete payloadRow.last_seen_at;
+      delete payloadRow.email_verified;
+      continue;
+    }
+
+    break;
+  }
+
+  const status = attemptResp?.status;
+  console.error(
+    `[AURIX] Supabase public.users upsert failed (HTTP ${status ?? 'network'}):`,
+    lastErrorText.slice(0, 300)
+  );
+  return {
+    ok: false,
+    transient: !status || isTransientHttpStatus(status),
+    status,
+    error: lastErrorText || `Supabase upsert failed (HTTP ${status ?? 'network'}).`,
+  };
+}
+
 export async function upsertUserToSupabase(user: PersistedUserRecord): Promise<boolean> {
-  if (!isSupabaseConfigured()) return false;
-  const fullRow = mapUserToSupabaseRow(user);
-  const resp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
-    method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [fullRow],
-  });
-  if (resp && resp.ok) {
-    return true;
-  }
-  // Fallback if migration 0011 (last_seen_at) has not been applied yet
-  const { last_seen_at: _ignoredLastSeen, ...legacyRow } = fullRow;
-  const fallbackResp = await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
-    method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [legacyRow],
-  });
-  if (fallbackResp && fallbackResp.ok) {
-    return true;
-  }
-  if (resp && resp.status >= 400) {
-    console.warn(
-      `[AURIX] Supabase public.users upsert failed (HTTP ${resp.status}). Ensure migration 0006_persistent_users_and_sessions.sql has been applied.`
-    );
-  }
-  return false;
+  const res = await upsertUserToSupabaseDetailed(user);
+  return res.ok;
+}
+
+export async function touchUserLastSeenInSupabase(
+  userId: string,
+  lastSeenAtIso: string
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !userId) return false;
+  const resp = await supabaseRestRequest(
+    `/rest/v1/users?id=eq.${encodeURIComponent(userId)}`,
+    {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      timeoutMs: 4000,
+      body: {
+        last_seen_at: lastSeenAtIso,
+        is_online: true,
+      },
+    }
+  );
+  return Boolean(resp && resp.ok);
 }
 
 export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
@@ -606,15 +976,16 @@ export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
   return Boolean(resp && resp.ok);
 }
 
-export async function loadAppStateFromSupabase(): Promise<PersistedDatabaseSnapshot | null> {
-  if (!isSupabaseConfigured()) return null;
+export async function loadAppCacheStateFromSupabase<T>(stateKey: string): Promise<T | null> {
+  if (!isSupabaseConfigured() || !stateKey) return null;
   const resp = await supabaseRestRequest(
-    '/rest/v1/aurix_app_state?state_key=eq.primary&select=payload&limit=1'
+    `/rest/v1/aurix_app_state?state_key=eq.${encodeURIComponent(stateKey)}&select=payload&limit=1`,
+    { timeoutMs: 4000 }
   );
   if (!resp || !resp.ok) return null;
   try {
-    const rows = (await resp.json()) as Array<{ payload?: PersistedDatabaseSnapshot }>;
-    if (Array.isArray(rows) && rows[0]?.payload && Array.isArray(rows[0].payload.users)) {
+    const rows = (await resp.json()) as Array<{ payload?: T }>;
+    if (Array.isArray(rows) && rows[0]?.payload !== undefined) {
       return rows[0].payload;
     }
   } catch {
@@ -623,20 +994,102 @@ export async function loadAppStateFromSupabase(): Promise<PersistedDatabaseSnaps
   return null;
 }
 
+export async function saveAppCacheStateToSupabase<T>(
+  stateKey: string,
+  payload: T
+): Promise<boolean> {
+  if (!isSupabaseConfigured() || !stateKey) return false;
+  const resp = await supabaseRestRequest('/rest/v1/aurix_app_state?on_conflict=state_key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 4500,
+    body: [
+      {
+        state_key: stateKey,
+        payload,
+        updated_at: new Date().toISOString(),
+      },
+    ],
+  });
+  return Boolean(resp && resp.ok);
+}
+
+export async function loadAppStateFromSupabaseDetailed(): Promise<
+  SupabaseLookupResult<PersistedDatabaseSnapshot>
+> {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, data: null, transient: false, error: 'Supabase is not configured.' };
+  }
+  let resp = await supabaseRestRequest(
+    '/rest/v1/aurix_app_state?state_key=eq.primary&select=payload&limit=1',
+    { timeoutMs: 12000 }
+  );
+  if (!resp || isTransientHttpStatus(resp.status)) {
+    await new Promise((r) => setTimeout(r, 350));
+    resp = await supabaseRestRequest(
+      '/rest/v1/aurix_app_state?state_key=eq.primary&select=payload&limit=1',
+      { timeoutMs: 12000 }
+    );
+  }
+  if (!resp) {
+    return { ok: false, data: null, transient: true, error: 'Network/timeout reading aurix_app_state.' };
+  }
+  if (!resp.ok) {
+    return {
+      ok: false,
+      data: null,
+      transient: isTransientHttpStatus(resp.status),
+      status: resp.status,
+      error: `aurix_app_state read returned HTTP ${resp.status}.`,
+    };
+  }
+  try {
+    const rows = (await resp.json()) as Array<{ payload?: PersistedDatabaseSnapshot }>;
+    if (!Array.isArray(rows)) {
+      return { ok: false, data: null, transient: true, error: 'Unexpected response format from aurix_app_state.' };
+    }
+    if (rows.length === 0 || !rows[0]?.payload) {
+      return { ok: true, data: null };
+    }
+    if (Array.isArray(rows[0].payload.users)) {
+      return { ok: true, data: rows[0].payload };
+    }
+    return { ok: true, data: null };
+  } catch {
+    return { ok: false, data: null, transient: true, error: 'Invalid JSON from aurix_app_state.' };
+  }
+}
+
+export async function loadAppStateFromSupabase(): Promise<PersistedDatabaseSnapshot | null> {
+  const res = await loadAppStateFromSupabaseDetailed();
+  return res.ok ? res.data : null;
+}
+
 /**
- * Persists full AURIX state into `aurix_app_state` and mirrors users into `public.users`
- * plus relational tables created by `supabase/migrations/0001_initial_schema.sql`.
+ * Persists AURIX state into `aurix_app_state` (without duplicating large dedicated-table caches)
+ * and mirrors users into `public.users` plus relational tables.
  */
 export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): Promise<boolean> {
   if (!isSupabaseConfigured()) return false;
 
+  const slimPayload = {
+    ...state,
+    // Dedicated Supabase tables/keys already persist these large caches; omit them from 'primary'
+    // so hydration stays fast and under payload limits on cold wake.
+    matchedVideoCache: {},
+    searchQueryCache: {},
+    industryTrendingCache: {},
+    homeSuggestionsCache: {},
+  };
+
   const snapshotResp = await supabaseRestRequest('/rest/v1/aurix_app_state?on_conflict=state_key', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
+    timeoutMs: 12000,
     body: [
       {
         state_key: 'primary',
-        payload: state,
+        payload: slimPayload,
         updated_at: new Date().toISOString(),
       },
     ],
@@ -645,11 +1098,12 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
   // Mirror users to dedicated public.users table and legacy relational tables
   try {
     if (state.users.length > 0) {
-      await supabaseRestRequest('/rest/v1/users?on_conflict=id', {
-        method: 'POST',
-        prefer: 'resolution=merge-duplicates,return=minimal',
-        body: state.users.map(mapUserToSupabaseRow),
-      });
+      for (const user of state.users) {
+        const res = await upsertUserToSupabaseDetailed(user);
+        if (!res.ok) {
+          console.warn(`[AURIX] Failed mirroring user ${user.id} during state save: ${res.error || 'unknown'}`);
+        }
+      }
 
       const profileRows = state.users.map((u) => ({
         id: toStableUuid(u.id),
@@ -808,14 +1262,28 @@ export async function saveSessionToSupabase(
       : null,
   };
 
-  const resp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
-    method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [fullPayload],
-  });
-  if (resp && resp.ok) return true;
+  let lastResp: Response | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    lastResp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: [fullPayload],
+    });
+    if (lastResp && lastResp.ok) return true;
+    if (!lastResp || isTransientHttpStatus(lastResp.status)) {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
+      console.error(
+        `[AURIX] Failed to persist session to Supabase due to transient error (${lastResp?.status ?? 'net'}).`
+      );
+      return false;
+    }
+    break;
+  }
 
-  // Backward-compatible fallback if migration 0010 columns are not applied yet
+  // Backward-compatible fallback ONLY when migration 0010/0006 columns or table are missing (400/404)
   const baseResp = await supabaseRestRequest('/rest/v1/sessions?on_conflict=token_hash', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
@@ -830,6 +1298,7 @@ export async function saveSessionToSupabase(
     ],
   });
   if (baseResp && baseResp.ok) return true;
+  if (!baseResp || isTransientHttpStatus(baseResp.status)) return false;
 
   // Fallback to legacy user_sessions table if migration 0006 has not been applied yet
   const legacyResp = await supabaseRestRequest('/rest/v1/user_sessions?on_conflict=token_hash', {
@@ -845,8 +1314,8 @@ export async function saveSessionToSupabase(
     ],
   });
   if (!legacyResp || !legacyResp.ok) {
-    console.warn(
-      '[AURIX] Failed to persist session to Supabase. Run migrations 0006 and 0010.'
+    console.error(
+      `[AURIX] Failed to persist session to Supabase (base=${baseResp?.status ?? 'net'}, legacy=${legacyResp?.status ?? 'net'}). Run migrations 0006, 0010, and 0012.`
     );
     return false;
   }
@@ -909,10 +1378,12 @@ export async function touchSessionInSupabase(
   return Boolean(legacyResp && legacyResp.ok);
 }
 
-export async function findSessionInSupabase(
+export async function findSessionInSupabaseDetailed(
   tokenHash: string
-): Promise<PersistedSessionRow | null> {
-  if (!isSupabaseConfigured() || !tokenHash) return null;
+): Promise<SupabaseLookupResult<PersistedSessionRow>> {
+  if (!isSupabaseConfigured() || !tokenHash) {
+    return { ok: false, data: null, transient: false, error: 'Supabase not configured or empty hash.' };
+  }
   const nowIso = encodeURIComponent(new Date().toISOString());
   const resp = await supabaseRestRequest(
     `/rest/v1/sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=*&limit=1`
@@ -920,18 +1391,45 @@ export async function findSessionInSupabase(
   if (resp && resp.ok) {
     try {
       const rows = (await resp.json()) as RawSupabaseSessionRow[];
-      const r = Array.isArray(rows) ? rows[0] : undefined;
-      return r ? mapRawSessionRow(r) : null;
+      if (!Array.isArray(rows)) {
+        return { ok: false, data: null, transient: true, error: 'Invalid response array from Supabase sessions.' };
+      }
+      const r = rows[0];
+      if (r) {
+        return { ok: true, data: mapRawSessionRow(r) };
+      }
+      return { ok: true, data: null };
     } catch {
-      return null;
+      return { ok: false, data: null, transient: true, error: 'Invalid JSON from Supabase sessions.' };
     }
   }
 
-  // Fallback to legacy user_sessions table if migration 0006 is not applied yet
+  if (!resp || isTransientHttpStatus(resp.status)) {
+    return {
+      ok: false,
+      data: null,
+      transient: true,
+      status: resp?.status,
+      error: `Transient failure looking up session (${resp?.status ?? 'network'}).`,
+    };
+  }
+
+  // Fallback to legacy user_sessions table only if `sessions` table doesn't exist yet (404 / PGRST205)
   const legacyResp = await supabaseRestRequest(
     `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${nowIso}&select=token_hash,user_key,expires_at&limit=1`
   );
-  if (!legacyResp || !legacyResp.ok) return null;
+  if (!legacyResp) {
+    return { ok: false, data: null, transient: true, error: 'Network error reading legacy sessions.' };
+  }
+  if (!legacyResp.ok) {
+    return {
+      ok: false,
+      data: null,
+      transient: isTransientHttpStatus(legacyResp.status),
+      status: legacyResp.status,
+      error: `Legacy session lookup failed (HTTP ${legacyResp.status}).`,
+    };
+  }
   try {
     const rows = (await legacyResp.json()) as Array<{
       token_hash?: string;
@@ -943,23 +1441,33 @@ export async function findSessionInSupabase(
       const expiresAt = new Date(String(r.expires_at)).getTime();
       if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
         return {
-          id: `sess-${String(r.token_hash).slice(0, 16)}`,
-          tokenHash: String(r.token_hash),
-          userId: String(r.user_key),
-          authMode: 'cookie',
-          deviceName: 'Unknown device',
-          userAgent: '',
-          ipAddress: null,
-          createdAt: Date.now(),
-          expiresAt,
-          lastActiveAt: Date.now(),
+          ok: true,
+          data: {
+            id: `sess-${String(r.token_hash).slice(0, 16)}`,
+            tokenHash: String(r.token_hash),
+            userId: String(r.user_key),
+            authMode: 'cookie',
+            deviceName: 'Unknown device',
+            userAgent: '',
+            ipAddress: null,
+            createdAt: Date.now(),
+            expiresAt,
+            lastActiveAt: Date.now(),
+          },
         };
       }
     }
+    return { ok: true, data: null };
   } catch {
-    return null;
+    return { ok: false, data: null, transient: true, error: 'Failed parsing legacy session row.' };
   }
-  return null;
+}
+
+export async function findSessionInSupabase(
+  tokenHash: string
+): Promise<PersistedSessionRow | null> {
+  const res = await findSessionInSupabaseDetailed(tokenHash);
+  return res.ok ? res.data : null;
 }
 
 export async function loadValidSessionsFromSupabase(): Promise<PersistedSessionRow[]> {

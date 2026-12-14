@@ -556,11 +556,25 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     let trendingPool: Track[] = state.tracks.filter((t) => t.approvalStatus === 'approved');
     if (trendingPool.length < 15) {
       try {
-        const trendingRes = await fetchIndustryTrendingFeed('all', {
-          cachedCatalog: state.tracks,
-          getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
-        });
-        trendingPool = [...trendingRes.tracks, ...trendingPool];
+        const trendingRes = await Promise.race([
+          fetchIndustryTrendingFeed('all', {
+            cachedCatalog: state.tracks,
+            getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+            onMatchedVideo: (title, artist, track) => {
+              if (aurixDb.saveCachedVideoMatch(title, artist, track)) aurixDb.save();
+            },
+            onResolvedTracks: (resolved) => {
+              if (aurixDb.ensureTracksCached(resolved) > 0) aurixDb.save();
+            },
+          }),
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), 2500);
+            if (typeof t.unref === 'function') t.unref();
+          }),
+        ]);
+        if (trendingRes) {
+          trendingPool = [...trendingRes.tracks, ...trendingPool];
+        }
       } catch {
         // Fallback to whatever is already cached
       }

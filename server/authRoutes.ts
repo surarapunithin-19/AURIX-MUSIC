@@ -63,12 +63,13 @@ import {
   deleteSessionFromSupabase,
   deleteUserSessionsFromSupabase,
   findSessionInSupabase,
+  findSessionInSupabaseDetailed,
   isSupabaseConfigured,
-  loadUsersFromSupabase,
   loadUserSessionsFromSupabase,
   saveSessionToSupabase,
   touchSessionInSupabase,
   type PersistedSessionRow,
+  type SupabaseLookupResult,
 } from './supabaseSync.ts';
 import type { DeviceSessionSummary } from '../src/types/aurix.ts';
 
@@ -96,6 +97,7 @@ export interface SessionPersistenceAdapter {
     extra?: { adminUnlockedUntil?: number | null; ipAddress?: string | null }
   ) => Promise<boolean | void>;
   findSession: (tokenHash: string) => Promise<PersistedSessionRow | null>;
+  findSessionDetailed?: (tokenHash: string) => Promise<SupabaseLookupResult<PersistedSessionRow>>;
   loadUserSessions: (userId: string) => Promise<PersistedSessionRow[] | null>;
   deleteSession: (tokenHash: string) => Promise<boolean | void>;
   deleteUserSessions: (userId: string) => Promise<boolean | void>;
@@ -120,6 +122,7 @@ export interface ResolvedSessionResult {
   expiresAt?: number;
   shouldRefreshCookie?: boolean;
   hadInvalidCookie?: boolean;
+  transientStorageError?: boolean;
 }
 
 export interface IssueSessionMeta {
@@ -191,6 +194,7 @@ export function createAuthManager(params: {
     saveSession: saveSessionToSupabase,
     touchSession: touchSessionInSupabase,
     findSession: findSessionInSupabase,
+    findSessionDetailed: findSessionInSupabaseDetailed,
     loadUserSessions: loadUserSessionsFromSupabase,
     deleteSession: deleteSessionFromSupabase,
     deleteUserSessions: deleteUserSessionsFromSupabase,
@@ -317,7 +321,11 @@ export function createAuthManager(params: {
 
     activeSessions.set(tokenHash, record);
     if (remoteStore.isRemoteActive()) {
-      await remoteStore.saveSession(record);
+      const saved = await remoteStore.saveSession(record);
+      if (!saved) {
+        activeSessions.delete(tokenHash);
+        throw new Error('SESSION_PERSIST_FAILED');
+      }
     } else {
       persistLocalSessions();
     }
@@ -464,12 +472,26 @@ export function createAuthManager(params: {
     let rec = activeSessions.get(tokenHash);
 
     if (!rec && remoteStore.isRemoteActive()) {
-      const remote = await remoteStore.findSession(tokenHash);
-      if (remote && remote.expiresAt > nowMs) {
-        const hydrated = hydrateRecord(remote, nowMs);
-        if (hydrated) {
-          rec = hydrated;
-          activeSessions.set(tokenHash, hydrated);
+      if (remoteStore.findSessionDetailed) {
+        const remoteRes = await remoteStore.findSessionDetailed(tokenHash);
+        if (!remoteRes.ok) {
+          return { transientStorageError: true };
+        }
+        if (remoteRes.data && remoteRes.data.expiresAt > nowMs) {
+          const hydrated = hydrateRecord(remoteRes.data, nowMs);
+          if (hydrated) {
+            rec = hydrated;
+            activeSessions.set(tokenHash, hydrated);
+          }
+        }
+      } else {
+        const remote = await remoteStore.findSession(tokenHash);
+        if (remote && remote.expiresAt > nowMs) {
+          const hydrated = hydrateRecord(remote, nowMs);
+          if (hydrated) {
+            rec = hydrated;
+            activeSessions.set(tokenHash, hydrated);
+          }
         }
       }
     }
@@ -496,7 +518,11 @@ export function createAuthManager(params: {
       return { hadInvalidCookie: authMethod === 'cookie' };
     }
 
-    const user = await aurixDb.ensureUserLoaded(rec.userId);
+    const userRes = await aurixDb.ensureUserLoadedDetailed(rec.userId);
+    if (!userRes.ok) {
+      return { transientStorageError: true };
+    }
+    const user = userRes.data;
     if (!user || user.isSuspended) {
       return { hadInvalidCookie: authMethod === 'cookie' };
     }
@@ -590,6 +616,10 @@ export function createAuthManager(params: {
   const attachOptionalAuth = (req: AuthedRequest, res: Response, next: NextFunction): void => {
     void resolveSessionFromRequest(req)
       .then((resolved) => {
+        if (resolved.transientStorageError) {
+          next();
+          return;
+        }
         if (resolved.hadInvalidCookie) {
           clearSessionCookie(req, res, { forceSecure: isProduction });
         } else if (resolved.shouldRefreshCookie && resolved.token) {
@@ -609,6 +639,13 @@ export function createAuthManager(params: {
   const requireAuth = (req: AuthedRequest, res: Response, next: NextFunction): void => {
     void resolveSessionFromRequest(req)
       .then((resolved) => {
+        if (resolved.transientStorageError) {
+          res.status(503).json({
+            error: 'Account storage is temporarily unavailable. Please try again in a moment.',
+            temporaryUnavailable: true,
+          });
+          return;
+        }
         if (!resolved.user) {
           if (resolved.hadInvalidCookie) {
             clearSessionCookie(req, res, { forceSecure: isProduction });
@@ -827,14 +864,20 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
 
       const { displayName, username, email, password } = validation.sanitized;
 
-      if (aurixDb.state.users.some((u) => u.email.toLowerCase() === email)) {
+      const availability = await aurixDb.checkUserAvailability(email, username);
+      if (!availability.ok) {
+        return res.status(503).json({
+          error: 'Unable to reach account storage right now. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
+      }
+      if (availability.conflict === 'email') {
         return res.status(409).json({
           error: 'An account with this email already exists',
           fieldErrors: { email: 'An account with this email already exists' },
         });
       }
-
-      if (aurixDb.state.users.some((u) => u.username.toLowerCase() === username)) {
+      if (availability.conflict === 'username') {
         return res.status(409).json({
           error: 'Username is already taken',
           fieldErrors: { username: 'Username is already taken' },
@@ -871,6 +914,49 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       };
       aurixDb.state.users.push(newUser);
 
+      // Persist user to Supabase BEFORE creating notifications/sessions so FK and durability are guaranteed
+      const persistRes = await aurixDb.persistUserStrict(newUser);
+      if (!persistRes.ok) {
+        aurixDb.rollbackUnpersistedUser(userId);
+        if (persistRes.conflict === 'email') {
+          return res.status(409).json({
+            error: 'An account with this email already exists',
+            fieldErrors: { email: 'An account with this email already exists' },
+          });
+        }
+        if (persistRes.conflict === 'username') {
+          return res.status(409).json({
+            error: 'Username is already taken',
+            fieldErrors: { username: 'Username is already taken' },
+          });
+        }
+        if (persistRes.conflict === 'unique') {
+          return res.status(409).json({
+            error: 'An account with that email or username already exists.',
+          });
+        }
+        return res.status(503).json({
+          error: 'Unable to save your account right now. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
+      }
+
+      let sessionResult: { token: string; expiresAt: number; sessionId: string };
+      try {
+        sessionResult = await auth.issueSessionToken(userId, 'cookie', {
+          userAgent: req.get('user-agent'),
+          ipAddress: clientIp,
+        });
+      } catch (sessionErr) {
+        console.error('[AURIX auth/register] Session creation failed after user insert; rolling back user:', sessionErr);
+        aurixDb.rollbackUnpersistedUser(userId);
+        await aurixDb.removeUser(userId).catch(() => {});
+        return res.status(503).json({
+          error: 'Unable to start your session right now. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
+      }
+
       if (accountType === 'artist') {
         aurixDb.state.artists.push({
           id: `art-${crypto.randomUUID().slice(0, 8)}`,
@@ -894,15 +980,9 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
         'Your account is active. You can update your password or manage your signed-in devices anytime in Profile & Settings.'
       );
 
-      // Persist user to Supabase BEFORE issuing session so public.sessions FK always succeeds
-      await aurixDb.persistUser(newUser);
-
       auth.signupQuotaLimiter.recordSignup(clientIp);
       auth.registerLimiter.resetKeys([ipKey]);
-      const { token, expiresAt, sessionId } = await auth.issueSessionToken(userId, 'cookie', {
-        userAgent: req.get('user-agent'),
-        ipAddress: clientIp,
-      });
+      const { token, expiresAt, sessionId } = sessionResult;
       setSessionCookie(req, res, token, { forceSecure: auth.isProduction });
 
       const adminCheck = auth.evaluateAdminForRequest(req, newUser);
@@ -968,28 +1048,14 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       }
 
       const normalizedId = validation.identifier.trim().toLowerCase();
-      let user = aurixDb.state.users.find(
-        (u) =>
-          u.email.trim().toLowerCase() === normalizedId ||
-          u.username.trim().toLowerCase() === normalizedId
-      );
-
-      // If not found in memory and Supabase is configured, refresh users from Supabase once
-      if (!user && isSupabaseConfigured()) {
-        const remoteUsers = await loadUsersFromSupabase();
-        if (remoteUsers && remoteUsers.length > 0) {
-          for (const ru of remoteUsers) {
-            if (!aurixDb.state.users.some((u) => u.id === ru.id)) {
-              aurixDb.state.users.push(ru);
-            }
-          }
-          user = aurixDb.state.users.find(
-            (u) =>
-              u.email.trim().toLowerCase() === normalizedId ||
-              u.username.trim().toLowerCase() === normalizedId
-          );
-        }
+      const userLookup = await aurixDb.findOrLoadUserByIdentifier(normalizedId);
+      if (!userLookup.ok) {
+        return res.status(503).json({
+          error: 'Account storage is temporarily unavailable. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
       }
+      const user = userLookup.data;
 
       if (!user) {
         performDummyPasswordCheck(validation.password);
@@ -1024,7 +1090,8 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       }
 
       // Transparently upgrade legacy scrypt password hashes to bcrypt on successful login
-      if (isLegacyScryptHash(user.passwordHash)) {
+      const upgradedLegacyHash = isLegacyScryptHash(user.passwordHash);
+      if (upgradedLegacyHash) {
         user.passwordHash = hashSecret(validation.password);
       }
 
@@ -1032,12 +1099,28 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       user.isOnline = true;
       user.lastSeenAt = new Date().toISOString();
       await ensureFreshSignedAvatarUrl(user);
-      await aurixDb.persistUser(user);
+      const loginPersist = await aurixDb.persistUserStrict(user);
+      if (!loginPersist.ok && upgradedLegacyHash) {
+        return res.status(503).json({
+          error: 'Account storage is temporarily unavailable. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
+      }
 
-      const { token, expiresAt, sessionId } = await auth.issueSessionToken(user.id, 'cookie', {
-        userAgent: req.get('user-agent'),
-        ipAddress: clientIp,
-      });
+      let sessionResult: { token: string; expiresAt: number; sessionId: string };
+      try {
+        sessionResult = await auth.issueSessionToken(user.id, 'cookie', {
+          userAgent: req.get('user-agent'),
+          ipAddress: clientIp,
+        });
+      } catch (sessionErr) {
+        console.error('[AURIX auth/login] Failed to persist login session:', sessionErr);
+        return res.status(503).json({
+          error: 'Unable to start your session right now. Please try again in a moment.',
+          temporaryUnavailable: true,
+        });
+      }
+      const { token, expiresAt, sessionId } = sessionResult;
       setSessionCookie(req, res, token, { forceSecure: auth.isProduction });
 
       const adminCheck = auth.evaluateAdminForRequest(req, user);
@@ -1077,6 +1160,12 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       const resolved = await auth.resolveSessionFromRequest(req, Date.now(), {
         forceExtend: true,
       });
+      if (resolved.transientStorageError) {
+        return res.status(503).json({
+          error: 'Account storage is temporarily unavailable. Please retry shortly.',
+          temporaryUnavailable: true,
+        });
+      }
       if (!resolved.user) {
         if (resolved.hadInvalidCookie) {
           clearSessionCookie(req, res, { forceSecure: auth.isProduction });
@@ -1179,8 +1268,16 @@ export function registerAuthRoutes(app: Express, auth: AuthManager): void {
       });
     }
 
+    const previousPasswordHash = user.passwordHash;
     user.passwordHash = hashSecret(newPassword);
-    await aurixDb.persistUser(user);
+    const pwPersist = await aurixDb.persistUserStrict(user);
+    if (!pwPersist.ok) {
+      user.passwordHash = previousPasswordHash;
+      return res.status(503).json({
+        error: 'Unable to update your password right now. Please try again in a moment.',
+        temporaryUnavailable: true,
+      });
+    }
     await auth.revokeUserSessions(user.id);
     const { token: freshToken, expiresAt, sessionId } = await auth.issueSessionToken(
       user.id,

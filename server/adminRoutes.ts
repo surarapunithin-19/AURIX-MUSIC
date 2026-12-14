@@ -20,10 +20,10 @@ import {
 import { ADMIN_UNLOCK_TTL_MS, AuthRateLimiter } from './authSecurity.ts';
 import type { AuthManager, AuthedRequest } from './authRoutes.ts';
 import {
-  clearIndustryTrendingCacheForTest,
   fetchIndustryTrendingFeed,
   normalizeIndustryFilter,
 } from './industryTrending.ts';
+import { clearHomeTrendingDerivedCaches } from './homeRoutes.ts';
 import {
   extractTrustedClientIp,
   parseAllowedAdminIps,
@@ -648,9 +648,16 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
   app.post('/api/admin/users/:id/reset-password', requireAdmin, async (req: AuthedRequest, res) => {
     const target = aurixDb.state.users.find((u) => u.id === req.params.id);
     if (!target) return res.status(404).json({ error: 'User not found.' });
+    const prevHash = target.passwordHash;
     const temporaryPassword = generateTemporaryPassword(14);
     target.passwordHash = hashSecret(temporaryPassword);
-    await aurixDb.persistUser(target);
+    const writeRes = await aurixDb.persistUserStrict(target);
+    if (!writeRes.ok) {
+      target.passwordHash = prevHash;
+      return res.status(503).json({
+        error: 'Unable to save password reset right now. Please try again shortly.',
+      });
+    }
     await auth.revokeUserSessions(target.id);
     aurixDb.addNotification(
       target.id,
@@ -684,11 +691,20 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
     if (target.id === req.user!.id) {
       return res.status(400).json({ error: 'Cannot disable your own admin account.' });
     }
+    const prevSuspended = target.isSuspended;
+    const prevOnline = target.isOnline;
     target.isSuspended = parsed.data.suspend;
     if (target.isSuspended) {
       target.isOnline = false;
     }
-    await aurixDb.persistUser(target);
+    const writeRes = await aurixDb.persistUserStrict(target);
+    if (!writeRes.ok) {
+      target.isSuspended = prevSuspended;
+      target.isOnline = prevOnline;
+      return res.status(503).json({
+        error: 'Unable to update account status right now. Please try again shortly.',
+      });
+    }
     if (target.isSuspended) {
       await auth.revokeUserSessions(target.id);
     }
@@ -855,8 +871,9 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
     });
   });
 
-  app.post('/api/admin/cache/clear-trending', requireAdmin, (req: AuthedRequest, res) => {
-    clearIndustryTrendingCacheForTest();
+  app.post('/api/admin/cache/clear-trending', requireAdmin, async (req: AuthedRequest, res) => {
+    await aurixDb.clearTrendingCachesPersisted();
+    clearHomeTrendingDerivedCaches();
     aurixDb.addAuditLog(
       aurixDb.sanitizeUser(req.user!, { isOwnerAdmin: true }),
       'CACHE_TRENDING_CLEARED',
@@ -901,7 +918,8 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
   app.post('/api/admin/trending/refresh', requireAdmin, async (req: AuthedRequest, res) => {
     const parsed = refreshTrendingSchema.safeParse(req.body ?? {});
     const targetIndustry = normalizeIndustryFilter(parsed.success ? parsed.data.industry : 'all');
-    clearIndustryTrendingCacheForTest();
+    await aurixDb.clearTrendingCachesPersisted();
+    clearHomeTrendingDerivedCaches();
     const refreshed = await fetchIndustryTrendingFeed(targetIndustry, {
       cachedCatalog: aurixDb.state.tracks,
       getCachedMatch: (t, a) => aurixDb.getCachedVideoMatch(t, a),

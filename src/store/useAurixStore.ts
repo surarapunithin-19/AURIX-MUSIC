@@ -4,12 +4,28 @@ import {
   aurixApi,
   configureSessionAfterAuth,
   setAuthToken,
+  setServerResponseHandler,
   setUnauthorizedHandler,
   syncEmbeddedTokenExpiry,
   type FriendSummary,
   type PersistenceStatusInfo,
 } from '../services/api';
 import { shouldClearSessionOnStatus } from '../utils/embeddedSession';
+import {
+  buildHomeFeedFromCache,
+  createInitialSectionStatuses,
+  createServerWakeTracker,
+  EMPTY_TASTE_PROFILE,
+  loadHomeCache,
+  loadStartupHomeCache,
+  runWithTimeout,
+  saveHomeCache,
+  SECTION_TIMEOUT_MS,
+  SectionTimeoutError,
+  type HomeSectionKey,
+  type HomeSectionStatusMap,
+  type ServerWakeTracker,
+} from '../utils/homeCache';
 import { clearAllUserLocalCaches } from '../utils/userCacheCleanup';
 import { jamSyncService } from '../services/jamSyncService';
 import type {
@@ -129,6 +145,8 @@ interface AurixStore {
   recentSearches: string[];
   toasts: ToastMessage[];
   isSearchInputFocused: boolean;
+  wakingServer: boolean;
+  sectionStatus: HomeSectionStatusMap;
 
   setNav: (nav: NavSection) => void;
   openConsolePanel: () => void;
@@ -159,8 +177,13 @@ interface AurixStore {
   closeActiveSheet: () => void;
   toggleLibraryTrack: (track: Track) => boolean;
 
+  startServerWakeWatch: () => void;
+  markServerAwake: () => void;
   bootstrap: () => Promise<void>;
+  fetchTrendingSection: (force?: boolean, industryOverride?: IndustryFilter) => Promise<void>;
+  fetchSuggestionsSection: (force?: boolean) => Promise<void>;
   fetchHomeFeed: (force?: boolean, industryOverride?: IndustryFilter) => Promise<void>;
+  retryHomeSection: (section: HomeSectionKey) => Promise<void>;
   saveTastePreferences: (payload: {
     preferredArtists: string[];
     skip?: boolean;
@@ -213,9 +236,9 @@ interface AurixStore {
   deletePlaylist: (id: string) => Promise<void>;
   applySyncedPlaylist: (playlist: Playlist) => void;
   setFriendsActivity: (items: FriendActivityItem[]) => void;
-  refreshFriendsActivity: () => Promise<void>;
+  refreshFriendsActivity: (force?: boolean) => Promise<void>;
   removeFriend: (friendId: string) => Promise<void>;
-  fetchSongOfTheDay: () => Promise<void>;
+  fetchSongOfTheDay: (force?: boolean) => Promise<void>;
   setKeepScreenOn: (enabled: boolean) => void;
 }
 
@@ -337,15 +360,43 @@ const initialNotInterested =
 const initialTrendingIndustry = loadSavedTrendingIndustry();
 const initialReduceEffects = typeof window !== 'undefined' ? loadReduceEffects() : false;
 const initialLibraryTrackIds = typeof window !== 'undefined' ? loadSavedLibraryTrackIds() : [];
+const initialHomeCache = typeof window !== 'undefined' ? loadStartupHomeCache() : null;
+const initialHomeFeed =
+  typeof window !== 'undefined'
+    ? buildHomeFeedFromCache(initialHomeCache, initialTrendingIndustry)
+    : null;
+const initialFeaturedPicks =
+  Array.isArray(initialCache?.featuredPicks) && initialCache.featuredPicks.length > 0
+    ? initialCache.featuredPicks
+    : initialHomeCache?.featuredPicks ?? [];
+const initialJamRooms =
+  Array.isArray(initialCache?.jamRooms) && initialCache.jamRooms.length > 0
+    ? initialCache.jamRooms
+    : initialHomeCache?.jamRooms ?? [];
 
-let homeFeedInFlight: Promise<void> | null = null;
+let trendingInFlight: Promise<void> | null = null;
+let suggestionsInFlight: Promise<void> | null = null;
+let songOfTheDayInFlight: Promise<void> | null = null;
+let friendsActivityInFlight: Promise<void> | null = null;
+let wakeTracker: ServerWakeTracker | null = null;
+
+function ensureWakeTracker(): ServerWakeTracker {
+  if (!wakeTracker) {
+    wakeTracker = createServerWakeTracker({
+      onChange: (waking) => {
+        useAurixStore.setState({ wakingServer: waking });
+      },
+    });
+  }
+  return wakeTracker;
+}
 
 export const useAurixStore = create<AurixStore>((set, get) => ({
   activeNav: 'home',
   selectedArtistId: null,
   selectedPlaylistId: null,
   authModalOpen: false,
-  loading: !initialCache,
+  loading: !initialCache && !initialHomeCache,
   error: null,
 
   authStatus: 'checking',
@@ -355,10 +406,10 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   albums: initialCache?.albums ?? [],
   artists: initialCache?.artists ?? [],
   playlists: initialCache?.playlists ?? [],
-  jamRooms: initialCache?.jamRooms ?? [],
+  jamRooms: initialJamRooms,
   friends: initialCache?.friends ?? [],
-  friendsActivity: [],
-  songOfTheDay: null,
+  friendsActivity: initialHomeCache?.friendsActivity ?? [],
+  songOfTheDay: initialHomeCache?.songOfTheDay ?? null,
   keepScreenOn: typeof window !== 'undefined' ? loadKeepScreenOnPref() : false,
   favourites: initialCache?.favourites ?? [],
   libraryTrackIds: initialLibraryTrackIds,
@@ -366,7 +417,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   follows: initialCache?.follows ?? [],
   listeningHistory: initialCache?.listeningHistory ?? [],
   guestHistory: initialGuestHistory,
-  homeFeed: null,
+  homeFeed: initialHomeFeed,
   homeFeedLoading: false,
   trendingIndustry: initialTrendingIndustry,
   tastePrefs: initialTastePrefs,
@@ -379,7 +430,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   friendRequests: initialCache?.friendRequests ?? [],
   consolePanel: null,
   consoleOpen: false,
-  featuredPicks: Array.isArray(initialCache?.featuredPicks) ? initialCache.featuredPicks : [],
+  featuredPicks: initialFeaturedPicks,
   announcement: initialCache?.announcement ?? null,
   maintenance: initialCache?.maintenance ?? null,
   signupPolicy: initialCache?.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
@@ -389,6 +440,15 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   recentSearches: loadRecentSearches(),
   toasts: [],
   isSearchInputFocused: false,
+  wakingServer: false,
+  sectionStatus: createInitialSectionStatuses({
+    songOfTheDay: Boolean(initialHomeCache?.songOfTheDay?.track),
+    friendsActivity: Boolean(initialHomeCache?.friendsActivity?.length),
+    madeForYou: Boolean(initialHomeFeed?.madeForYou?.length),
+    trending: Boolean(initialHomeFeed?.trendingIndia?.length),
+    featuredPicks: initialFeaturedPicks.length > 0,
+    jamRooms: initialJamRooms.length > 0,
+  }),
 
   setNav: (nav) => set({ activeNav: nav, consoleOpen: false, isSearchInputFocused: false }),
 
@@ -494,8 +554,31 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
         // Ignore storage errors
       }
     }
-    set({ trendingIndustry: clean });
-    void get().fetchHomeFeed(true, clean);
+    const ownerKey = get().user?.id || 'guest';
+    const cachedBucket = loadHomeCache(ownerKey)?.trendingByIndustry[clean];
+    set((s) => ({
+      trendingIndustry: clean,
+      homeFeed: cachedBucket
+        ? {
+            ...(s.homeFeed ?? {
+              madeForYou: [],
+              trendingIndia: [],
+              trendingIndustry: clean,
+              trendingCachedAt: cachedBucket.cachedAt,
+              topArtists: [],
+              tasteProfile: EMPTY_TASTE_PROFILE,
+              hasHistory: false,
+              youtubeConfigured: s.youtubeConfigured,
+            }),
+            trendingIndia: cachedBucket.tracks,
+            trendingIndustry: clean,
+            trendingCachedAt: cachedBucket.cachedAt,
+            quotaLimited: Boolean(cachedBucket.quotaLimited),
+            notice: cachedBucket.notice ?? null,
+          }
+        : s.homeFeed,
+    }));
+    void get().fetchTrendingSection(true, clean);
   },
 
   openSongMenu: (track) => {
@@ -542,85 +625,126 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     return !exists;
   },
 
+  startServerWakeWatch: () => {
+    ensureWakeTracker().beginWait();
+  },
+
+  markServerAwake: () => {
+    ensureWakeTracker().markAwake();
+  },
+
   bootstrap: async () => {
+    get().startServerWakeWatch();
     const hasTracks = get().tracks.length > 0;
-    if (!hasTracks) {
+    const hasHomeData = Boolean(get().homeFeed || get().songOfTheDay);
+    if (!hasTracks && !hasHomeData) {
       set({ loading: true, error: null });
     } else {
       set({ error: null });
     }
 
-    // Step 1: Always verify active session via GET /api/auth/me before showing Sign In.
-    // Never log out on network errors, sleeping servers, or 5xx responses — ONLY on a genuine HTTP 401.
     let restoredUser: UserProfile | null | undefined = undefined;
     let restoredPanel: ConsolePanelDescriptor | null | undefined = undefined;
-    const retryDelaysMs = [500, 1200];
-    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
-      try {
-        const me = await aurixApi.fetchMe();
-        restoredUser = me.user;
-        restoredPanel = me.panel ?? null;
-        if (me.expiresAt) {
-          syncEmbeddedTokenExpiry(me.expiresAt);
-        }
-        set({
-          user: me.user,
-          authStatus: 'authenticated',
-          consolePanel: restoredPanel,
-        });
-        break;
-      } catch (err) {
-        if (err instanceof ApiError && shouldClearSessionOnStatus(err.status)) {
-          setAuthToken(null);
-          void clearAllUserLocalCaches();
-          restoredUser = null;
-          restoredPanel = null;
-          set({
-            user: null,
-            authStatus: 'guest',
-            consolePanel: null,
-            consoleOpen: false,
-          });
-          break;
-        }
-        // Network error or 5xx (e.g., Render server waking up): quietly retry, never clear session/token
-        if (attempt < retryDelaysMs.length) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
-        } else {
-          set((state) => ({
-            authStatus: state.user ? 'authenticated' : 'guest',
-          }));
-        }
-      }
-    }
+    let sessionCheckFinished = false;
 
-    try {
-      const data = await aurixApi.fetchCatalog();
-      const validTracks = Array.isArray(data.tracks)
-        ? data.tracks.filter((t) => isPlayableYouTubeTrack(t))
-        : [];
-      set((state) => {
-        const nextUser =
-          restoredUser !== undefined
-            ? restoredUser
-            : data.currentUser !== undefined && data.currentUser !== null
-              ? data.currentUser
-              : state.user;
-        const nextAuthStatus = nextUser
-          ? 'authenticated'
-          : state.authStatus === 'checking'
-            ? 'guest'
-            : state.authStatus;
-        const nextTastePrefs: TastePrefsState = nextUser
-          ? {
-              preferredArtists: nextUser.preferredArtists ?? state.tastePrefs.preferredArtists,
-              onboardingCompleted: Boolean(
-                nextUser.tasteOnboardingCompleted || state.tastePrefs.onboardingCompleted
-              ),
+    const resolveSessionInBackground = async () => {
+      const retryDelaysMs = [600, 1500, 3000, 5000];
+      try {
+        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+          try {
+            const me = await aurixApi.fetchMe();
+            get().markServerAwake();
+            restoredUser = me.user;
+            restoredPanel = me.panel ?? null;
+            if (me.expiresAt) {
+              syncEmbeddedTokenExpiry(me.expiresAt);
             }
-          : state.tastePrefs;
-        const nextNotTracks = nextUser?.notInterestedTrackIds ?? state.notInterestedTrackIds;
-        const nextNotArtists = nextUser?.notInterestedArtists ?? state.notInterestedArtists;
+
+            const mismatchedOwner =
+              Boolean(initialHomeCache?.ownerKey) && initialHomeCache!.ownerKey !== me.user.id;
+            set((s) => ({
+              user: me.user,
+              authStatus: 'authenticated',
+              consolePanel: restoredPanel,
+              ...(mismatchedOwner
+                ? {
+                    songOfTheDay: null,
+                    friendsActivity: [],
+                    homeFeed: s.homeFeed
+                      ? { ...s.homeFeed, madeForYou: [], topArtists: [] }
+                      : null,
+                  }
+                : {}),
+            }));
+            void Promise.all([
+              get().fetchSuggestionsSection(true),
+              get().fetchSongOfTheDay(true),
+              get().refreshFriendsActivity(true),
+            ]);
+            return;
+          } catch (err) {
+            if (err instanceof ApiError && shouldClearSessionOnStatus(err.status)) {
+              setAuthToken(null);
+              void clearAllUserLocalCaches();
+              restoredUser = null;
+              restoredPanel = null;
+              set((s) => ({
+                user: null,
+                authStatus: 'guest',
+                consolePanel: null,
+                consoleOpen: false,
+                friendsActivity: [],
+                songOfTheDay: null,
+                homeFeed: s.homeFeed
+                  ? { ...s.homeFeed, madeForYou: [], topArtists: [] }
+                  : null,
+              }));
+              return;
+            }
+            if (attempt < retryDelaysMs.length) {
+              await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+            } else {
+              const staleForeignCache =
+                !get().user &&
+                Boolean(initialHomeCache?.ownerKey) &&
+                initialHomeCache!.ownerKey !== 'guest';
+              set((state) => ({
+                authStatus: state.user ? 'authenticated' : 'guest',
+                ...(staleForeignCache
+                  ? {
+                      friendsActivity: [],
+                      songOfTheDay: null,
+                      homeFeed: state.homeFeed
+                        ? { ...state.homeFeed, madeForYou: [], topArtists: [] }
+                        : null,
+                    }
+                  : {}),
+              }));
+            }
+          }
+        }
+      } finally {
+        sessionCheckFinished = true;
+      }
+    };
+
+    const loadCatalogSection = async () => {
+      set((s) => ({
+        sectionStatus: {
+          ...s.sectionStatus,
+          featuredPicks: { status: 'loading', error: null },
+          jamRooms: { status: 'loading', error: null },
+        },
+      }));
+      try {
+        const data = await runWithTimeout(
+          (signal) => aurixApi.fetchCatalog(signal),
+          SECTION_TIMEOUT_MS
+        );
+        get().markServerAwake();
+        const validTracks = Array.isArray(data.tracks)
+          ? data.tracks.filter((t) => isPlayableYouTubeTrack(t))
+          : [];
         const dedupeById = <T extends { id: string }>(items: T[]): T[] => {
           const seen = new Set<string>();
           return items.filter((item) => {
@@ -629,75 +753,232 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
             return true;
           });
         };
-        const nextPanel =
-          nextUser
-            ? (restoredPanel !== undefined ? restoredPanel : (data.panel ?? state.consolePanel ?? null))
+
+        set((state) => {
+          const nextUser =
+            restoredUser !== undefined
+              ? restoredUser
+              : data.currentUser !== undefined && data.currentUser !== null
+                ? data.currentUser
+                : state.user;
+          const nextAuthStatus = nextUser
+            ? 'authenticated'
+            : sessionCheckFinished
+              ? 'guest'
+              : state.authStatus;
+          const nextTastePrefs: TastePrefsState = nextUser
+            ? {
+                preferredArtists: nextUser.preferredArtists ?? state.tastePrefs.preferredArtists,
+                onboardingCompleted: Boolean(
+                  nextUser.tasteOnboardingCompleted || state.tastePrefs.onboardingCompleted
+                ),
+              }
+            : state.tastePrefs;
+          const nextNotTracks = nextUser?.notInterestedTrackIds ?? state.notInterestedTrackIds;
+          const nextNotArtists = nextUser?.notInterestedArtists ?? state.notInterestedArtists;
+          const nextPanel = nextUser
+            ? restoredPanel !== undefined
+              ? restoredPanel
+              : (data.panel ?? state.consolePanel ?? null)
             : null;
-        const nextFeatured = Array.isArray(data.featuredPicks)
-          ? dedupeById(data.featuredPicks.filter((t) => isResolvableCatalogTrack(t)))
-          : [];
-        return {
-          authStatus: nextAuthStatus,
-          user: nextUser,
-          consolePanel: nextPanel,
-          consoleOpen: nextPanel ? state.consoleOpen : false,
-          featuredPicks: nextFeatured,
-          announcement: data.announcement ?? null,
-          maintenance: data.maintenance ?? { enabled: false, message: '' },
-          signupPolicy: data.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
-          tastePrefs: nextTastePrefs,
-          notInterestedTrackIds: nextNotTracks,
-          notInterestedArtists: nextNotArtists,
-          tracks: dedupeById(validTracks),
-          albums: Array.isArray(data.albums) ? dedupeById(data.albums) : [],
-          artists: Array.isArray(data.artists) ? dedupeById(data.artists) : [],
-          playlists: Array.isArray(data.playlists) ? dedupeById(data.playlists) : [],
-          jamRooms: Array.isArray(data.jamRooms) ? dedupeById(data.jamRooms) : [],
-          friends: Array.isArray(data.friends) ? data.friends : [],
-          favourites: Array.isArray(data.favourites) ? data.favourites : [],
-          likedPlaylists: Array.isArray(data.likedPlaylists) ? data.likedPlaylists : [],
-          follows: Array.isArray(data.follows) ? data.follows : [],
-          listeningHistory: Array.isArray(data.listeningHistory) ? data.listeningHistory : [],
-          notifications: Array.isArray(data.notifications) ? data.notifications : [],
-          friendRequests: Array.isArray(data.friendRequests) ? data.friendRequests : [],
-          supabaseConfigured: Boolean(data.supabaseConfigured),
-          persistenceStatus: data.persistenceStatus ?? state.persistenceStatus,
-          youtubeConfigured: Boolean(data.youtubeConfigured),
-          keepScreenOn:
-            typeof nextUser?.preferences?.keepScreenOn === 'boolean'
-              ? nextUser.preferences.keepScreenOn
-              : state.keepScreenOn,
+          const nextFeatured = Array.isArray(data.featuredPicks)
+            ? dedupeById(data.featuredPicks.filter((t) => isResolvableCatalogTrack(t)))
+            : [];
+          const nextJamRooms = Array.isArray(data.jamRooms) ? dedupeById(data.jamRooms) : [];
+
+          return {
+            authStatus: nextAuthStatus,
+            user: nextUser,
+            consolePanel: nextPanel,
+            consoleOpen: nextPanel ? state.consoleOpen : false,
+            featuredPicks: nextFeatured,
+            announcement: data.announcement ?? null,
+            maintenance: data.maintenance ?? { enabled: false, message: '' },
+            signupPolicy: data.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
+            tastePrefs: nextTastePrefs,
+            notInterestedTrackIds: nextNotTracks,
+            notInterestedArtists: nextNotArtists,
+            tracks: dedupeById(validTracks),
+            albums: Array.isArray(data.albums) ? dedupeById(data.albums) : [],
+            artists: Array.isArray(data.artists) ? dedupeById(data.artists) : [],
+            playlists: Array.isArray(data.playlists) ? dedupeById(data.playlists) : [],
+            jamRooms: nextJamRooms,
+            friends: Array.isArray(data.friends) ? data.friends : [],
+            favourites: Array.isArray(data.favourites) ? data.favourites : [],
+            likedPlaylists: Array.isArray(data.likedPlaylists) ? data.likedPlaylists : [],
+            follows: Array.isArray(data.follows) ? data.follows : [],
+            listeningHistory: Array.isArray(data.listeningHistory) ? data.listeningHistory : [],
+            notifications: Array.isArray(data.notifications) ? data.notifications : [],
+            friendRequests: Array.isArray(data.friendRequests) ? data.friendRequests : [],
+            supabaseConfigured: Boolean(data.supabaseConfigured),
+            persistenceStatus: data.persistenceStatus ?? state.persistenceStatus,
+            youtubeConfigured: Boolean(data.youtubeConfigured),
+            keepScreenOn:
+              typeof nextUser?.preferences?.keepScreenOn === 'boolean'
+                ? nextUser.preferences.keepScreenOn
+                : state.keepScreenOn,
+            loading: false,
+            sectionStatus: {
+              ...state.sectionStatus,
+              featuredPicks: { status: 'ready', error: null },
+              jamRooms: { status: 'ready', error: null },
+            },
+          };
+        });
+
+        const ownerKey = get().user?.id || 'guest';
+        saveHomeCache(
+          {
+            featuredPicks: get().featuredPicks,
+            jamRooms: get().jamRooms,
+          },
+          ownerKey
+        );
+        jamSyncService.setTrackLookup((trackId) => get().tracks.find((t) => t.id === trackId));
+      } catch (err) {
+        const isTimeout = err instanceof SectionTimeoutError;
+        set((state) => ({
           loading: false,
-        };
-      });
-      jamSyncService.setTrackLookup((trackId) => get().tracks.find((t) => t.id === trackId));
-      void get().fetchHomeFeed(true);
-      void get().fetchSongOfTheDay();
-      if (get().user) {
-        void get().refreshFriendsActivity();
+          error:
+            hasTracks || hasHomeData
+              ? null
+              : err instanceof Error
+                ? err.message
+                : 'Unable to load AURIX catalog.',
+          sectionStatus: {
+            ...state.sectionStatus,
+            featuredPicks: {
+              status: isTimeout ? 'timeout' : 'error',
+              error: err instanceof Error ? err.message : 'Unable to load Featured picks.',
+            },
+            jamRooms: {
+              status: isTimeout ? 'timeout' : 'error',
+              error: err instanceof Error ? err.message : 'Unable to load Jam rooms.',
+            },
+          },
+        }));
       }
-    } catch (err) {
-      set({
-        loading: false,
-        error: hasTracks
-          ? null
-          : err instanceof Error
-            ? err.message
-            : 'Unable to load AURIX catalog.',
-      });
-    }
+    };
+
+    await Promise.all([
+      resolveSessionInBackground(),
+      loadCatalogSection(),
+      get().fetchTrendingSection(true),
+      get().fetchSuggestionsSection(true),
+      get().fetchSongOfTheDay(true),
+    ]);
   },
 
-  fetchHomeFeed: async (force = false, industryOverride) => {
+  fetchTrendingSection: async (force = false, industryOverride) => {
     const state = get();
-    if (homeFeedInFlight && !force) return homeFeedInFlight;
-    if (state.homeFeed && !force) return;
+    if (trendingInFlight && !force) return trendingInFlight;
 
     const run = (async () => {
-      set({ homeFeedLoading: true });
+      set((s) => ({
+        homeFeedLoading: s.sectionStatus.madeForYou.status === 'loading',
+        sectionStatus: {
+          ...s.sectionStatus,
+          trending: { status: 'loading', error: null },
+        },
+      }));
       try {
         const s = get();
         const activeIndustry = industryOverride ?? s.trendingIndustry;
+        const res = await runWithTimeout(
+          (signal) =>
+            aurixApi.fetchHomeTrending(
+              {
+                industry: activeIndustry,
+                notInterestedTrackIds: s.notInterestedTrackIds,
+                notInterestedArtists: s.notInterestedArtists,
+              },
+              signal
+            ),
+          SECTION_TIMEOUT_MS
+        );
+
+        const latestNotTracks = get().notInterestedTrackIds;
+        const latestNotArtists = get().notInterestedArtists;
+        const filteredTrending = (res.tracks ?? res.trendingIndia ?? []).filter(
+          (t) =>
+            isResolvableCatalogTrack(t) &&
+            !matchesNotInterested(t, latestNotTracks, latestNotArtists)
+        );
+        get().mergeCatalogTracks(filteredTrending);
+
+        const ownerKey = get().user?.id || 'guest';
+        saveHomeCache(
+          {
+            trending: {
+              industry: res.industry ?? activeIndustry,
+              bucket: {
+                tracks: filteredTrending,
+                cachedAt: res.cachedAt ?? new Date().toISOString(),
+                quotaLimited: res.quotaLimited,
+                notice: res.notice,
+              },
+            },
+          },
+          ownerKey
+        );
+
+        set((cur) => ({
+          homeFeedLoading: cur.sectionStatus.madeForYou.status === 'loading',
+          homeFeed: {
+            madeForYou: cur.homeFeed?.madeForYou ?? [],
+            topArtists: cur.homeFeed?.topArtists ?? [],
+            tasteProfile: cur.homeFeed?.tasteProfile ?? EMPTY_TASTE_PROFILE,
+            hasHistory: Boolean(cur.homeFeed?.hasHistory),
+            trendingIndia: filteredTrending,
+            trendingIndustry: res.industry ?? activeIndustry,
+            trendingCachedAt: res.cachedAt ?? new Date().toISOString(),
+            youtubeConfigured: res.youtubeConfigured ?? cur.youtubeConfigured,
+            quotaLimited: Boolean(res.quotaLimited || cur.homeFeed?.quotaLimited),
+            notice: res.notice ?? cur.homeFeed?.notice ?? null,
+          },
+          sectionStatus: {
+            ...cur.sectionStatus,
+            trending: { status: 'ready', error: null },
+          },
+        }));
+      } catch (err) {
+        const isTimeout = err instanceof SectionTimeoutError;
+        set((cur) => ({
+          homeFeedLoading: cur.sectionStatus.madeForYou.status === 'loading',
+          sectionStatus: {
+            ...cur.sectionStatus,
+            trending: {
+              status: isTimeout ? 'timeout' : 'error',
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Trending songs took too long to load.',
+            },
+          },
+        }));
+      } finally {
+        trendingInFlight = null;
+      }
+    })();
+
+    trendingInFlight = run;
+    return run;
+  },
+
+  fetchSuggestionsSection: async (force = false) => {
+    const state = get();
+    if (suggestionsInFlight && !force) return suggestionsInFlight;
+
+    const run = (async () => {
+      set((s) => ({
+        homeFeedLoading: true,
+        sectionStatus: {
+          ...s.sectionStatus,
+          madeForYou: { status: 'loading', error: null },
+        },
+      }));
+      try {
+        const s = get();
         const guestTaste = !s.user
           ? buildTasteProfile({
               history: s.guestHistory,
@@ -715,63 +996,122 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
               ])
             ).slice(0, 6);
 
-        const feed = await aurixApi.fetchHomeFeed({
-          industry: activeIndustry,
-          artists,
-          notInterestedTrackIds: s.notInterestedTrackIds,
-          notInterestedArtists: s.notInterestedArtists,
-        });
+        const res = await runWithTimeout(
+          (signal) =>
+            aurixApi.fetchHomeSuggestions(
+              {
+                artists,
+                notInterestedTrackIds: s.notInterestedTrackIds,
+                notInterestedArtists: s.notInterestedArtists,
+              },
+              signal
+            ),
+          SECTION_TIMEOUT_MS
+        );
 
         const latestNotTracks = get().notInterestedTrackIds;
         const latestNotArtists = get().notInterestedArtists;
-        const filteredTrending = feed.trendingIndia.filter(
-          (t) =>
-            isResolvableCatalogTrack(t) &&
-            !matchesNotInterested(t, latestNotTracks, latestNotArtists)
-        );
-        const filteredMadeForYou = feed.madeForYou.filter(
+        const filteredMadeForYou = (res.madeForYou ?? []).filter(
           (m) =>
             isResolvableCatalogTrack(m.track) &&
             !matchesNotInterested(m.track, latestNotTracks, latestNotArtists)
         );
+        get().mergeCatalogTracks(filteredMadeForYou.map((m) => m.track));
 
-        const feedTracks = [
-          ...filteredTrending,
-          ...filteredMadeForYou.map((m) => m.track),
-        ];
+        const blendedTopArtists =
+          !get().user && guestTaste && guestTaste.topArtistsByPlays.length > 0
+            ? guestTaste.topArtistsByPlays.slice(0, 8)
+            : res.topArtists ?? [];
+        const blendedTasteProfile =
+          !get().user && guestTaste?.hasHistory ? guestTaste : res.tasteProfile;
+        const blendedHasHistory = Boolean(
+          (!get().user && guestTaste?.hasHistory) || res.hasHistory
+        );
 
-        get().mergeCatalogTracks(feedTracks);
+        const ownerKey = get().user?.id || 'guest';
+        saveHomeCache(
+          {
+            suggestions: {
+              madeForYou: filteredMadeForYou,
+              topArtists: blendedTopArtists,
+              tasteProfile: blendedTasteProfile,
+              hasHistory: blendedHasHistory,
+              quotaLimited: res.quotaLimited,
+              notice: res.notice,
+            },
+          },
+          ownerKey
+        );
 
-        const normalizedFeed: HomeFeedResponse = {
-          ...feed,
-          trendingIndia: filteredTrending,
-          madeForYou: filteredMadeForYou,
-        };
-
-        // For guests, blend local qualified topArtists & tasteProfile into feed cleanly
-        if (!get().user && guestTaste) {
-          const blendedFeed: HomeFeedResponse = {
-            ...normalizedFeed,
-            topArtists:
-              guestTaste.topArtistsByPlays.length > 0
-                ? guestTaste.topArtistsByPlays.slice(0, 8)
-                : normalizedFeed.topArtists,
-            tasteProfile: guestTaste.hasHistory ? guestTaste : normalizedFeed.tasteProfile,
-            hasHistory: guestTaste.hasHistory || normalizedFeed.hasHistory,
-          };
-          set({ homeFeed: blendedFeed, homeFeedLoading: false });
-        } else {
-          set({ homeFeed: normalizedFeed, homeFeedLoading: false });
-        }
-      } catch {
-        set({ homeFeedLoading: false });
+        set((cur) => ({
+          homeFeedLoading: false,
+          homeFeed: {
+            trendingIndia: cur.homeFeed?.trendingIndia ?? [],
+            trendingIndustry: cur.homeFeed?.trendingIndustry ?? cur.trendingIndustry,
+            trendingCachedAt: cur.homeFeed?.trendingCachedAt ?? res.cachedAt,
+            madeForYou: filteredMadeForYou,
+            topArtists: blendedTopArtists,
+            tasteProfile: blendedTasteProfile,
+            hasHistory: blendedHasHistory,
+            youtubeConfigured: res.youtubeConfigured ?? cur.youtubeConfigured,
+            quotaLimited: Boolean(cur.homeFeed?.quotaLimited || res.quotaLimited),
+            notice: cur.homeFeed?.notice ?? res.notice ?? null,
+          },
+          sectionStatus: {
+            ...cur.sectionStatus,
+            madeForYou: { status: 'ready', error: null },
+          },
+        }));
+      } catch (err) {
+        const isTimeout = err instanceof SectionTimeoutError;
+        set((cur) => ({
+          homeFeedLoading: false,
+          sectionStatus: {
+            ...cur.sectionStatus,
+            madeForYou: {
+              status: isTimeout ? 'timeout' : 'error',
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Made for you took too long to load.',
+            },
+          },
+        }));
       } finally {
-        homeFeedInFlight = null;
+        suggestionsInFlight = null;
       }
     })();
 
-    homeFeedInFlight = run;
+    suggestionsInFlight = run;
     return run;
+  },
+
+  fetchHomeFeed: async (force = false, industryOverride) => {
+    await Promise.all([
+      get().fetchTrendingSection(force, industryOverride),
+      get().fetchSuggestionsSection(force),
+    ]);
+  },
+
+  retryHomeSection: async (section) => {
+    switch (section) {
+      case 'trending':
+        await get().fetchTrendingSection(true);
+        return;
+      case 'madeForYou':
+        await get().fetchSuggestionsSection(true);
+        return;
+      case 'songOfTheDay':
+        await get().fetchSongOfTheDay(true);
+        return;
+      case 'friendsActivity':
+        await get().refreshFriendsActivity(true);
+        return;
+      case 'featuredPicks':
+      case 'jamRooms':
+        await get().bootstrap();
+        return;
+    }
   },
 
   saveTastePreferences: async ({ preferredArtists, skip = false }) => {
@@ -1161,17 +1501,59 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     set({ friendsActivity: Array.isArray(items) ? items : [] });
   },
 
-  refreshFriendsActivity: async () => {
+  refreshFriendsActivity: async (force = false) => {
     if (!get().user) {
-      set({ friendsActivity: [] });
+      set({
+        friendsActivity: [],
+        sectionStatus: {
+          ...get().sectionStatus,
+          friendsActivity: { status: 'ready', error: null },
+        },
+      });
       return;
     }
-    try {
-      const res = await aurixApi.fetchFriendsActivity();
-      set({ friendsActivity: res.items });
-    } catch {
-      // Non-fatal
-    }
+    if (friendsActivityInFlight && !force) return friendsActivityInFlight;
+
+    const run = (async () => {
+      set((s) => ({
+        sectionStatus: {
+          ...s.sectionStatus,
+          friendsActivity: { status: 'loading', error: null },
+        },
+      }));
+      try {
+        const res = await runWithTimeout(
+          (signal) => aurixApi.fetchFriendsActivity(signal),
+          SECTION_TIMEOUT_MS
+        );
+        const ownerKey = get().user?.id || 'guest';
+        saveHomeCache({ friendsActivity: res.items }, ownerKey);
+        set((s) => ({
+          friendsActivity: res.items,
+          sectionStatus: {
+            ...s.sectionStatus,
+            friendsActivity: { status: 'ready', error: null },
+          },
+        }));
+      } catch (err) {
+        const isTimeout = err instanceof SectionTimeoutError;
+        set((s) => ({
+          sectionStatus: {
+            ...s.sectionStatus,
+            friendsActivity: {
+              status: isTimeout ? 'timeout' : 'error',
+              error:
+                err instanceof Error ? err.message : 'Unable to load friends activity.',
+            },
+          },
+        }));
+      } finally {
+        friendsActivityInFlight = null;
+      }
+    })();
+
+    friendsActivityInFlight = run;
+    return run;
   },
 
   removeFriend: async (friendId) => {
@@ -1183,16 +1565,52 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     get().pushToast('Removed from friends');
   },
 
-  fetchSongOfTheDay: async () => {
-    try {
-      const res = await aurixApi.fetchSongOfTheDay();
-      if (res.songOfTheDay?.track) {
-        get().mergeCatalogTracks([res.songOfTheDay.track]);
+  fetchSongOfTheDay: async (force = false) => {
+    if (songOfTheDayInFlight && !force) return songOfTheDayInFlight;
+
+    const run = (async () => {
+      set((s) => ({
+        sectionStatus: {
+          ...s.sectionStatus,
+          songOfTheDay: { status: 'loading', error: null },
+        },
+      }));
+      try {
+        const res = await runWithTimeout(
+          (signal) => aurixApi.fetchSongOfTheDay(signal),
+          SECTION_TIMEOUT_MS
+        );
+        if (res.songOfTheDay?.track) {
+          get().mergeCatalogTracks([res.songOfTheDay.track]);
+        }
+        const ownerKey = get().user?.id || 'guest';
+        saveHomeCache({ songOfTheDay: res.songOfTheDay ?? null }, ownerKey);
+        set((s) => ({
+          songOfTheDay: res.songOfTheDay ?? null,
+          sectionStatus: {
+            ...s.sectionStatus,
+            songOfTheDay: { status: 'ready', error: null },
+          },
+        }));
+      } catch (err) {
+        const isTimeout = err instanceof SectionTimeoutError;
+        set((s) => ({
+          sectionStatus: {
+            ...s.sectionStatus,
+            songOfTheDay: {
+              status: isTimeout ? 'timeout' : 'error',
+              error:
+                err instanceof Error ? err.message : 'Unable to load Song of the day.',
+            },
+          },
+        }));
+      } finally {
+        songOfTheDayInFlight = null;
       }
-      set({ songOfTheDay: res.songOfTheDay ?? null });
-    } catch {
-      // Non-fatal
-    }
+    })();
+
+    songOfTheDayInFlight = run;
+    return run;
   },
 
   setKeepScreenOn: (enabled) => {
@@ -1204,5 +1622,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
 if (typeof window !== 'undefined') {
   setUnauthorizedHandler(() => {
     useAurixStore.getState().clearExpiredSession();
+  });
+  setServerResponseHandler(() => {
+    useAurixStore.getState().markServerAwake();
   });
 }

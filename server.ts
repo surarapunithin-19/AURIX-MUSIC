@@ -7,10 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
 import { generateAiPlaylistFromPrompt } from './server/aiPlaylist.ts';
-import {
-  explainTasteSuggestionsGemini,
-  generateAurixRecommendations,
-} from './server/gemini.ts';
+import { generateAurixRecommendations } from './server/gemini.ts';
 import {
   attachJamWebSocketServer,
   broadcastFriendsActivityUpdate,
@@ -70,7 +67,9 @@ import {
 import {
   fetchIndustryTrendingFeed,
   normalizeIndustryFilter,
+  startTrendingPrewarmScheduler,
 } from './server/industryTrending.ts';
+import { registerHomeRoutes } from './server/homeRoutes.ts';
 import {
   DISCOVER_GENRES,
   fetchYouTubeDiscover,
@@ -92,7 +91,7 @@ import {
   QUOTA_LIMITED_USER_MESSAGE,
   youtubeQuota,
 } from './server/youtubeQuota.ts';
-import type { HomeFeedResponse, Track } from './src/types/aurix.ts';
+import type { Track } from './src/types/aurix.ts';
 import {
   isFullLengthAudioTrack,
   isPlayableYouTubeTrack,
@@ -102,18 +101,9 @@ import {
   rankTrackSearchMatches,
 } from './src/utils/audioSync.ts';
 import { buildYouTubeFallbackUrl } from './src/utils/audioMatching.ts';
-import {
-  isExcludedRegionText,
-  isFourIndustryTrack,
-  matchesNotInterested,
-} from './src/utils/industryTrending.ts';
+import { isExcludedRegionText } from './src/utils/industryTrending.ts';
 import { mergeAndDedupeGlobalSearch } from './src/utils/searchMerge.ts';
-import {
-  buildTasteProfile,
-  isEarlySkip,
-  isQualifiedPlay,
-  selectMadeForYouTracks,
-} from './src/utils/tasteEngine.ts';
+import { isEarlySkip, isQualifiedPlay } from './src/utils/tasteEngine.ts';
 
 dotenv.config();
 
@@ -224,14 +214,40 @@ async function startServer() {
   }
 
   if (isSupabaseConfigured()) {
-    const hydrated = await aurixDb.hydrateFromSupabase();
-    const persistedSessions = await loadValidSessionsFromSupabase();
-    for (const s of persistedSessions) {
-      auth.activeSessions.set(s.tokenHash, s);
-    }
+    const syncHydratedSessions = async () => {
+      const persistedSessions = await loadValidSessionsFromSupabase();
+      for (const s of persistedSessions) {
+        auth.activeSessions.set(s.tokenHash, s);
+      }
+      return persistedSessions.length;
+    };
+
+    const hydrated = await aurixDb.ensureHydratedFromSupabase();
+    const sessionCount = await syncHydratedSessions();
     console.log(
-      `[AURIX] Supabase persistence ${hydrated ? 'connected' : 'unavailable'} (${aurixDb.state.users.length} accounts, ${persistedSessions.length} active sessions loaded).`
+      `[AURIX] Supabase persistence ${hydrated ? 'connected' : 'deferred (retrying)'} (${aurixDb.state.users.length} accounts, ${sessionCount} active sessions loaded).`
     );
+
+    if (!hydrated) {
+      const retryDelaysMs = [5000, 15000, 30000];
+      const scheduleRetry = (attempt: number) => {
+        if (attempt >= retryDelaysMs.length) return;
+        const timer = setTimeout(async () => {
+          if (aurixDb.isSupabaseHydrated()) return;
+          const ok = await aurixDb.ensureHydratedFromSupabase();
+          if (ok) {
+            const loadedSessions = await syncHydratedSessions();
+            console.log(
+              `[AURIX] Supabase hydration recovered (${aurixDb.state.users.length} accounts, ${loadedSessions} active sessions loaded).`
+            );
+          } else {
+            scheduleRetry(attempt + 1);
+          }
+        }, retryDelaysMs[attempt]);
+        timer.unref?.();
+      };
+      scheduleRetry(0);
+    }
   } else if (!IS_PRODUCTION) {
     console.log(
       `[AURIX] Local dev store active (${aurixDb.state.users.length} accounts, ${auth.activeSessions.size} sessions). Set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for cloud persistence.`
@@ -302,6 +318,12 @@ async function startServer() {
   });
 
   app.get('/api/catalog', attachOptionalAuth, async (req: AuthedRequest, res) => {
+    if (isSupabaseConfigured() && !aurixDb.isSupabaseHydrated()) {
+      await Promise.race([
+        aurixDb.ensureHydratedFromSupabase(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
     const state = aurixDb.state;
     const userId = req.user?.id;
     if (req.user) {
@@ -1448,190 +1470,9 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 4. PERSONALIZED HOME FEED, PLAYBACK TELEMETRY, TASTE & PLAYLISTS
   // ------------------------------------------------------------------
-  const homeFeedCache = new Map<string, { expiresAt: number; payload: HomeFeedResponse }>();
-  const HOME_FEED_TTL_MS = 1000 * 60 * 30;
-  const invalidateHomeFeedForUser = (uid?: string) => {
-    for (const key of homeFeedCache.keys()) {
-      if (!uid || key.startsWith(`${uid}:`)) {
-        homeFeedCache.delete(key);
-      }
-    }
-  };
-
-  const parseMultiParam = (val: unknown, max = 50): string[] => {
-    if (Array.isArray(val)) {
-      return val.map((v) => String(v).trim()).filter(Boolean).slice(0, max);
-    }
-    if (typeof val === 'string' && val.trim()) {
-      return val
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
-        .slice(0, max);
-    }
-    return [];
-  };
-
-  app.get('/api/home/feed', attachOptionalAuth, rateLimit(45, 60_000), async (req: AuthedRequest, res) => {
-    const uid = req.user?.id || 'guest';
-    const industry = normalizeIndustryFilter(
-      req.query.industry ? String(req.query.industry) : 'all'
-    );
-    const rawArtists = parseMultiParam(req.query.artists, 8);
-    const queryNotTracks = parseMultiParam(req.query.notInterestedTrack, 100);
-    const queryNotArtists = parseMultiParam(req.query.notInterestedArtist, 60);
-
-    const preferredArtists =
-      rawArtists.length > 0 ? rawArtists : req.user?.preferredArtists ?? [];
-    const notInterestedTrackIds = Array.from(
-      new Set([...(req.user?.notInterestedTrackIds ?? []), ...queryNotTracks])
-    );
-    const notInterestedArtists = Array.from(
-      new Set([...(req.user?.notInterestedArtists ?? []), ...queryNotArtists])
-    );
-
-    const userHistory = req.user
-      ? aurixDb.state.listeningHistory.filter((h) => h.userId === req.user!.id)
-      : [];
-    const likedTrackIds = req.user ? aurixDb.state.favourites[req.user.id] ?? [] : [];
-    const playlistTrackIds = req.user
-      ? aurixDb.state.playlists
-          .filter((p) => p.ownerId === req.user!.id)
-          .flatMap((p) => p.trackIds)
-      : [];
-
-    const tasteProfile = buildTasteProfile({
-      history: userHistory,
-      likedTrackIds,
-      playlistTrackIds,
-      catalogTracks: aurixDb.state.tracks,
-      preferredArtists,
-    });
-
-    const blockedContent = aurixDb.getBlockedContent();
-    const blockedSig = blockedContent.map((b) => b.id).slice(0, 20).join(',');
-    const sig = [
-      industry,
-      preferredArtists.join('|'),
-      tasteProfile.topArtists.slice(0, 3).join('|'),
-      tasteProfile.topIndustries.slice(0, 3).join('|'),
-      notInterestedTrackIds.slice(0, 12).join('|'),
-      notInterestedArtists.slice(0, 12).join('|'),
-      String(tasteProfile.qualifiedPlays),
-      String(likedTrackIds.length),
-      blockedSig,
-    ].join('::');
-    const cacheKey = `${uid}:${sig}`;
-
-    const cached = homeFeedCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return res.json(cached.payload);
-    }
-
-    const trendingRes = await fetchIndustryTrendingFeed(industry, {
-      cachedCatalog: filterBlockedTracks(aurixDb.state.tracks, blockedContent),
-      userTopArtists: tasteProfile.topArtists,
-      getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
-      onMatchedVideo: (title, artist, track) => {
-        if (aurixDb.saveCachedVideoMatch(title, artist, track)) {
-          aurixDb.save();
-        }
-      },
-      onResolvedTracks: (resolved) => {
-        if (aurixDb.ensureTracksCached(resolved) > 0) {
-          aurixDb.save();
-        }
-      },
-    });
-
-    const trendingIndia = filterBlockedTracks(trendingRes.tracks, blockedContent)
-      .filter((t) => !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists))
-      .slice(0, 20);
-
-    let madeForYou: HomeFeedResponse['madeForYou'] = [];
-    const hasSeededTaste = tasteProfile.hasHistory || preferredArtists.length > 0;
-
-    if (hasSeededTaste) {
-      const candidateMap = new Map<string, Track>();
-      for (const t of filterBlockedTracks(
-        [...aurixDb.state.tracks, ...trendingRes.tracks],
-        blockedContent
-      )) {
-        if (
-          isFourIndustryTrack(t) &&
-          !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists) &&
-          !candidateMap.has(t.id)
-        ) {
-          candidateMap.set(t.id, t);
-        }
-      }
-
-      // NEVER call YouTube search.list for "Made for you":
-      // Enrich missing top-artist coverage exclusively from iTunes Search API (0 YouTube quota)
-      // hydrated with permanently cached video IDs, strictly within the four film industries.
-      for (const art of tasteProfile.topArtists.slice(0, 2)) {
-        if (isExcludedRegionText(art)) continue;
-        const cachedMatches = Array.from(candidateMap.values()).filter(
-          (t) =>
-            t.artistName.toLowerCase().includes(art.toLowerCase()) &&
-            !tasteProfile.recentlyPlayedIds24h.includes(t.id)
-        );
-        if (cachedMatches.length < 3) {
-          const itunesTracks = await fetchItunesArtistTracks(art, {
-            country: 'in',
-            limit: 8,
-            hintIndustry: tasteProfile.topIndustries[0],
-            filterExcludedRegions: true,
-            getCachedVideoMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
-          });
-          for (const t of itunesTracks) {
-            if (
-              isFourIndustryTrack(t) &&
-              !matchesNotInterested(t, notInterestedTrackIds, notInterestedArtists) &&
-              !candidateMap.has(t.id)
-            ) {
-              candidateMap.set(t.id, t);
-            }
-          }
-        }
-      }
-
-      const rawSuggestions = selectMadeForYouTracks({
-        candidatePool: Array.from(candidateMap.values()),
-        tasteProfile,
-        excludedTrackIds: notInterestedTrackIds,
-        notInterestedArtists,
-        targetCount: 12,
-      });
-
-      madeForYou = await explainTasteSuggestionsGemini({
-        topArtists: tasteProfile.topArtists,
-        topIndustries: tasteProfile.topIndustries,
-        suggestions: rawSuggestions,
-      });
-    }
-
-    const quotaStatus = youtubeQuota.getStatus();
-    const isQuotaLimited = Boolean(trendingRes.quotaLimited || quotaStatus.quotaLimited);
-
-    const payload: HomeFeedResponse = {
-      madeForYou,
-      trendingIndia,
-      trendingIndustry: trendingRes.industry,
-      trendingCachedAt: trendingRes.cachedAt,
-      topArtists: tasteProfile.topArtistsByPlays.slice(0, 8),
-      tasteProfile,
-      hasHistory: tasteProfile.hasHistory,
-      youtubeConfigured: isYouTubeConfigured(),
-      quotaLimited: isQuotaLimited,
-      notice: isQuotaLimited ? QUOTA_LIMITED_USER_MESSAGE : null,
-    };
-
-    homeFeedCache.set(cacheKey, {
-      expiresAt: Date.now() + HOME_FEED_TTL_MS,
-      payload,
-    });
-    return res.json(payload);
+  const { invalidateHomeFeedForUser } = registerHomeRoutes(app, {
+    attachOptionalAuth,
+    rateLimit,
   });
 
   app.post('/api/taste/preferences', requireAuth, async (req: AuthedRequest, res) => {
@@ -2700,6 +2541,21 @@ async function startServer() {
     console.log(
       `AURIX server listening on http://0.0.0.0:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`
     );
+    // Pre-warm all 4 industry trending lists asynchronously on startup & keep refreshed every 6 hours
+    startTrendingPrewarmScheduler(() => ({
+      cachedCatalog: filterBlockedTracks(aurixDb.state.tracks, aurixDb.getBlockedContent()),
+      getCachedMatch: (title, artist) => aurixDb.getCachedVideoMatch(title, artist),
+      onMatchedVideo: (title, artist, track) => {
+        if (aurixDb.saveCachedVideoMatch(title, artist, track)) {
+          aurixDb.save();
+        }
+      },
+      onResolvedTracks: (resolved) => {
+        if (aurixDb.ensureTracksCached(resolved) > 0) {
+          aurixDb.save();
+        }
+      },
+    }));
   });
 }
 

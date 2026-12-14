@@ -1,5 +1,5 @@
 import React from 'react';
-import { Play, Radio, Users } from 'lucide-react';
+import { Play, Radio, RotateCw, Users } from 'lucide-react';
 import { usePlayer } from '../../context/PlayerContext';
 import { useAurixStore } from '../../store/useAurixStore';
 import { aurixApi } from '../../services/api';
@@ -21,6 +21,8 @@ export const FriendsActivitySection: React.FC<FriendsActivitySectionProps> = ({
     user,
     friends,
     friendsActivity,
+    sectionStatus,
+    retryHomeSection,
     mergeCatalogTracks,
     setNav,
     pushToast,
@@ -28,6 +30,7 @@ export const FriendsActivitySection: React.FC<FriendsActivitySectionProps> = ({
   const { playTrack } = usePlayer();
 
   if (!user) return null;
+  const status = sectionStatus.friendsActivity;
 
   const visibleItems = compact ? friendsActivity.slice(0, 4) : friendsActivity;
 
@@ -90,7 +93,36 @@ export const FriendsActivitySection: React.FC<FriendsActivitySectionProps> = ({
         )}
       </div>
 
-      {visibleItems.length === 0 ? (
+      {visibleItems.length === 0 && status.status === 'loading' ? (
+        <div
+          data-testid="friends-activity-skeleton"
+          className="liquid-glass rounded-[24px] p-3 space-y-2"
+        >
+          {[1, 2].map((n) => (
+            <div key={n} className="h-12 rounded-xl aurix-skeleton" />
+          ))}
+        </div>
+      ) : visibleItems.length === 0 && (status.status === 'timeout' || status.status === 'error') ? (
+        <div
+          data-testid="friends-activity-error"
+          className="liquid-glass rounded-[24px] p-4 flex flex-wrap items-center justify-between gap-3"
+        >
+          <p className="text-xs sm:text-sm text-[#A8A8B2]">
+            {status.status === 'timeout'
+              ? 'Friends activity took too long to load.'
+              : status.error || 'Could not load friends activity.'}
+          </p>
+          <button
+            type="button"
+            data-testid="retry-section-friendsActivity"
+            onClick={() => void retryHomeSection('friendsActivity')}
+            className="glass-tap min-h-[40px] shrink-0 inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white transition-colors"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+        </div>
+      ) : visibleItems.length === 0 ? (
         <div className="liquid-glass rounded-[24px] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-xs sm:text-sm text-[#A8A8B2]">
             {friends.length === 0

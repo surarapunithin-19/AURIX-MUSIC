@@ -52,6 +52,7 @@ export interface PersistenceStatusInfo {
 // we also persist the device token in localStorage and send it via Authorization: Bearer.
 let authToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
+let onServerResponseCallback: (() => void) | null = null;
 
 if (typeof window !== 'undefined') {
   const saved = loadEmbeddedSessionToken();
@@ -71,6 +72,10 @@ export function getAuthToken(): string | null {
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorizedCallback = handler;
+}
+
+export function setServerResponseHandler(handler: (() => void) | null): void {
+  onServerResponseCallback = handler;
 }
 
 export function syncEmbeddedTokenExpiry(expiresAt: number): void {
@@ -142,12 +147,18 @@ async function request<T>(path: string, options: InternalRequestOptions = {}): P
     }
   }
 
+  if (jsonValid && res.status < 500) {
+    onServerResponseCallback?.();
+  }
+
   if (!res.ok) {
     const obj = typeof data === 'object' && data ? (data as Record<string, unknown>) : {};
     const msg =
       typeof obj.error === 'string' && obj.error.trim()
         ? obj.error
-        : 'Something went wrong. Please try again.';
+        : !jsonValid && res.status >= 500
+          ? 'Server is waking up or temporarily unavailable. Please try again in a moment.'
+          : 'Something went wrong. Please try again.';
     const fieldErrors =
       obj.fieldErrors && typeof obj.fieldErrors === 'object'
         ? (obj.fieldErrors as Record<string, string>)
@@ -263,7 +274,7 @@ export const aurixApi = {
     );
   },
 
-  fetchMe(options?: { skipBearer?: boolean }) {
+  fetchMe(options?: { skipBearer?: boolean; signal?: AbortSignal }) {
     return request<{
       user: UserProfile;
       authMethod: 'cookie' | 'bearer';
@@ -274,6 +285,7 @@ export const aurixApi = {
       cache: 'no-store',
       skipBearer: options?.skipBearer,
       skipUnauthorizedHandler: true,
+      signal: options?.signal,
     });
   },
 
@@ -297,9 +309,9 @@ export const aurixApi = {
     });
   },
 
-  async fetchCatalog(): Promise<CatalogPayload> {
+  async fetchCatalog(signal?: AbortSignal): Promise<CatalogPayload> {
     try {
-      const data = await request<CatalogPayload>('/api/catalog', { cache: 'no-store' });
+      const data = await request<CatalogPayload>('/api/catalog', { cache: 'no-store', signal });
       if (!data || !Array.isArray(data.tracks)) {
         throw new Error('Invalid catalog payload received from server.');
       }
@@ -630,6 +642,73 @@ export const aurixApi = {
         industry: track.industry,
       }),
     });
+  },
+
+  fetchHomeTrending(
+    params: {
+      industry?: IndustryFilter;
+      notInterestedTrackIds?: string[];
+      notInterestedArtists?: string[];
+    } = {},
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    if (params.industry) {
+      qs.set('industry', params.industry);
+    }
+    if (params.notInterestedTrackIds && params.notInterestedTrackIds.length > 0) {
+      qs.set('notInterestedTrack', params.notInterestedTrackIds.slice(0, 60).join(','));
+    }
+    if (params.notInterestedArtists && params.notInterestedArtists.length > 0) {
+      qs.set('notInterestedArtist', params.notInterestedArtists.slice(0, 40).join(','));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      tracks: Track[];
+      trendingIndia: Track[];
+      industry: IndustryFilter;
+      trendingIndustry: IndustryFilter;
+      cachedAt: string;
+      trendingCachedAt: string;
+      youtubeConfigured: boolean;
+      quotaLimited: boolean;
+      notice: string | null;
+      fromCache?: boolean;
+      stale?: boolean;
+    }>(`/api/home/trending${suffix}`, { signal, cache: 'no-store' });
+  },
+
+  fetchHomeSuggestions(
+    params: {
+      artists?: string[];
+      notInterestedTrackIds?: string[];
+      notInterestedArtists?: string[];
+    } = {},
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    if (params.artists && params.artists.length > 0) {
+      qs.set('artists', params.artists.join(','));
+    }
+    if (params.notInterestedTrackIds && params.notInterestedTrackIds.length > 0) {
+      qs.set('notInterestedTrack', params.notInterestedTrackIds.slice(0, 60).join(','));
+    }
+    if (params.notInterestedArtists && params.notInterestedArtists.length > 0) {
+      qs.set('notInterestedArtist', params.notInterestedArtists.slice(0, 40).join(','));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      madeForYou: HomeFeedResponse['madeForYou'];
+      topArtists: HomeFeedResponse['topArtists'];
+      tasteProfile: HomeFeedResponse['tasteProfile'];
+      hasHistory: boolean;
+      cachedAt: string;
+      youtubeConfigured: boolean;
+      quotaLimited: boolean;
+      notice: string | null;
+      fromCache?: boolean;
+      stale?: boolean;
+    }>(`/api/home/suggestions${suffix}`, { signal, cache: 'no-store' });
   },
 
   fetchHomeFeed(

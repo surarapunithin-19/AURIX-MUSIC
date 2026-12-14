@@ -45,12 +45,13 @@ import { HomePage } from './pages/HomePage';
 import { JamPage } from './pages/JamPage';
 import { LibraryPlaylistsPage } from './pages/LibraryPlaylistsPage';
 import { SearchExplorePage } from './pages/SearchExplorePage';
-import { aurixApi } from './services/api';
+import { ApiError, aurixApi, getAuthToken, syncEmbeddedTokenExpiry } from './services/api';
 import { audioPlayerService } from './services/audioPlayerService';
 import { jamSyncService } from './services/jamSyncService';
 import { liveSyncService } from './services/liveSyncService';
 import { useAurixStore } from './store/useAurixStore';
-import { isRunningInIframe } from './utils/embeddedSession';
+import { isRunningInIframe, shouldClearSessionOnStatus } from './utils/embeddedSession';
+import { SERVER_WAKE_MESSAGE } from './utils/homeCache';
 
 const WHATS_NEW_SEEN_KEY = 'aurix_whats_new_v2_seen';
 
@@ -110,6 +111,9 @@ const AurixShell: React.FC = () => {
     applySyncedPlaylist,
     pushToast,
     isSearchInputFocused,
+    wakingServer,
+    startServerWakeWatch,
+    markServerAwake,
   } = useAurixStore();
   const { currentTrack, isPlaying } = usePlayer();
   const hasTrack = Boolean(currentTrack);
@@ -354,8 +358,25 @@ const AurixShell: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    // Ping lightweight /api/health immediately on app open so a sleeping server wakes up right away
-    void aurixApi.pingHealth().catch(() => {});
+    let cancelled = false;
+    startServerWakeWatch();
+
+    // Ping lightweight /api/health immediately on app open so a sleeping server wakes up right away.
+    // If the server is cold/asleep (502/network), retry quietly until the first response arrives.
+    const pingUntilAwake = async () => {
+      for (let attempt = 0; attempt < 6 && !cancelled; attempt += 1) {
+        try {
+          await aurixApi.pingHealth();
+          if (!cancelled) markServerAwake();
+          return;
+        } catch {
+          if (attempt < 5 && !cancelled) {
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+          }
+        }
+      }
+    };
+    void pingUntilAwake();
 
     void bootstrap().then(() => {
       const params = new URLSearchParams(window.location.search);
@@ -431,10 +452,74 @@ const AurixShell: React.FC = () => {
         }
       }
     });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Re-validate and extend rolling session quietly when returning to an existing tab or regaining connectivity
+  useEffect(() => {
+    let lastCheckedAt = Date.now();
+    let hiddenAt: number | null = null;
+    let inFlight = false;
+
+    const refreshSessionIfNeeded = async (force: boolean) => {
+      if (inFlight) return;
+      const store = useAurixStore.getState();
+      if (!store.user && !getAuthToken()) return;
+      const now = Date.now();
+      if (!force && now - lastCheckedAt < 120_000) return;
+
+      inFlight = true;
+      try {
+        const me = await aurixApi.fetchMe();
+        lastCheckedAt = Date.now();
+        if (me.expiresAt) {
+          syncEmbeddedTokenExpiry(me.expiresAt);
+        }
+        useAurixStore.setState({
+          user: me.user,
+          authStatus: 'authenticated',
+          consolePanel: me.panel ?? null,
+        });
+      } catch (err) {
+        if (err instanceof ApiError && shouldClearSessionOnStatus(err.status)) {
+          useAurixStore.getState().clearExpiredSession();
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const wasHiddenLongEnough = hiddenAt !== null && Date.now() - hiddenAt >= 120_000;
+        hiddenAt = null;
+        if (wasHiddenLongEnough) {
+          void refreshSessionIfNeeded(true);
+        }
+      }
+    };
+
+    const onOnline = () => {
+      void refreshSessionIfNeeded(false);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+    };
   }, []);
 
   const renderPage = () => {
-    if (loading) {
+    if (loading && activeNav !== 'home') {
       return (
         <div className="space-y-6 py-4" aria-busy="true" aria-label="Loading AURIX">
           <div className="h-36 rounded-[28px] aurix-skeleton" />
@@ -452,7 +537,7 @@ const AurixShell: React.FC = () => {
       );
     }
 
-    if (error) {
+    if (error && activeNav !== 'home') {
       return (
         <div className="p-8 rounded-2xl liquid-glass text-center space-y-3">
           <p className="text-sm font-medium text-[#F5F5F5]">{error}</p>
@@ -771,6 +856,20 @@ const AurixShell: React.FC = () => {
                 >
                   <WifiOff className="w-4 h-4 shrink-0" />
                   <span>Offline mode — Playing cached catalog and audio streams.</span>
+                </div>
+              )}
+
+              {wakingServer && isOnline && (
+                <div
+                  role="status"
+                  data-testid="waking-server-banner"
+                  className="mb-5 flex items-center gap-2.5 px-4 py-2.5 rounded-full liquid-glass-elevated border border-white/15 text-xs text-[#F5F5F5]"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-2 h-2 rounded-full bg-white/80 animate-pulse shrink-0"
+                  />
+                  <span>{SERVER_WAKE_MESSAGE}</span>
                 </div>
               )}
 
