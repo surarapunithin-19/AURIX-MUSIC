@@ -86,7 +86,7 @@ export const CreateAiPlaylistModal: React.FC<CreateAiPlaylistModalProps> = ({ op
       const created = await createPlaylist({
         title: finalTitle,
         description: draft.description,
-        isPublic: true,
+        isPublic: false,
         coverUrl: playableTracks[0]?.coverUrl,
         trackIds: playableTracks.map((t) => t.id),
       });

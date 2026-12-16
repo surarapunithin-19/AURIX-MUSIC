@@ -1,6 +1,6 @@
 import type { FriendActivityItem, Playlist, Track } from '../types/aurix';
 import { resolveJamWebSocketUrl } from '../utils/endpoints';
-import { aurixApi } from './api';
+import { aurixApi, getAuthToken } from './api';
 
 type ActivityListener = (items: FriendActivityItem[]) => void;
 type PlaylistSyncListener = (playlist: Playlist) => void;
@@ -67,11 +67,13 @@ class LiveSyncService {
     if (!playlistId) return;
     this.subscribedPlaylistIds.add(playlistId);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const token = getAuthToken();
       this.ws.send(
         JSON.stringify({
           type: 'playlist:subscribe',
           playlistId,
           userId: this.userId ?? undefined,
+          ...(token ? { token } : {}),
         })
       );
     }
@@ -94,6 +96,7 @@ class LiveSyncService {
     };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const token = getAuthToken();
       this.ws.send(
         JSON.stringify({
           type: 'presence:update',
@@ -101,6 +104,7 @@ class LiveSyncService {
           trackId: params.trackId,
           isPlaying: params.isPlaying,
           track: params.track ?? undefined,
+          ...(token ? { token } : {}),
         })
       );
       return;
@@ -171,13 +175,24 @@ class LiveSyncService {
 
     socket.onopen = () => {
       if (!this.userId) return;
-      socket.send(JSON.stringify({ type: 'presence:subscribe', userId: this.userId }));
+      const token = getAuthToken();
+      if (token) {
+        socket.send(JSON.stringify({ type: 'jam:auth', token }));
+      }
+      socket.send(
+        JSON.stringify({
+          type: 'presence:subscribe',
+          userId: this.userId,
+          ...(token ? { token } : {}),
+        })
+      );
       for (const plId of this.subscribedPlaylistIds) {
         socket.send(
           JSON.stringify({
             type: 'playlist:subscribe',
             playlistId: plId,
             userId: this.userId,
+            ...(token ? { token } : {}),
           })
         );
       }
@@ -189,6 +204,7 @@ class LiveSyncService {
             trackId: this.lastPresencePayload.trackId,
             isPlaying: this.lastPresencePayload.isPlaying,
             track: this.lastPresencePayload.track ?? undefined,
+            ...(token ? { token } : {}),
           })
         );
       }

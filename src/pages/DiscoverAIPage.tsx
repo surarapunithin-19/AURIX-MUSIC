@@ -68,7 +68,7 @@ export const DiscoverAIPage: React.FC = () => {
     const pl = await createPlaylist({
       title: result.title,
       description: result.summary,
-      isPublic: true,
+      isPublic: false,
       trackIds: result.items.map((i) => i.track.id),
     });
     if (pl) pushToast(`Saved "${pl.title}" to Playlists`);

@@ -18,6 +18,8 @@ export const INDUSTRY_OPTIONS: ReadonlyArray<{
   { id: 'kollywood', label: 'Kollywood', sectionTitle: 'Trending in Kollywood', languageLabel: 'Tamil' },
   { id: 'sandalwood', label: 'Sandalwood', sectionTitle: 'Trending in Sandalwood', languageLabel: 'Kannada' },
   { id: 'rebelwood', label: 'Rebelwood', sectionTitle: 'Trending in Rebelwood', languageLabel: 'Telugu' },
+  { id: 'bhaai', label: 'bhAAi', sectionTitle: 'Trending in bhAAi', languageLabel: 'Telugu' },
+  { id: 'bob', label: 'Bob', sectionTitle: 'Trending in Bob', languageLabel: 'Telugu' },
 ];
 
 export const FOUR_INDUSTRIES: readonly FilmIndustry[] = [

@@ -135,10 +135,13 @@ export function loadHomeCache(
         'kollywood',
         'sandalwood',
         'rebelwood',
+        'bhaai',
+        'bob',
       ] as const) {
         const bucket = parsed.trendingByIndustry[ind];
         if (!bucket || typeof bucket !== 'object') continue;
-        const cap = ind === 'rebelwood' ? 250 : 20;
+        const cap =
+          ind === 'rebelwood' || ind === 'bhaai' || ind === 'bob' ? 250 : 20;
         const cleanTracks = sanitizeTrackList(bucket.tracks).slice(0, cap);
         if (cleanTracks.length > 0) {
           trendingByIndustry[ind] = {
@@ -245,7 +248,12 @@ export function saveHomeCache(
     const existing = loadHomeCache(ownerKey, storage);
     const nextTrending = { ...(existing?.trendingByIndustry ?? {}) };
     if (patch.trending) {
-      const cap = patch.trending.industry === 'rebelwood' ? 250 : 20;
+      const cap =
+        patch.trending.industry === 'rebelwood' ||
+        patch.trending.industry === 'bhaai' ||
+        patch.trending.industry === 'bob'
+          ? 250
+          : 20;
       const cleanTracks = sanitizeTrackList(patch.trending.bucket.tracks).slice(0, cap);
       if (cleanTracks.length > 0) {
         nextTrending[patch.trending.industry] = {

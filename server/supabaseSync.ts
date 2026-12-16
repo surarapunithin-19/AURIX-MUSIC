@@ -461,7 +461,7 @@ function defaultUserPreferencesRow(raw?: Partial<UserPreferences> | null): UserP
       raw?.allowJamInvites === 'everyone' || raw?.allowJamInvites === 'nobody'
         ? raw.allowJamInvites
         : 'friends',
-    publicPlaylistsDefault: raw?.publicPlaylistsDefault !== false,
+    publicPlaylistsDefault: false,
     appearOnline: raw?.appearOnline !== false,
     pushEnabled: Boolean(raw?.pushEnabled),
     notifyFriendRequests: raw?.notifyFriendRequests !== false,
@@ -1144,7 +1144,7 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
           show_listening_activity: p.showListeningActivity,
           allow_friend_requests: p.allowFriendRequests,
           allow_jam_invites: p.allowJamInvites,
-          public_playlists_default: Boolean(p.publicPlaylistsDefault),
+          public_playlists_default: false,
           appear_online: Boolean(p.appearOnline),
           notify_friend_requests: Boolean(p.notifyFriendRequests),
           notify_jam_invites: Boolean(p.notifyJamInvites),
@@ -1168,8 +1168,8 @@ export async function saveAppStateToSupabase(state: PersistedDatabaseSnapshot): 
         title: p.title,
         description: p.description || '',
         cover_url: p.coverUrl || null,
-        is_public: Boolean(p.isPublic),
-        is_collaborative: Boolean(p.isCollaborative),
+        is_public: false,
+        is_collaborative: false,
         like_count: p.likeCount || 0,
         updated_at: p.updatedAt || new Date().toISOString(),
       }));

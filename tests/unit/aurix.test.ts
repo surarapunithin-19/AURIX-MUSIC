@@ -184,8 +184,10 @@ import {
 } from '../../server/aiPlaylist';
 import http from 'node:http';
 import express from 'express';
+import { WebSocket } from 'ws';
 import {
   advanceJamRoomTrack,
+  attachJamWebSocketServer,
   processJamReaction,
   processJamSkipVote,
 } from '../../server/jamSocket';
@@ -220,6 +222,7 @@ import {
   evaluatePersistenceStatus,
   hashSecret,
   sanitizePersistedCatalog,
+  type StoredUser,
 } from '../../server/store';
 import {
   clearEmbeddedSessionToken,
@@ -277,6 +280,16 @@ import {
   selectBestAlbumForSeedFilm,
   sortRebelwoodTracks,
 } from '../../src/utils/rebelwood';
+import {
+  dedupeBobTracks,
+  groupBobByMovie,
+  isBobCompilationTitle,
+  isDiscoverableMaheshBabuTeluguAlbum,
+  MAHESH_BABU_SEED_FILMS,
+  normalizeBobTrackFromLookup,
+  selectBestAlbumForMaheshBabuFilm,
+  sortBobTracks,
+} from '../../src/utils/bob';
 import { StaleWhileRevalidateCache } from '../../server/homeCache';
 import { registerHomeRoutes } from '../../server/homeRoutes';
 import {
@@ -323,6 +336,7 @@ import {
   canViewPlaylist,
   generateJamRoomCode,
   generatePlaylistInviteCode,
+  isStrictPlaylistOwner,
   MAX_JAM_PARTICIPANTS,
   MAX_PLAYLIST_COLLABORATORS,
   MAX_PLAYLIST_TRACKS,
@@ -395,6 +409,16 @@ import {
   runArtistReleaseCheckCycle,
 } from '../../server/releaseMonitor';
 import { registerFeatureRoutes } from '../../server/featureRoutes';
+import {
+  ALLU_ARJUN_SEED_FILMS,
+  dedupeBhaaiTracks,
+  formatBhaaiSongTitle,
+  groupBhaaiByMovie,
+  isDiscoverableAlluArjunTeluguAlbum,
+  normalizeBhaaiTrackFromLookup,
+  selectBestAlbumForAlluArjunFilm,
+  sortBhaaiTracks,
+} from '../../src/utils/bhaai';
 
 test('formatDuration formats valid and invalid seconds consistently', () => {
   assert.equal(formatDuration(0), '0:00');
@@ -8256,11 +8280,16 @@ test('Feature HTTP routes enforce accepted-friend Blends, hide-badges privacy, Q
 
 test('Rebelwood chip config, film-to-soundtrack matching, dub/remix/BGM filtering, sorting, and movie grouping work cleanly', () => {
   assert.deepEqual(FOUR_INDUSTRIES, ['tollywood', 'bollywood', 'kollywood', 'sandalwood']);
-  assert.equal(INDUSTRY_OPTIONS.length, 6);
+  assert.equal(INDUSTRY_OPTIONS.length, 8);
   assert.equal(INDUSTRY_OPTIONS[4]?.id, 'sandalwood');
   assert.equal(INDUSTRY_OPTIONS[5]?.id, 'rebelwood');
   assert.equal(INDUSTRY_OPTIONS[5]?.sectionTitle, 'Trending in Rebelwood');
+  assert.equal(INDUSTRY_OPTIONS[6]?.id, 'bhaai');
+  assert.equal(INDUSTRY_OPTIONS[6]?.label, 'bhAAi');
+  assert.equal(INDUSTRY_OPTIONS[6]?.sectionTitle, 'Trending in bhAAi');
+  assert.equal(INDUSTRY_OPTIONS[7]?.id, 'bob');
   assert.equal(normalizeIndustryFilter('rebelwood'), 'rebelwood');
+  assert.equal(normalizeIndustryFilter('bhAAi'), 'bhaai');
 
   const billaFilm = PRABHAS_SEED_FILMS.find((f) => f.canonicalTitle === 'Billa')!;
   const bestBilla = selectBestAlbumForSeedFilm(
@@ -8755,6 +8784,1235 @@ test('Rebelwood server cache uses 24h TTL, 0 YouTube search calls, stale fallbac
     clearIndustryTrendingCacheForTest();
   }
 });
+
+test('bhAAi Allu Arjun filmography matching, Telugu original priority, composer attribution, and deduplication work cleanly', () => {
+  const requiredFilms = [
+    'Pushpa: The Rise',
+    'Pushpa 2: The Rule',
+    'Ala Vaikunthapurramuloo',
+    'Sarrainodu',
+    'DJ (Duvvada Jagannadham)',
+    'Race Gurram',
+    'S/O Satyamurthy',
+    'Julayi',
+    'Arya',
+    'Arya 2',
+    'Desamuduru',
+    'Parugu',
+    'Vedam',
+    'Rudhramadevi',
+  ];
+  for (const title of requiredFilms) {
+    assert.ok(
+      ALLU_ARJUN_SEED_FILMS.some((f) => f.canonicalTitle === title),
+      `Missing Allu Arjun seed film: ${title}`
+    );
+  }
+
+  const pushpaFilm = ALLU_ARJUN_SEED_FILMS.find((f) => f.canonicalTitle === 'Pushpa: The Rise')!;
+  const bestPushpa = selectBestAlbumForAlluArjunFilm(
+    [
+      {
+        collectionId: 9101,
+        collectionName: 'Pushpa: The Rise (Hindi)',
+        artistName: 'Devi Sri Prasad',
+        primaryGenreName: 'Bollywood',
+        releaseDate: '2021-12-16T00:00:00Z',
+        trackCount: 5,
+      },
+      {
+        collectionId: 9102,
+        collectionName: 'Pushpa - The Rise (Telugu) [Original Motion Picture Soundtrack]',
+        artistName: 'Devi Sri Prasad',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2021-12-16T00:00:00Z',
+        trackCount: 5,
+      },
+    ],
+    pushpaFilm
+  );
+  assert.equal(bestPushpa?.collectionId, 9102);
+
+  // Reject Arya collision with unrelated Tamil film Arya when composer/year mismatch
+  const aryaFilm = ALLU_ARJUN_SEED_FILMS.find((f) => f.canonicalTitle === 'Arya')!;
+  const bestArya = selectBestAlbumForAlluArjunFilm(
+    [
+      {
+        collectionId: 9103,
+        collectionName: 'Arya (Tamil)',
+        artistName: 'Mani Sharma',
+        primaryGenreName: 'Tamil',
+        releaseDate: '2007-07-01T00:00:00Z',
+        trackCount: 6,
+      },
+      {
+        collectionId: 9104,
+        collectionName: 'Arya (Original Motion Picture Soundtrack)',
+        artistName: 'Devi Sri Prasad',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2004-05-07T00:00:00Z',
+        trackCount: 6,
+      },
+    ],
+    aryaFilm
+  );
+  assert.equal(bestArya?.collectionId, 9104);
+
+  assert.equal(
+    isDiscoverableAlluArjunTeluguAlbum(
+      {
+        collectionId: 9105,
+        collectionName: 'AA22xA6 (Original Motion Picture Soundtrack)',
+        artistName: 'Allu Arjun & Sai Abhyankkar',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2026-06-15T00:00:00Z',
+      },
+      new Set(['pushpa: the rise'])
+    ).accepted,
+    true
+  );
+  assert.equal(
+    isDiscoverableAlluArjunTeluguAlbum(
+      {
+        collectionId: 9106,
+        collectionName: 'Allu Arjun Hindi Hits',
+        artistName: 'Various Artists',
+        primaryGenreName: 'Hindi',
+        releaseDate: '2024-01-01T00:00:00Z',
+      },
+      new Set()
+    ).accepted,
+    false
+  );
+  assert.equal(
+    isDiscoverableAlluArjunTeluguAlbum(
+      {
+        collectionId: 9107,
+        collectionName: "Allu Arjun's Alluring Ladies (Original Motion Picture Soundtrack)",
+        artistName: 'Various Artists',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2019-01-01T00:00:00Z',
+      },
+      new Set()
+    ).accepted,
+    false
+  );
+
+  assert.equal(
+    formatBhaaiSongTitle('Oo Antava Oo Oo Antava (From "Pushpa: The Rise") [Telugu]', 'Pushpa: The Rise'),
+    'Oo Antava Oo Oo Antava (From "Pushpa: The Rise")'
+  );
+
+  const dspTrack = normalizeBhaaiTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 12001,
+      collectionId: 9102,
+      trackName: 'Srivalli',
+      artistName: 'Sid Sriram & Devi Sri Prasad',
+      collectionName: 'Pushpa - The Rise (Telugu)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa/100x100bb.jpg',
+      releaseDate: '2021-12-16T00:00:00Z',
+      trackTimeMillis: 221_000,
+    },
+    movieTitle: 'Pushpa: The Rise',
+    movieYear: 2021,
+    fallbackComposers: ['Devi Sri Prasad'],
+    itunesRank: 1,
+  });
+  const dupSrivalli = normalizeBhaaiTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 12002,
+      collectionId: 9102,
+      trackName: 'Srivalli (Telugu)',
+      artistName: 'Sid Sriram',
+      collectionName: 'Pushpa: The Rise',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa/100x100bb.jpg',
+      releaseDate: '2021-12-16T00:00:00Z',
+      trackTimeMillis: 221_000,
+    },
+    movieTitle: 'Pushpa: The Rise',
+    movieYear: 2021,
+    fallbackComposers: ['Devi Sri Prasad'],
+    itunesRank: 2,
+  });
+  const rejectedRemix = normalizeBhaaiTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 12003,
+      collectionId: 9102,
+      trackName: 'Srivalli (8D LoFi Remix)',
+      artistName: 'Remix DJ',
+      collectionName: 'Pushpa: The Rise',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa/100x100bb.jpg',
+      releaseDate: '2021-12-16T00:00:00Z',
+      trackTimeMillis: 221_000,
+    },
+    movieTitle: 'Pushpa: The Rise',
+    movieYear: 2021,
+    fallbackComposers: ['Devi Sri Prasad'],
+    itunesRank: 3,
+  });
+  const thamanTrack = normalizeBhaaiTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 12004,
+      collectionId: 9108,
+      trackName: 'Butta Bomma',
+      artistName: 'Armaan Malik',
+      collectionName: 'Ala Vaikunthapurramuloo',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/ala/100x100bb.jpg',
+      releaseDate: '2020-01-10T00:00:00Z',
+      trackTimeMillis: 198_000,
+    },
+    movieTitle: 'Ala Vaikunthapurramuloo',
+    movieYear: 2020,
+    fallbackComposers: ['Thaman S'],
+    itunesRank: 1,
+  });
+
+  assert.ok(dspTrack);
+  assert.equal(dspTrack.composer, 'Devi Sri Prasad');
+  assert.equal(dspTrack.movieTitle, 'Pushpa: The Rise');
+  assert.equal(rejectedRemix, null);
+  assert.ok(dupSrivalli);
+  assert.ok(thamanTrack);
+  assert.equal(thamanTrack.composer, 'Thaman S');
+
+  const deduped = dedupeBhaaiTracks([dspTrack, dupSrivalli, thamanTrack]);
+  assert.equal(deduped.length, 2);
+  const sorted = sortBhaaiTracks(deduped, 'latest');
+  assert.equal(sorted[0].movieTitle, 'Pushpa: The Rise');
+  assert.equal(sorted[1].movieTitle, 'Ala Vaikunthapurramuloo');
+
+  // Popular sort ranks higher-playCount tracks ahead of newer releases
+  const boostedAla: Track = { ...thamanTrack, playCount: 950_000 };
+  const sortedPop = sortBhaaiTracks([dspTrack, boostedAla], 'popular');
+  assert.equal(sortedPop[0].movieTitle, 'Ala Vaikunthapurramuloo');
+  assert.equal(sortedPop[1].movieTitle, 'Pushpa: The Rise');
+
+  // By Movie grouping creates separate soundtrack cards sorted by latest or popular
+  const latestGroups = groupBhaaiByMovie([dspTrack, boostedAla], 'latest');
+  assert.equal(latestGroups.length, 2);
+  assert.equal(latestGroups[0].movieTitle, 'Pushpa: The Rise');
+  assert.equal(latestGroups[0].composer, 'Devi Sri Prasad');
+  assert.equal(latestGroups[1].movieTitle, 'Ala Vaikunthapurramuloo');
+  assert.equal(latestGroups[1].composer, 'Thaman S');
+
+  const popularGroups = groupBhaaiByMovie([dspTrack, boostedAla], 'popular');
+  assert.equal(popularGroups[0].movieTitle, 'Ala Vaikunthapurramuloo');
+  assert.equal(popularGroups[1].movieTitle, 'Pushpa: The Rise');
+});
+
+test('bhAAi server cache uses 24h TTL, 0 YouTube search calls, stale fallback, blocked filtering, and /api/home/trending?industry=bhaai', async () => {
+  clearIndustryTrendingCacheForTest();
+  const origFetch = globalThis.fetch;
+  const prevYtKey = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = 'bhaai-test-yt-key';
+  const youtubeCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    if (urlStr.includes('googleapis.com/youtube')) {
+      youtubeCalls.push(urlStr);
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  let albumSearches = 0;
+  let shouldFailItunes = false;
+  const mockSearchAlbums = async (term: string) => {
+    albumSearches += 1;
+    if (shouldFailItunes) throw new Error('iTunes offline');
+    const lower = term.toLowerCase();
+    if (lower.includes('pushpa 2')) {
+      return [
+        {
+          collectionId: 6101,
+          collectionName: 'Pushpa 2 The Rule (Original Motion Picture Soundtrack)',
+          artistName: 'Devi Sri Prasad',
+          primaryGenreName: 'Telugu',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa2/100x100bb.jpg',
+          releaseDate: '2024-12-05T00:00:00Z',
+          trackCount: 6,
+        },
+      ];
+    }
+    if (lower.includes('ala vaikunthapurramuloo')) {
+      return [
+        {
+          collectionId: 6102,
+          collectionName: 'Ala Vaikunthapurramuloo (Original Motion Picture Soundtrack)',
+          artistName: 'Thaman S',
+          primaryGenreName: 'Telugu',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/ala/100x100bb.jpg',
+          releaseDate: '2020-01-10T00:00:00Z',
+          trackCount: 7,
+        },
+      ];
+    }
+    return [];
+  };
+
+  const mockLookupTracks = async (collectionId: number) => {
+    if (shouldFailItunes) throw new Error('iTunes offline');
+    if (collectionId === 6101) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 8101,
+          collectionId: 6101,
+          trackName: 'Kissik',
+          artistName: 'Sublahshini & Devi Sri Prasad',
+          collectionName: 'Pushpa 2 The Rule (Telugu)',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa2/100x100bb.jpg',
+          releaseDate: '2024-12-05T00:00:00Z',
+          trackTimeMillis: 245_000,
+        },
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 8102,
+          collectionId: 6101,
+          trackName: 'Pushpa 2 Climax (Original Background Score)',
+          artistName: 'Sam CS',
+          collectionName: 'Pushpa 2 The Rule',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pushpa2/100x100bb.jpg',
+          releaseDate: '2024-12-05T00:00:00Z',
+          trackTimeMillis: 120_000,
+        },
+      ];
+    }
+    if (collectionId === 6102) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 8201,
+          collectionId: 6102,
+          trackName: 'Ramuloo Ramulaa',
+          artistName: 'Anurag Kulkarni & Mangli',
+          collectionName: 'Ala Vaikunthapurramuloo',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/ala/100x100bb.jpg',
+          releaseDate: '2020-01-10T00:00:00Z',
+          trackTimeMillis: 252_000,
+        },
+      ];
+    }
+    return [];
+  };
+
+  try {
+    const t0 = 1_750_000_000_000;
+    const first = await fetchIndustryTrendingFeed('bhaai', {
+      nowMs: t0,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(first.industry, 'bhaai');
+    assert.equal(first.tracks.length, 2);
+    assert.equal(first.tracks[0].movieTitle, 'Pushpa 2: The Rule');
+    assert.equal(first.tracks[0].composer, 'Devi Sri Prasad');
+    assert.equal(first.tracks[1].movieTitle, 'Ala Vaikunthapurramuloo');
+    assert.equal(first.tracks[1].composer, 'Thaman S');
+    assert.equal(youtubeCalls.length, 0, 'bhAAi must make ZERO YouTube search calls');
+
+    const searchesBeforeHit = albumSearches;
+    const cached = await fetchIndustryTrendingFeed('bhaai', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS - 60_000,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(cached.fromCache, true);
+    assert.equal(albumSearches, searchesBeforeHit);
+    assert.equal(cached.tracks.length, 2);
+
+    const snapshot = exportIndustryTrendingCache();
+    assert.ok(snapshot.bhaai && snapshot.bhaai.tracks.length === 3);
+    clearIndustryTrendingCacheForTest();
+    assert.equal(hydrateIndustryTrendingCache(snapshot), 1);
+
+    shouldFailItunes = true;
+    const staleRes = await fetchIndustryTrendingFeed('bhaai', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS + 10_000,
+      forceRefresh: true,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(staleRes.tracks.length, 2);
+
+    const filtered = filterBlockedTracks(staleRes.tracks, [
+      {
+        id: 'blk-bhaai-1',
+        kind: 'song',
+        targetKey: 'song:meta:kissik',
+        title: 'Kissik',
+        artistName: null,
+        blockedBy: 'admin',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].movieTitle, 'Ala Vaikunthapurramuloo');
+
+    // Verify HTTP endpoint /api/home/trending?industry=bhaai
+    const app = express();
+    registerHomeRoutes(app, {
+      attachOptionalAuth: (_req, _res, next) => next(),
+      rateLimit: () => (_req, _res, next) => next(),
+    });
+    const httpSrv = http.createServer(app);
+    await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (httpSrv.address() as { port: number }).port;
+      const resp = await origFetch(`http://127.0.0.1:${port}/api/home/trending?industry=bhaai`);
+      assert.equal(resp.status, 200);
+      const json = (await resp.json()) as { industry: string; tracks: Track[] };
+      assert.equal(json.industry, 'bhaai');
+      assert.equal(json.tracks.length, 2);
+      assert.equal(json.tracks[0].composer, 'Devi Sri Prasad');
+
+      const respBgm = await origFetch(
+        `http://127.0.0.1:${port}/api/home/trending?industry=bhaai&includeBgm=1&sort=popular`
+      );
+      assert.equal(respBgm.status, 200);
+      const jsonBgm = (await respBgm.json()) as { industry: string; tracks: Track[] };
+      assert.equal(jsonBgm.industry, 'bhaai');
+      assert.equal(jsonBgm.tracks.length, 3);
+      assert.equal(jsonBgm.tracks.some((t) => Boolean(t.isBgm)), true);
+    } finally {
+      await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = prevYtKey;
+    clearIndustryTrendingCacheForTest();
+  }
+});
+
+test('Private Playlists, User Ownership, Jam WebSocket Security, and RLS Migration enforce strict isolation', async () => {
+  // 1. Verify RLS migration enforces private-by-default and strict owner_id checks
+  const migrationSql = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/0014_private_playlists_jam_security.sql'),
+    'utf8'
+  );
+  assert.match(migrationSql, /alter table if exists public\.playlists\s+alter column is_public set default false/i);
+  assert.match(migrationSql, /alter table if exists public\.user_preferences\s+alter column public_playlists_default set default false/i);
+  assert.match(migrationSql, /CREATE POLICY "Owner reads own private playlists"[\s\S]*owner_id::text = auth\.uid\(\)::text/i);
+  assert.match(migrationSql, /CREATE POLICY "Owner updates own private playlists"[\s\S]*is_public = FALSE/i);
+  assert.match(migrationSql, /CREATE POLICY "Owner manages playlist collaborators"[\s\S]*role = 'owner'/i);
+  assert.match(migrationSql, /CREATE POLICY "Active jam members read and send messages"/i);
+
+  // 2. Verify sanitizePersistedCatalog & strict owner helper
+  const sanitized = sanitizePersistedCatalog({
+    ...createEmptyDatabase(),
+    users: [
+      {
+        id: 'u-a',
+        email: 'ua@aurix.local',
+        username: 'ua',
+        displayName: 'User A',
+        passwordHash: 'hash-a',
+        roles: ['listener'],
+        isAdmin: false,
+        isSuspended: false,
+        isOnline: true,
+        favouriteGenres: [],
+        avatarUrl: '',
+        bio: '',
+        preferences: {
+          appearOnline: true,
+          showListeningActivity: 'friends',
+          allowFriendRequests: 'everyone',
+          allowJamInvites: 'friends',
+          publicPlaylistsDefault: false,
+          privateSession: false,
+          hideBadgesFromFriends: false,
+          keepScreenOn: false,
+          pushEnabled: false,
+          notifyFriendRequests: true,
+          notifyJamInvites: true,
+          notifyArtistReleases: true,
+        },
+        preferredArtists: [],
+        notInterestedTrackIds: [],
+        notInterestedArtists: [],
+        tasteOnboardingCompleted: true,
+        currentTrackId: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    playlists: [
+      {
+        id: 'pl-legacy',
+        title: 'Legacy Shared',
+        description: '',
+        ownerId: 'u-a',
+        ownerName: 'User A',
+        coverUrl: '',
+        trackIds: [],
+        isPublic: true,
+        isCollaborative: true,
+        inviteCode: 'secret-code',
+        collaborators: [{ userId: 'u-b', username: 'userb', displayName: 'User B', avatarUrl: '', joinedAt: '2026-01-01T00:00:00Z', role: 'collaborator' }],
+        likeCount: 0,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+  });
+  assert.equal(sanitized.cleaned.playlists[0].isPublic, false);
+  assert.equal(sanitized.cleaned.playlists[0].isCollaborative, false);
+  assert.equal(sanitized.cleaned.playlists[0].inviteCode, null);
+  assert.equal(isStrictPlaylistOwner(sanitized.cleaned.playlists[0], 'u-a'), true);
+  assert.equal(isStrictPlaylistOwner(sanitized.cleaned.playlists[0], 'u-b'), false);
+  assert.equal(isStrictPlaylistOwner(sanitized.cleaned.playlists[0], undefined), false);
+
+  // 3. Full HTTP + WebSocket security verification between User A and User B
+  const usersBackup = aurixDb.state.users;
+  const playlistsBackup = aurixDb.state.playlists;
+  const jamRoomsBackup = aurixDb.state.jamRooms;
+  const tracksBackup = aurixDb.state.tracks;
+  const friendshipsBackup = aurixDb.state.friendships;
+
+  let srv: http.Server | null = null;
+  let wsA: WebSocket | null = null;
+  let wsB: WebSocket | null = null;
+  let wsAnon: WebSocket | null = null;
+
+  try {
+    const pwHash = await hashPasswordBcrypt('AurixSecure123!');
+    const uA: StoredUser = {
+      id: 'usr-sec-a',
+      email: 'usera@aurix.local',
+      username: 'usera_sec',
+      displayName: 'User A',
+      passwordHash: pwHash,
+      roles: ['listener'],
+      isAdmin: false,
+      isSuspended: false,
+      isOnline: true,
+      favouriteGenres: [],
+      avatarUrl: '',
+      bio: '',
+      preferences: {
+        appearOnline: true,
+        showListeningActivity: 'friends',
+        allowFriendRequests: 'everyone',
+        allowJamInvites: 'friends',
+        publicPlaylistsDefault: false,
+        privateSession: false,
+        hideBadgesFromFriends: false,
+        keepScreenOn: false,
+        pushEnabled: false,
+        notifyFriendRequests: true,
+        notifyJamInvites: true,
+        notifyArtistReleases: true,
+      },
+      preferredArtists: [],
+      notInterestedTrackIds: [],
+      notInterestedArtists: [],
+      tasteOnboardingCompleted: true,
+      currentTrackId: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const uB: StoredUser = {
+      ...uA,
+      id: 'usr-sec-b',
+      email: 'userb@aurix.local',
+      username: 'userb_sec',
+      displayName: 'User B',
+    };
+    const sampleTrack: Track = {
+      id: 'trk-sec-1',
+      title: 'Private Test Track',
+      artistId: 'art-1',
+      artistName: 'Test Artist',
+      albumId: 'alb-1',
+      albumTitle: 'Test Album',
+      durationSeconds: 180,
+      audioUrl: '',
+      youtubeVideoId: 'dQw4w9WgXcQ',
+      coverUrl: 'https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      genre: 'Indie',
+      moods: [],
+      region: 'India',
+      playCount: 10,
+      isTrending: false,
+      approvalStatus: 'approved',
+      isExternal: false,
+      externalSource: 'AURIX',
+      rights: { licenseType: 'Licensed', rightsHolder: 'Test', territories: ['ALL'], verified: true },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const playlistA: Playlist = {
+      id: 'pl-sec-a',
+      title: 'User A Private Mix',
+      description: 'Secret personal songs',
+      ownerId: uA.id,
+      ownerName: uA.displayName,
+      coverUrl: sampleTrack.coverUrl,
+      trackIds: [sampleTrack.id],
+      isPublic: false,
+      isCollaborative: false,
+      inviteCode: null,
+      collaborators: [],
+      revision: 1,
+      likeCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const privateJamRoom: JamRoom = {
+      id: 'jam-sec-1',
+      roomCode: 'PRIV-99',
+      name: 'User A Invite Jam',
+      hostId: uA.id,
+      hostName: uA.displayName,
+      isPublic: false,
+      allowParticipantControls: false,
+      isActive: true,
+      playback: {
+        currentTrackId: sampleTrack.id,
+        isPlaying: false,
+        positionSeconds: 0,
+        startedAtMs: Date.now(),
+        serverTimeMs: Date.now(),
+      },
+      activeTrack: sampleTrack,
+      participants: [
+        {
+          userId: uA.id,
+          username: uA.username,
+          displayName: uA.displayName,
+          avatarUrl: '',
+          isHost: true,
+          joinedAt: new Date().toISOString(),
+        },
+      ],
+      queue: [],
+      messages: [],
+      skipVotes: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    aurixDb.state.users = [uA, uB];
+    aurixDb.state.tracks = [sampleTrack];
+    aurixDb.state.playlists = [playlistA];
+    aurixDb.state.jamRooms = [privateJamRoom];
+    aurixDb.state.friendships = [];
+
+    const app = express();
+    app.use(express.json());
+    const auth = createAuthManager({
+      sessionSecret: 'sec-test-secret-0123456789abcdef',
+      allowedOrigins: new Set(),
+      isProduction: false,
+    });
+    registerAuthRoutes(app, auth);
+    registerFeatureRoutes(app, {
+      auth,
+      rateLimit: () => (_req, _res, next) => next(),
+      resolvePublicOrigin: () => 'http://127.0.0.1:3000',
+      invalidateHomeFeedForUser: () => {},
+    });
+
+    srv = http.createServer(app);
+    attachJamWebSocketServer(srv, { auth });
+    await new Promise<void>((resolve) => srv!.listen(0, '127.0.0.1', resolve));
+    const port = (srv.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/ws/jam`;
+
+    const sessA = await auth.issueSessionToken(uA.id, 'bearer', { deviceName: 'A', ipAddress: '127.0.0.1' });
+    const sessB = await auth.issueSessionToken(uB.id, 'bearer', { deviceName: 'B', ipAddress: '127.0.0.1' });
+    const headersB = {
+      Authorization: `Bearer ${sessB.token}`,
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'AURIX-App',
+    };
+    const headersA = {
+      Authorization: `Bearer ${sessA.token}`,
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'AURIX-App',
+    };
+
+    // HTTP isolation checks
+    const bEditA = await fetch(`${baseUrl}/api/playlists/${playlistA.id}/tracks`, {
+      method: 'PUT',
+      headers: headersB,
+      body: JSON.stringify({ trackIds: [] }),
+    });
+    assert.equal(bEditA.status, 403);
+
+    const collabForbidden = await fetch(`${baseUrl}/api/playlists/${playlistA.id}/invite-link`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({}),
+    });
+    assert.equal(collabForbidden.status, 403);
+
+    // Buffered WebSocket message queues so concurrent broadcasts are never missed
+    const createMsgQueue = (ws: WebSocket) => {
+      const queue: Array<Record<string, unknown>> = [];
+      const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (parsed.type === 'jam:connected') return;
+        const waiter = waiters.shift();
+        if (waiter) waiter(parsed);
+        else queue.push(parsed);
+      });
+      return () =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const queued = queue.shift();
+          if (queued) {
+            resolve(queued);
+            return;
+          }
+          const timer = setTimeout(() => {
+            const idx = waiters.indexOf(onMsg);
+            if (idx >= 0) waiters.splice(idx, 1);
+            reject(new Error('WS timeout'));
+          }, 3000);
+          const onMsg = (msg: Record<string, unknown>) => {
+            clearTimeout(timer);
+            resolve(msg);
+          };
+          waiters.push(onMsg);
+        });
+    };
+
+    // Unauthenticated WS rejected on playlist:subscribe and jam:join
+    wsAnon = new WebSocket(wsUrl);
+    const nextAnon = createMsgQueue(wsAnon);
+    await new Promise<void>((r) => wsAnon!.once('open', r));
+    wsAnon.send(JSON.stringify({ type: 'playlist:subscribe', playlistId: playlistA.id, userId: uA.id }));
+    const anonPlErr = await nextAnon();
+    assert.equal(anonPlErr.type, 'jam:error');
+    assert.match(String(anonPlErr.error), /authentication required|sign in/i);
+
+    wsAnon.send(JSON.stringify({ type: 'jam:join', roomId: privateJamRoom.id, userId: uA.id }));
+    const anonJamErr = await nextAnon();
+    assert.equal(anonJamErr.type, 'jam:error');
+    assert.match(String(anonJamErr.error), /authentication required|sign in/i);
+
+    // Authenticated User B cannot subscribe to User A's private playlist
+    wsB = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${sessB.token}` } });
+    const nextB = createMsgQueue(wsB);
+    await new Promise<void>((r) => wsB!.once('open', r));
+    wsB.send(JSON.stringify({ type: 'playlist:subscribe', playlistId: playlistA.id, userId: uA.id }));
+    const bPlErr = await nextB();
+    assert.equal(bPlErr.type, 'jam:error');
+    assert.match(String(bPlErr.error), /private playlists can only be accessed|access denied/i);
+
+    // User B spoofing userId: uA.id is rejected immediately
+    wsB.send(JSON.stringify({ type: 'jam:join', roomId: privateJamRoom.id, userId: uA.id }));
+    const bSpoofErr = await nextB();
+    assert.equal(bSpoofErr.type, 'jam:error');
+    assert.match(String(bSpoofErr.error), /session user mismatch/i);
+
+    // User B with own userId cannot join private Jam Room without valid roomCode
+    wsB.send(JSON.stringify({ type: 'jam:join', roomId: privateJamRoom.id, userId: uB.id }));
+    const bNoCodeErr = await nextB();
+    assert.equal(bNoCodeErr.type, 'jam:error');
+    assert.match(String(bNoCodeErr.error), /invite code|private|not authorized/i);
+
+    // User B joins private Jam Room with valid roomCode -> authorized as uB.id
+    wsB.send(
+      JSON.stringify({
+        type: 'jam:join',
+        roomId: privateJamRoom.id,
+        roomCode: privateJamRoom.roomCode,
+        userId: uB.id,
+      })
+    );
+    const bJoinedState = await nextB();
+    assert.equal(bJoinedState.type, 'jam:state');
+    const joinedRoom = bJoinedState.room as JamRoom;
+    assert.ok(joinedRoom.participants.some((p) => p.userId === uB.id && !p.isHost));
+
+    // User A joins and removes User B -> User B receives jam:ended and loses room access immediately
+    wsA = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${sessA.token}` } });
+    const nextA = createMsgQueue(wsA);
+    await new Promise<void>((r) => wsA!.once('open', r));
+    wsA.send(JSON.stringify({ type: 'jam:join', roomId: privateJamRoom.id }));
+    await nextA(); // jam:state for A
+    await nextB(); // jam:state broadcast to B
+
+    wsA.send(JSON.stringify({ type: 'jam:remove-participant', targetUserId: uB.id }));
+    const bEndedMsg = await nextB();
+    assert.equal(bEndedMsg.type, 'jam:ended');
+
+    // User B sends chat after removal -> rejected
+    wsB.send(JSON.stringify({ type: 'jam:chat', content: 'Should fail after kick' }));
+    const bAfterKickErr = await nextB();
+    assert.equal(bAfterKickErr.type, 'jam:error');
+
+    // User B tries to rejoin private room without roomCode -> rejected
+    wsB.send(JSON.stringify({ type: 'jam:join', roomId: privateJamRoom.id }));
+    const bRejoinDenied = await nextB();
+    assert.equal(bRejoinDenied.type, 'jam:error');
+  } finally {
+    wsA?.close();
+    wsB?.close();
+    wsAnon?.close();
+    if (srv) await new Promise<void>((resolve) => srv!.close(() => resolve()));
+    aurixDb.state.users = usersBackup;
+    aurixDb.state.playlists = playlistsBackup;
+    aurixDb.state.jamRooms = jamRoomsBackup;
+    aurixDb.state.tracks = tracksBackup;
+    aurixDb.state.friendships = friendshipsBackup;
+    aurixDb.save();
+  }
+});
+
+test('Bob (Mahesh Babu) helpers select Telugu OSTs only, block dubs/collisions/compilations, sort, group, and preserve Rebelwood/bhAAi', () => {
+  // 1. Industry options include Rebelwood, bhAAi, and Bob independently
+  const labels = INDUSTRY_OPTIONS.map((o) => o.id);
+  assert.deepEqual(labels, [
+    'all',
+    'tollywood',
+    'bollywood',
+    'kollywood',
+    'sandalwood',
+    'rebelwood',
+    'bhaai',
+    'bob',
+  ]);
+  const bobOpt = INDUSTRY_OPTIONS.find((o) => o.id === 'bob');
+  assert.equal(bobOpt?.label, 'Bob');
+  assert.equal(bobOpt?.sectionTitle, 'Trending in Bob');
+
+  // 2. All requested Mahesh Babu films exist in seed catalog
+  const requiredMovies = [
+    'Pokiri',
+    'Okkadu',
+    'Athadu',
+    'Dookudu',
+    'Businessman',
+    'Srimanthudu',
+    '1: Nenokkadine',
+    'Aagadu',
+    'Seethamma Vakitlo Sirimalle Chettu',
+    'Bharat Ane Nenu',
+    'Maharshi',
+    'Sarileru Neekevvaru',
+    'Sarkaru Vaari Paata',
+    'Guntur Kaaram',
+  ];
+  const seedTitles = new Set(MAHESH_BABU_SEED_FILMS.map((f) => f.canonicalTitle));
+  for (const movie of requiredMovies) {
+    assert.ok(seedTitles.has(movie), `Expected ${movie} in MAHESH_BABU_SEED_FILMS`);
+  }
+
+  // 3. Reject Hindi/Tamil dubs and unrelated collision artists; select original Telugu OST
+  const pokiriFilm = MAHESH_BABU_SEED_FILMS.find((f) => f.canonicalTitle === 'Pokiri')!;
+  const chosenPokiri = selectBestAlbumForMaheshBabuFilm(
+    [
+      {
+        collectionId: 9101,
+        collectionName: 'Pokiri (Hindi) (Original Motion Picture Soundtrack)',
+        artistName: 'Mani Sharma',
+        primaryGenreName: 'Bollywood',
+        releaseDate: '2006-05-01T00:00:00Z',
+        trackCount: 6,
+      },
+      {
+        collectionId: 9102,
+        collectionName: 'Pokkiri (Tamil Original Motion Picture Soundtrack)',
+        artistName: 'Mani Sharma',
+        primaryGenreName: 'Tamil',
+        releaseDate: '2007-01-12T00:00:00Z',
+        trackCount: 6,
+      },
+      {
+        collectionId: 9103,
+        collectionName: 'Pokiri (Original Motion Picture Soundtrack)',
+        artistName: 'Mani Sharma',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2006-04-28T00:00:00Z',
+        trackCount: 6,
+      },
+    ],
+    pokiriFilm
+  );
+  assert.equal(chosenPokiri?.collectionId, 9103);
+
+  const arjunFilm = MAHESH_BABU_SEED_FILMS.find((f) => f.canonicalTitle === 'Arjun')!;
+  assert.equal(
+    selectBestAlbumForMaheshBabuFilm(
+      [
+        {
+          collectionId: 9104,
+          collectionName: 'Arjun Reddy',
+          artistName: 'Allu Arjun',
+          primaryGenreName: 'Telugu',
+          releaseDate: '2017-08-01T00:00:00Z',
+          trackCount: 7,
+        },
+      ],
+      arjunFilm
+    ),
+    null
+  );
+
+  // 4. Discovery guard rejects compilations/dubs and accepts new Telugu Mahesh Babu OST
+  assert.equal(isBobCompilationTitle('Superstar Mahesh Babu Hits'), true);
+  assert.equal(isBobCompilationTitle("Mahesh Babu's Melodies"), true);
+  const known = new Set(MAHESH_BABU_SEED_FILMS.map((f) => f.canonicalTitle.toLowerCase()));
+  assert.equal(
+    isDiscoverableMaheshBabuTeluguAlbum(
+      {
+        collectionId: 9105,
+        collectionName: 'Superstar Mahesh Babu Greatest Hits',
+        artistName: 'Mahesh Babu',
+        primaryGenreName: 'Telugu',
+        releaseDate: '2025-01-01T00:00:00Z',
+      },
+      known
+    ).accepted,
+    false
+  );
+  const discoveredNew = isDiscoverableMaheshBabuTeluguAlbum(
+    {
+      collectionId: 9106,
+      collectionName: 'Varanasi (Original Motion Picture Soundtrack)',
+      artistName: 'M. M. Keeravani & Mahesh Babu',
+      primaryGenreName: 'Telugu',
+      releaseDate: '2027-03-01T00:00:00Z',
+      trackCount: 5,
+    },
+    known
+  );
+  assert.equal(discoveredNew.accepted, true);
+  assert.equal(discoveredNew.canonicalTitle, 'Varanasi');
+
+  // 5. Track normalization preserves composer + singer + BGM classification + dedupe/sort/group
+  const t1 = normalizeBobTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 10001,
+      collectionId: 9201,
+      trackName: 'Kurchi Madathapetti',
+      artistName: 'Sahithi Chaganti & Sri Krishna',
+      collectionName: 'Guntur Kaaram (Original Motion Picture Soundtrack)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/gk/100x100bb.jpg',
+      releaseDate: '2024-01-12T00:00:00Z',
+      trackTimeMillis: 215_000,
+    },
+    movieTitle: 'Guntur Kaaram',
+    movieYear: 2024,
+    fallbackComposers: ['Thaman S'],
+    itunesRank: 1,
+  })!;
+  const t1Dup = normalizeBobTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 10002,
+      collectionId: 9201,
+      trackName: 'Kurchi Madathapetti (Lyrical)',
+      artistName: 'Sahithi Chaganti & Sri Krishna',
+      collectionName: 'Guntur Kaaram',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/gk/100x100bb.jpg',
+      releaseDate: '2024-01-12T00:00:00Z',
+      trackTimeMillis: 215_000,
+    },
+    movieTitle: 'Guntur Kaaram',
+    movieYear: 2024,
+    fallbackComposers: ['Thaman S'],
+    itunesRank: 8,
+  })!;
+  const tBgm = normalizeBobTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 10003,
+      collectionId: 9202,
+      trackName: 'Athadu Theme (Original Background Score)',
+      artistName: 'Mani Sharma',
+      collectionName: 'Athadu (Original Score)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/athadu/100x100bb.jpg',
+      releaseDate: '2005-08-10T00:00:00Z',
+      trackTimeMillis: 140_000,
+    },
+    movieTitle: 'Athadu',
+    movieYear: 2005,
+    fallbackComposers: ['Mani Sharma'],
+    itunesRank: 4,
+  })!;
+  const tOldHit = normalizeBobTrackFromLookup({
+    item: {
+      wrapperType: 'track',
+      kind: 'song',
+      trackId: 10004,
+      collectionId: 9103,
+      trackName: 'Dole Dole',
+      artistName: 'Ranjith & Suchitra',
+      collectionName: 'Pokiri (Original Motion Picture Soundtrack)',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pokiri/100x100bb.jpg',
+      releaseDate: '2006-04-28T00:00:00Z',
+      trackTimeMillis: 260_000,
+    },
+    movieTitle: 'Pokiri',
+    movieYear: 2006,
+    fallbackComposers: ['Mani Sharma'],
+    itunesRank: 1,
+  })!;
+  tOldHit.playCount = 250_000;
+
+  assert.equal(t1.composer, 'Thaman S');
+  assert.equal(t1.isBgm, false);
+  assert.equal(tBgm.isBgm, true);
+
+  const deduped = dedupeBobTracks([t1, t1Dup, tBgm, tOldHit]);
+  assert.equal(deduped.length, 3);
+
+  const latestSorted = sortBobTracks(deduped, 'latest');
+  assert.equal(latestSorted[0].movieTitle, 'Guntur Kaaram');
+  assert.equal(latestSorted[2].movieTitle, 'Athadu');
+
+  const popularSorted = sortBobTracks(deduped, 'popular');
+  assert.equal(popularSorted[0].movieTitle, 'Pokiri');
+
+  const grouped = groupBobByMovie([t1, tOldHit], 'latest');
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].movieTitle, 'Guntur Kaaram');
+  assert.equal(grouped[0].composer, 'Thaman S');
+  assert.equal(grouped[1].composer, 'Mani Sharma');
+});
+
+test('Bob trending pipeline builds Mahesh Babu Telugu catalog with zero YouTube search, caches 24h, toggles BGM, sorts popular, and serves HTTP endpoint', async () => {
+  clearIndustryTrendingCacheForTest();
+  const prevYtKey = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = 'fake-key-for-bob-unit-test';
+  const origFetch = globalThis.fetch;
+  const youtubeCalls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('googleapis.com/youtube')) {
+      youtubeCalls.push(urlStr);
+      throw new Error(`YouTube Search must NOT be called for Bob: ${urlStr}`);
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  let albumSearches = 0;
+  let shouldFailItunes = false;
+
+  const mockSearchAlbums = async (term: string): Promise<Array<{
+    collectionId: number;
+    collectionName: string;
+    artistName: string;
+    primaryGenreName?: string;
+    releaseDate?: string;
+    artworkUrl100?: string;
+    trackCount?: number;
+  }>> => {
+    albumSearches += 1;
+    if (shouldFailItunes) throw new Error('Simulated iTunes failure');
+    if (/guntur kaaram/i.test(term)) {
+      return [
+        {
+          collectionId: 7101,
+          collectionName: 'Guntur Kaaram (Original Motion Picture Soundtrack)',
+          artistName: 'Thaman S',
+          primaryGenreName: 'Telugu',
+          releaseDate: '2024-01-12T00:00:00Z',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/gk/100x100bb.jpg',
+          trackCount: 5,
+        },
+        {
+          collectionId: 7199,
+          collectionName: 'Guntur Kaaram (Hindi)',
+          artistName: 'Thaman S',
+          primaryGenreName: 'Bollywood',
+          releaseDate: '2024-01-12T00:00:00Z',
+          trackCount: 5,
+        },
+      ];
+    }
+    if (/pokiri/i.test(term)) {
+      return [
+        {
+          collectionId: 7102,
+          collectionName: 'Pokiri',
+          artistName: 'Mani Sharma',
+          primaryGenreName: 'Telugu',
+          releaseDate: '2006-04-28T00:00:00Z',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pokiri/100x100bb.jpg',
+          trackCount: 6,
+        },
+      ];
+    }
+    if (/mahesh babu/i.test(term)) {
+      return [
+        {
+          collectionId: 7188,
+          collectionName: "Mahesh Babu's All-Time Hits",
+          artistName: 'Mahesh Babu',
+          primaryGenreName: 'Telugu',
+          releaseDate: '2023-05-01T00:00:00Z',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/hits/100x100bb.jpg',
+          trackCount: 10,
+        },
+      ];
+    }
+    return [];
+  };
+
+  const mockLookupTracks = async (collectionId: number) => {
+    if (shouldFailItunes) throw new Error('Simulated iTunes lookup failure');
+    if (collectionId === 7101) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 9101,
+          collectionId: 7101,
+          trackName: 'Kurchi Madathapetti',
+          artistName: 'Sahithi Chaganti & Sri Krishna',
+          collectionName: 'Guntur Kaaram',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/gk/100x100bb.jpg',
+          releaseDate: '2024-01-12T00:00:00Z',
+          trackTimeMillis: 215_000,
+        },
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 9102,
+          collectionId: 7101,
+          trackName: 'Ramana Aei (Original Background Score)',
+          artistName: 'Thaman S',
+          collectionName: 'Guntur Kaaram',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/gk/100x100bb.jpg',
+          releaseDate: '2024-01-12T00:00:00Z',
+          trackTimeMillis: 120_000,
+        },
+      ];
+    }
+    if (collectionId === 7102) {
+      return [
+        {
+          wrapperType: 'track',
+          kind: 'song',
+          trackId: 9201,
+          collectionId: 7102,
+          trackName: 'Gala Gala Paruthunna',
+          artistName: 'Nihal',
+          collectionName: 'Pokiri',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/pokiri/100x100bb.jpg',
+          releaseDate: '2006-04-28T00:00:00Z',
+          trackTimeMillis: 256_000,
+        },
+      ];
+    }
+    return [];
+  };
+
+  try {
+    assert.equal(normalizeIndustryFilter('Bob'), 'bob');
+    assert.equal(normalizeIndustryFilter('Mahesh Babu'), 'bob');
+
+    const t0 = 1_750_500_000_000;
+    const first = await fetchIndustryTrendingFeed('bob', {
+      nowMs: t0,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(first.industry, 'bob');
+    assert.equal(first.tracks.length, 2);
+    assert.equal(first.tracks[0].movieTitle, 'Guntur Kaaram');
+    assert.equal(first.tracks[0].composer, 'Thaman S');
+    assert.equal(first.tracks[1].movieTitle, 'Pokiri');
+    assert.equal(first.tracks[1].composer, 'Mani Sharma');
+    assert.equal(youtubeCalls.length, 0, 'Bob must make ZERO YouTube search calls');
+
+    const searchesBeforeHit = albumSearches;
+    const cached = await fetchIndustryTrendingFeed('bob', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS - 60_000,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(cached.fromCache, true);
+    assert.equal(albumSearches, searchesBeforeHit);
+    assert.equal(cached.tracks.length, 2);
+
+    const snapshot = exportIndustryTrendingCache();
+    assert.ok(snapshot.bob && snapshot.bob.tracks.length === 3);
+    clearIndustryTrendingCacheForTest();
+    assert.equal(hydrateIndustryTrendingCache(snapshot), 1);
+
+    shouldFailItunes = true;
+    const staleRes = await fetchIndustryTrendingFeed('bob', {
+      nowMs: t0 + REBELWOOD_CACHE_TTL_MS + 10_000,
+      forceRefresh: true,
+      fetchItunesAlbums: mockSearchAlbums,
+      fetchItunesAlbumTracks: mockLookupTracks,
+    });
+    assert.equal(staleRes.tracks.length, 2);
+
+    const filtered = filterBlockedTracks(staleRes.tracks, [
+      {
+        id: 'blk-bob-1',
+        kind: 'song',
+        targetKey: 'song:meta:kurchi-madathapetti',
+        title: 'Kurchi Madathapetti',
+        artistName: null,
+        blockedBy: 'admin',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].movieTitle, 'Pokiri');
+
+    // Verify HTTP endpoints /api/home/trending?industry=bob and ?includeBgm=1&sort=popular
+    const app = express();
+    registerHomeRoutes(app, {
+      attachOptionalAuth: (_req, _res, next) => next(),
+      rateLimit: () => (_req, _res, next) => next(),
+    });
+    const httpSrv = http.createServer(app);
+    await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (httpSrv.address() as { port: number }).port;
+      const resp = await origFetch(`http://127.0.0.1:${port}/api/home/trending?industry=bob`);
+      assert.equal(resp.status, 200);
+      const json = (await resp.json()) as { industry: string; tracks: Track[] };
+      assert.equal(json.industry, 'bob');
+      assert.equal(json.tracks.length, 2);
+      assert.equal(json.tracks[0].composer, 'Thaman S');
+
+      const respBgm = await origFetch(
+        `http://127.0.0.1:${port}/api/home/trending?industry=bob&includeBgm=1&sort=popular`
+      );
+      assert.equal(respBgm.status, 200);
+      const jsonBgm = (await respBgm.json()) as { industry: string; tracks: Track[] };
+      assert.equal(jsonBgm.industry, 'bob');
+      assert.equal(jsonBgm.tracks.length, 3);
+      assert.equal(jsonBgm.tracks.some((t) => Boolean(t.isBgm)), true);
+    } finally {
+      await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = prevYtKey;
+    clearIndustryTrendingCacheForTest();
+  }
+});
+
+
 
 
 

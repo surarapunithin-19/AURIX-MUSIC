@@ -24,6 +24,24 @@ import {
   type ItunesLookupSongItem,
 } from '../src/utils/rebelwood.ts';
 import {
+  ALLU_ARJUN_SEED_FILMS,
+  dedupeBhaaiTracks,
+  isBhaaiCompilationTitle,
+  isDiscoverableAlluArjunTeluguAlbum,
+  normalizeBhaaiTrackFromLookup,
+  selectBestAlbumForAlluArjunFilm,
+  sortBhaaiTracks,
+} from '../src/utils/bhaai.ts';
+import {
+  dedupeBobTracks,
+  isBobCompilationTitle,
+  isDiscoverableMaheshBabuTeluguAlbum,
+  MAHESH_BABU_SEED_FILMS,
+  normalizeBobTrackFromLookup,
+  selectBestAlbumForMaheshBabuFilm,
+  sortBobTracks,
+} from '../src/utils/bob.ts';
+import {
   classifyYouTubeAudioCandidate,
   scoreDurationMatch,
 } from '../src/utils/audioMatching.ts';
@@ -92,7 +110,7 @@ export function hydrateIndustryTrendingCache(
 ): number {
   if (!snapshot || typeof snapshot !== 'object') return 0;
   let loaded = 0;
-  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood'] as const) {
+  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood', 'bhaai', 'bob'] as const) {
     const entry = snapshot[key];
     if (
       entry &&
@@ -129,6 +147,8 @@ export function normalizeIndustryFilter(raw?: string | null): IndustryFilter {
   if (clean === 'kollywood' || clean === 'tamil') return 'kollywood';
   if (clean === 'sandalwood' || clean === 'kannada') return 'sandalwood';
   if (clean === 'rebelwood' || clean === 'rebel wood' || clean === 'prabhas') return 'rebelwood';
+  if (clean === 'bhaai' || clean === 'allu arjun' || clean === 'icon star') return 'bhaai';
+  if (clean === 'bob' || clean === 'mahesh babu' || clean === 'ssmb' || clean === 'superstar') return 'bob';
   return 'all';
 }
 
@@ -1115,6 +1135,390 @@ async function buildFreshRebelwood(
   return task;
 }
 
+/**
+ * Builds the Allu Arjun Telugu ("bhAAi") soundtrack catalog strictly from iTunes Search + Album Lookup.
+ * ZERO YouTube Search API calls are made; tracks resolve lazily on playback tap via /api/tracks/resolve.
+ */
+async function buildFreshBhaai(
+  deps: IndustryTrendingDeps
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }> {
+  const existing = inFlightRefresh.get('bhaai') as
+    | Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }>
+    | undefined;
+  if (existing) return existing;
+
+  const task = (async () => {
+    const nowMs = deps.nowMs ?? Date.now();
+    const cached = industryCache.get('bhaai');
+    if (!deps.forceRefresh && cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    const searchAlbums = deps.fetchItunesAlbums ?? ((term, limit) => searchItunesAlbumsDefault(term, limit));
+    const lookupAlbumTracks =
+      deps.fetchItunesAlbumTracks ?? ((id) => lookupItunesAlbumSongsDefault(id));
+
+    interface MatchedFilmAlbum {
+      collectionId: number;
+      movieTitle: string;
+      movieYear: number;
+      composers: readonly string[];
+      artworkUrl?: string;
+    }
+
+    const matchedByCollectionId = new Map<number, MatchedFilmAlbum>();
+    const knownMovieNorms = new Set<string>();
+    for (const film of ALLU_ARJUN_SEED_FILMS) {
+      knownMovieNorms.add(normalizeMatchText(film.canonicalTitle));
+      for (const alias of film.aliases) {
+        knownMovieNorms.add(normalizeMatchText(alias));
+      }
+    }
+
+    // 1. Verify each seed Allu Arjun Telugu film against iTunes Search
+    await runInBatches(ALLU_ARJUN_SEED_FILMS, 5, async (film) => {
+      const candidates: ItunesAlbumSearchItem[] = [];
+      for (const term of film.searchTerms) {
+        const res = await searchAlbums(term, 8);
+        candidates.push(...res);
+        const matchInRes = selectBestAlbumForAlluArjunFilm(res, film);
+        if (matchInRes && !isScoreOnlyAlbumTitle(matchInRes.collectionName)) break;
+      }
+      const best = selectBestAlbumForAlluArjunFilm(candidates, film);
+      if (best && !matchedByCollectionId.has(best.collectionId)) {
+        matchedByCollectionId.set(best.collectionId, {
+          collectionId: best.collectionId,
+          movieTitle: film.canonicalTitle,
+          movieYear: film.year,
+          composers: film.composers,
+          artworkUrl: best.artworkUrl100,
+        });
+      }
+    });
+
+    // 2. Auto-discover any newer Allu Arjun Telugu soundtracks via iTunes Search
+    const [aaDirect, aaTelugu] = await Promise.all([
+      searchAlbums('Allu Arjun', 25),
+      searchAlbums('Allu Arjun Telugu', 25),
+    ]);
+    for (const album of [...aaTelugu, ...aaDirect]) {
+      if (matchedByCollectionId.has(album.collectionId)) continue;
+      const discovered = isDiscoverableAlluArjunTeluguAlbum(album, knownMovieNorms);
+      if (!discovered.accepted) continue;
+      knownMovieNorms.add(normalizeMatchText(discovered.canonicalTitle));
+      matchedByCollectionId.set(album.collectionId, {
+        collectionId: album.collectionId,
+        movieTitle: discovered.canonicalTitle,
+        movieYear: discovered.year,
+        composers: [album.artistName].filter(Boolean),
+        artworkUrl: album.artworkUrl100,
+      });
+    }
+
+    // 3. Look up album tracks via iTunes Album Lookup API (zero YouTube Search calls)
+    const catalog = deps.cachedCatalog ?? [];
+    const rawTracks: Track[] = [];
+    const matchedAlbums = Array.from(matchedByCollectionId.values());
+
+    await runInBatches(matchedAlbums, 5, async (filmAlbum) => {
+      const items = await lookupAlbumTracks(filmAlbum.collectionId);
+      const songItems = items.filter(
+        (it) => (!it.wrapperType || it.wrapperType === 'track') && (!it.kind || it.kind === 'song')
+      );
+
+      const soloComposerNorms = new Set(filmAlbum.composers.map((c) => normalizeMatchText(c)).filter(Boolean));
+      const soloComposerCounts = new Map<string, number>();
+      for (const song of songItems) {
+        const rawArt = String(song.artistName || '').trim();
+        if (!rawArt || /[&,]|\bfeat\.?\b/i.test(rawArt)) continue;
+        const normArt = normalizeMatchText(rawArt);
+        const matchesComposer =
+          soloComposerNorms.size === 0 ||
+          Array.from(soloComposerNorms).some(
+            (comp) => normArt === comp || normArt.replace(/\s+/g, '') === comp.replace(/\s+/g, '')
+          );
+        if (matchesComposer) {
+          soloComposerCounts.set(normArt, (soloComposerCounts.get(normArt) ?? 0) + 1);
+        }
+      }
+
+      songItems.forEach((song, idx) => {
+        const cleanSongTitle = `${song.trackName || ''}`.trim();
+        const rawArt = String(song.artistName || '').trim();
+        const normArt = normalizeMatchText(rawArt);
+        const isComposerOnlyScoreCue =
+          Boolean(normArt) &&
+          !/[&,]|\bfeat\.?\b/i.test(rawArt) &&
+          (soloComposerCounts.get(normArt) ?? 0) >= 4;
+
+        const cachedVideo =
+          (cleanSongTitle ? deps.getCachedMatch?.(cleanSongTitle, song.artistName || '') : null) ??
+          catalog.find(
+            (c) =>
+              isPlayableYouTubeTrack(c) &&
+              normalizeMatchText(c.title).includes(normalizeMatchText(cleanSongTitle)) &&
+              (!c.movieTitle ||
+                normalizeMatchText(c.movieTitle) === normalizeMatchText(filmAlbum.movieTitle))
+          ) ??
+          null;
+
+        const normalized = normalizeBhaaiTrackFromLookup({
+          item: song,
+          movieTitle: filmAlbum.movieTitle,
+          movieYear: filmAlbum.movieYear,
+          fallbackComposers: filmAlbum.composers,
+          albumArtUrl: filmAlbum.artworkUrl,
+          itunesRank: idx + 1,
+          cachedMatch: cachedVideo,
+          isComposerOnlyScoreCue,
+        });
+        if (normalized) {
+          rawTracks.push(normalized);
+        }
+      });
+    });
+
+    const deduped = sortBhaaiTracks(dedupeBhaaiTracks(rawTracks), 'latest');
+
+    if (deduped.length > 0) {
+      industryCache.set('bhaai', {
+        tracks: deduped,
+        fetchedAtMs: nowMs,
+        expiresAtMs: nowMs + REBELWOOD_CACHE_TTL_MS,
+        quotaLimited: false,
+        notice: null,
+      });
+      notifyIndustryCachePersisted();
+      return {
+        tracks: deduped,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    if (cached && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    return {
+      tracks: [],
+      quotaLimited: false,
+      notice: null,
+      cachedAt: new Date(nowMs).toISOString(),
+    };
+  })().finally(() => {
+    if (inFlightRefresh.get('bhaai') === task) {
+      inFlightRefresh.delete('bhaai');
+    }
+  });
+
+  inFlightRefresh.set('bhaai', task);
+  return task;
+}
+
+/**
+ * Builds the Mahesh Babu Telugu ("Bob") soundtrack catalog strictly from iTunes Search + Album Lookup.
+ * ZERO YouTube Search API calls are made; tracks resolve lazily on playback tap via /api/tracks/resolve.
+ */
+async function buildFreshBob(
+  deps: IndustryTrendingDeps
+): Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }> {
+  const existing = inFlightRefresh.get('bob') as
+    | Promise<{ tracks: Track[]; quotaLimited: boolean; notice: string | null; cachedAt: string }>
+    | undefined;
+  if (existing) return existing;
+
+  const task = (async () => {
+    const nowMs = deps.nowMs ?? Date.now();
+    const cached = industryCache.get('bob');
+    if (!deps.forceRefresh && cached && cached.expiresAtMs > nowMs && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    const searchAlbums = deps.fetchItunesAlbums ?? ((term, limit) => searchItunesAlbumsDefault(term, limit));
+    const lookupAlbumTracks =
+      deps.fetchItunesAlbumTracks ?? ((id) => lookupItunesAlbumSongsDefault(id));
+
+    interface MatchedFilmAlbum {
+      collectionId: number;
+      movieTitle: string;
+      movieYear: number;
+      composers: readonly string[];
+      artworkUrl?: string;
+    }
+
+    const matchedByCollectionId = new Map<number, MatchedFilmAlbum>();
+    const knownMovieNorms = new Set<string>();
+    for (const film of MAHESH_BABU_SEED_FILMS) {
+      knownMovieNorms.add(normalizeMatchText(film.canonicalTitle));
+      for (const alias of film.aliases) {
+        knownMovieNorms.add(normalizeMatchText(alias));
+      }
+    }
+
+    // 1. Verify each seed Mahesh Babu Telugu film against iTunes Search
+    await runInBatches(MAHESH_BABU_SEED_FILMS, 5, async (film) => {
+      const candidates: ItunesAlbumSearchItem[] = [];
+      for (const term of film.searchTerms) {
+        const res = await searchAlbums(term, 8);
+        candidates.push(...res);
+        const matchInRes = selectBestAlbumForMaheshBabuFilm(res, film);
+        if (matchInRes && !isScoreOnlyAlbumTitle(matchInRes.collectionName)) break;
+      }
+      const best = selectBestAlbumForMaheshBabuFilm(candidates, film);
+      if (best && !matchedByCollectionId.has(best.collectionId)) {
+        matchedByCollectionId.set(best.collectionId, {
+          collectionId: best.collectionId,
+          movieTitle: film.canonicalTitle,
+          movieYear: film.year,
+          composers: film.composers,
+          artworkUrl: best.artworkUrl100,
+        });
+      }
+    });
+
+    // 2. Auto-discover any newer Mahesh Babu Telugu soundtracks via iTunes Search
+    const [mbDirect, mbTelugu] = await Promise.all([
+      searchAlbums('Mahesh Babu', 25),
+      searchAlbums('Mahesh Babu Telugu', 25),
+    ]);
+    for (const album of [...mbTelugu, ...mbDirect]) {
+      if (matchedByCollectionId.has(album.collectionId)) continue;
+      const discovered = isDiscoverableMaheshBabuTeluguAlbum(album, knownMovieNorms);
+      if (!discovered.accepted) continue;
+      knownMovieNorms.add(normalizeMatchText(discovered.canonicalTitle));
+      matchedByCollectionId.set(album.collectionId, {
+        collectionId: album.collectionId,
+        movieTitle: discovered.canonicalTitle,
+        movieYear: discovered.year,
+        composers: [album.artistName].filter(Boolean),
+        artworkUrl: album.artworkUrl100,
+      });
+    }
+
+    // 3. Look up album tracks via iTunes Album Lookup API (zero YouTube Search calls)
+    const catalog = deps.cachedCatalog ?? [];
+    const rawTracks: Track[] = [];
+    const matchedAlbums = Array.from(matchedByCollectionId.values());
+
+    await runInBatches(matchedAlbums, 5, async (filmAlbum) => {
+      const items = await lookupAlbumTracks(filmAlbum.collectionId);
+      const songItems = items.filter(
+        (it) => (!it.wrapperType || it.wrapperType === 'track') && (!it.kind || it.kind === 'song')
+      );
+
+      const soloComposerNorms = new Set(filmAlbum.composers.map((c) => normalizeMatchText(c)).filter(Boolean));
+      const soloComposerCounts = new Map<string, number>();
+      for (const song of songItems) {
+        const rawArt = String(song.artistName || '').trim();
+        if (!rawArt || /[&,]|\bfeat\.?\b/i.test(rawArt)) continue;
+        const normArt = normalizeMatchText(rawArt);
+        const matchesComposer =
+          soloComposerNorms.size === 0 ||
+          Array.from(soloComposerNorms).some(
+            (comp) => normArt === comp || normArt.replace(/\s+/g, '') === comp.replace(/\s+/g, '')
+          );
+        if (matchesComposer) {
+          soloComposerCounts.set(normArt, (soloComposerCounts.get(normArt) ?? 0) + 1);
+        }
+      }
+
+      songItems.forEach((song, idx) => {
+        const cleanSongTitle = `${song.trackName || ''}`.trim();
+        const rawArt = String(song.artistName || '').trim();
+        const normArt = normalizeMatchText(rawArt);
+        const isComposerOnlyScoreCue =
+          Boolean(normArt) &&
+          !/[&,]|\bfeat\.?\b/i.test(rawArt) &&
+          (soloComposerCounts.get(normArt) ?? 0) >= 4;
+
+        const cachedVideo =
+          (cleanSongTitle ? deps.getCachedMatch?.(cleanSongTitle, song.artistName || '') : null) ??
+          catalog.find(
+            (c) =>
+              isPlayableYouTubeTrack(c) &&
+              normalizeMatchText(c.title).includes(normalizeMatchText(cleanSongTitle)) &&
+              (!c.movieTitle ||
+                normalizeMatchText(c.movieTitle) === normalizeMatchText(filmAlbum.movieTitle))
+          ) ??
+          null;
+
+        const normalized = normalizeBobTrackFromLookup({
+          item: song,
+          movieTitle: filmAlbum.movieTitle,
+          movieYear: filmAlbum.movieYear,
+          fallbackComposers: filmAlbum.composers,
+          albumArtUrl: filmAlbum.artworkUrl,
+          itunesRank: idx + 1,
+          cachedMatch: cachedVideo,
+          isComposerOnlyScoreCue,
+        });
+        if (normalized) {
+          rawTracks.push(normalized);
+        }
+      });
+    });
+
+    const deduped = sortBobTracks(dedupeBobTracks(rawTracks), 'latest');
+
+    if (deduped.length > 0) {
+      industryCache.set('bob', {
+        tracks: deduped,
+        fetchedAtMs: nowMs,
+        expiresAtMs: nowMs + REBELWOOD_CACHE_TTL_MS,
+        quotaLimited: false,
+        notice: null,
+      });
+      notifyIndustryCachePersisted();
+      return {
+        tracks: deduped,
+        quotaLimited: false,
+        notice: null,
+        cachedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    if (cached && cached.tracks.length > 0) {
+      return {
+        tracks: cached.tracks,
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+      };
+    }
+
+    return {
+      tracks: [],
+      quotaLimited: false,
+      notice: null,
+      cachedAt: new Date(nowMs).toISOString(),
+    };
+  })().finally(() => {
+    if (inFlightRefresh.get('bob') === task) {
+      inFlightRefresh.delete('bob');
+    }
+  });
+
+  inFlightRefresh.set('bob', task);
+  return task;
+}
+
 async function buildFreshSingleIndustry(
   filter: FilmIndustry,
   deps: IndustryTrendingDeps
@@ -1351,6 +1755,140 @@ export async function fetchIndustryTrendingFeed(
     }
   }
 
+  if (filter === 'bhaai') {
+    const filterVocalOrBgm = (list: Track[]) =>
+      list.filter(
+        (t) =>
+          (deps.includeBgm || !t.isBgm) &&
+          !isBhaaiCompilationTitle(t.movieTitle) &&
+          !isBhaaiCompilationTitle(t.albumTitle)
+      );
+
+    const cached = industryCache.get('bhaai');
+    if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
+      const isFresh = cached.expiresAtMs > nowMs;
+      if (!isFresh) {
+        queueMicrotask(() => {
+          void buildFreshBhaai({
+            ...deps,
+            nowMs: Date.now(),
+            forceRefresh: true,
+          }).catch(() => {});
+        });
+      }
+      return {
+        tracks: filterVocalOrBgm(cached.tracks),
+        industry: 'bhaai',
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        fromCache: true,
+        stale: !isFresh,
+      };
+    }
+
+    try {
+      const fresh = await buildFreshBhaai(deps);
+      return {
+        tracks: filterVocalOrBgm(fresh.tracks),
+        industry: 'bhaai',
+        cachedAt: fresh.cachedAt,
+        quotaLimited: fresh.quotaLimited,
+        notice: fresh.notice,
+        fromCache: false,
+        stale: false,
+      };
+    } catch {
+      if (cached && cached.tracks.length > 0) {
+        return {
+          tracks: filterVocalOrBgm(cached.tracks),
+          industry: 'bhaai',
+          cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+          quotaLimited: Boolean(cached.quotaLimited),
+          notice: cached.notice ?? null,
+          fromCache: true,
+          stale: true,
+        };
+      }
+      return {
+        tracks: [],
+        industry: 'bhaai',
+        cachedAt: new Date(nowMs).toISOString(),
+        quotaLimited: false,
+        notice: null,
+        fromCache: false,
+        stale: false,
+      };
+    }
+  }
+
+  if (filter === 'bob') {
+    const filterVocalOrBgm = (list: Track[]) =>
+      list.filter(
+        (t) =>
+          (deps.includeBgm || !t.isBgm) &&
+          !isBobCompilationTitle(t.movieTitle) &&
+          !isBobCompilationTitle(t.albumTitle)
+      );
+
+    const cached = industryCache.get('bob');
+    if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
+      const isFresh = cached.expiresAtMs > nowMs;
+      if (!isFresh) {
+        queueMicrotask(() => {
+          void buildFreshBob({
+            ...deps,
+            nowMs: Date.now(),
+            forceRefresh: true,
+          }).catch(() => {});
+        });
+      }
+      return {
+        tracks: filterVocalOrBgm(cached.tracks),
+        industry: 'bob',
+        cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+        quotaLimited: Boolean(cached.quotaLimited),
+        notice: cached.notice ?? null,
+        fromCache: true,
+        stale: !isFresh,
+      };
+    }
+
+    try {
+      const fresh = await buildFreshBob(deps);
+      return {
+        tracks: filterVocalOrBgm(fresh.tracks),
+        industry: 'bob',
+        cachedAt: fresh.cachedAt,
+        quotaLimited: fresh.quotaLimited,
+        notice: fresh.notice,
+        fromCache: false,
+        stale: false,
+      };
+    } catch {
+      if (cached && cached.tracks.length > 0) {
+        return {
+          tracks: filterVocalOrBgm(cached.tracks),
+          industry: 'bob',
+          cachedAt: new Date(cached.fetchedAtMs).toISOString(),
+          quotaLimited: Boolean(cached.quotaLimited),
+          notice: cached.notice ?? null,
+          fromCache: true,
+          stale: true,
+        };
+      }
+      return {
+        tracks: [],
+        industry: 'bob',
+        cachedAt: new Date(nowMs).toISOString(),
+        quotaLimited: false,
+        notice: null,
+        fromCache: false,
+        stale: false,
+      };
+    }
+  }
+
   if (filter !== 'all') {
     const cached = industryCache.get(filter);
     if (cached && cached.tracks.length > 0 && !deps.forceRefresh) {
@@ -1472,6 +2010,14 @@ export async function prewarmIndustryTrending(
   const needsRebelwood =
     forceAll || !rebelEntry || rebelEntry.tracks.length === 0 || rebelEntry.expiresAtMs <= nowMs;
 
+  const bhaaiEntry = industryCache.get('bhaai');
+  const needsBhaai =
+    forceAll || !bhaaiEntry || bhaaiEntry.tracks.length === 0 || bhaaiEntry.expiresAtMs <= nowMs;
+
+  const bobEntry = industryCache.get('bob');
+  const needsBob =
+    forceAll || !bobEntry || bobEntry.tracks.length === 0 || bobEntry.expiresAtMs <= nowMs;
+
   await Promise.all([
     needsRegional
       ? buildFreshAllIndustries({ ...deps, forceRefresh: forceRegional })
@@ -1479,11 +2025,17 @@ export async function prewarmIndustryTrending(
     needsRebelwood
       ? buildFreshRebelwood({ ...deps, forceRefresh: forceAll }).catch(() => null)
       : Promise.resolve(null),
+    needsBhaai
+      ? buildFreshBhaai({ ...deps, forceRefresh: forceAll }).catch(() => null)
+      : Promise.resolve(null),
+    needsBob
+      ? buildFreshBob({ ...deps, forceRefresh: forceAll }).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const warmed: IndustryFilter[] = [];
   let totalTracks = 0;
-  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood'] as const) {
+  for (const key of ['all', ...FOUR_INDUSTRIES, 'rebelwood', 'bhaai', 'bob'] as const) {
     const entry = industryCache.get(key);
     if (entry && entry.tracks.length > 0) {
       warmed.push(key);

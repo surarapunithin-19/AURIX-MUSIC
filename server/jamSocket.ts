@@ -1,8 +1,9 @@
 import crypto from 'crypto';
-import type { Server as HttpServer } from 'http';
+import type { IncomingMessage, Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import type { JamFloatingReaction, JamRoom, Playlist, Track } from '../src/types/aurix.ts';
+import type { AuthManager } from './authRoutes.ts';
 import {
   computeExpectedJamPosition,
   isFullLengthAudioTrack,
@@ -17,22 +18,14 @@ import { AURIX_AVATAR_URL_PREFIX, extractBuiltInAvatarId } from '../src/data/bui
 import {
   areAcceptedFriends,
   buildFriendsActivityFeed,
-  canViewPlaylist,
+  isStrictPlaylistOwner,
   MAX_JAM_PARTICIPANTS,
 } from './socialAndCollab.ts';
-import { aurixDb } from './store.ts';
-
-function isAllowedJamAvatarUrl(url?: string): url is string {
-  if (!url) return false;
-  if (url.startsWith('/api/avatars/') || url.startsWith('https://')) return true;
-  if (url.startsWith(AURIX_AVATAR_URL_PREFIX)) {
-    return Boolean(extractBuiltInAvatarId(url));
-  }
-  return false;
-}
+import { aurixDb, type StoredUser } from './store.ts';
 
 interface ClientMeta {
   ws: WebSocket;
+  verifiedUserId: string | null;
   roomId: string | null;
   subscribedUserId: string | null;
   subscribedPlaylistIds: Set<string>;
@@ -52,12 +45,15 @@ const clients = new Set<ClientMeta>();
 const playableTrackSchema = z.object({
   id: z.string().min(1).max(120),
   externalId: z.string().max(120).optional(),
-  source: z.enum(['aurix', 'youtube']).optional(),
+  source: z.enum(['aurix', 'youtube', 'itunes']).optional(),
   youtubeVideoId: z.string().max(40).optional(),
   albumId: z.string().min(1).max(120),
   albumTitle: z.string().min(1).max(180),
   artistId: z.string().min(1).max(120),
   artistName: z.string().min(1).max(120),
+  composer: z.string().max(180).optional(),
+  movieTitle: z.string().max(180).optional(),
+  movieYear: z.number().finite().optional(),
   title: z.string().min(1).max(180),
   durationSeconds: z.number().finite().min(1).max(14_400),
   audioUrl: z.string().max(500),
@@ -81,9 +77,16 @@ const playableTrackSchema = z.object({
   createdAt: z.string().max(80),
 });
 
+const authSchema = z.object({
+  type: z.literal('jam:auth'),
+  token: z.string().min(10).max(600),
+});
+
 const joinSchema = z.object({
   type: z.literal('jam:join'),
   roomId: z.string().min(1).max(80),
+  roomCode: z.string().max(24).optional(),
+  token: z.string().max(600).optional(),
   userId: z.string().max(80).optional(),
   displayName: z.string().max(48).optional(),
   username: z.string().max(32).optional(),
@@ -153,11 +156,13 @@ const chatSchema = z.object({
 const presenceSubscribeSchema = z.object({
   type: z.literal('presence:subscribe'),
   userId: z.string().min(1).max(80),
+  token: z.string().max(600).optional(),
 });
 
 const presenceUpdateSchema = z.object({
   type: z.literal('presence:update'),
   userId: z.string().min(1).max(80),
+  token: z.string().max(600).optional(),
   trackId: z.string().max(120).nullable().optional(),
   isPlaying: z.boolean(),
   track: playableTrackSchema.optional().nullable(),
@@ -167,6 +172,7 @@ const playlistSubscribeSchema = z.object({
   type: z.literal('playlist:subscribe'),
   playlistId: z.string().min(1).max(80),
   userId: z.string().max(80).optional(),
+  token: z.string().max(600).optional(),
 });
 
 function upsertVerifiedTrack(candidate: z.infer<typeof playableTrackSchema>): Track | null {
@@ -404,16 +410,21 @@ export function broadcastFriendsActivityUpdate(actorUserId: string): void {
 }
 
 export function broadcastPlaylistSync(playlist: Playlist): void {
+  const safePlaylist: Playlist = {
+    ...playlist,
+    isPublic: false,
+    isCollaborative: false,
+    inviteCode: null,
+  };
   for (const client of clients) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
-    const isSubscribed = client.subscribedPlaylistIds.has(playlist.id);
-    const viewerId = client.subscribedUserId || client.userId;
-    if (!isSubscribed && !canViewPlaylist(playlist, viewerId)) continue;
-    if (!canViewPlaylist(playlist, viewerId)) continue;
+    const viewerId = client.verifiedUserId;
+    if (!viewerId) continue;
+    if (!isStrictPlaylistOwner(safePlaylist, viewerId)) continue;
     client.ws.send(
       JSON.stringify({
         type: 'playlist:sync',
-        playlist,
+        playlist: safePlaylist,
         serverTimeMs: Date.now(),
       })
     );
@@ -424,8 +435,63 @@ function canControlPlayback(room: JamRoom, userId: string): boolean {
   return room.hostId === userId || room.allowParticipantControls;
 }
 
-export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
+export function attachJamWebSocketServer(
+  server: HttpServer,
+  options?: { auth?: AuthManager }
+): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
+  const auth = options?.auth;
+
+  const hydrateClientFromUser = (meta: ClientMeta, user: StoredUser) => {
+    const safeUser = aurixDb.sanitizeUser(user);
+    meta.verifiedUserId = user.id;
+    meta.userId = user.id;
+    meta.displayName = safeUser.displayName;
+    meta.username = safeUser.username;
+    meta.avatarUrl = safeUser.avatarUrl;
+  };
+
+  const resolveVerifiedClient = async (
+    meta: ClientMeta,
+    upgradeReq: IncomingMessage,
+    packetToken?: string
+  ): Promise<StoredUser | null> => {
+    if (meta.verifiedUserId) {
+      const existing = aurixDb.state.users.find(
+        (u) => u.id === meta.verifiedUserId && !u.isSuspended
+      );
+      if (existing) return existing;
+      meta.verifiedUserId = null;
+      meta.subscribedUserId = null;
+      meta.subscribedPlaylistIds.clear();
+    }
+
+    if (!auth) return null;
+
+    const cleanToken = typeof packetToken === 'string' ? packetToken.trim() : '';
+    const syntheticReq = {
+      headers: {
+        cookie: upgradeReq.headers.cookie || '',
+        authorization: cleanToken
+          ? `Bearer ${cleanToken}`
+          : upgradeReq.headers.authorization || '',
+        'x-forwarded-for': upgradeReq.headers['x-forwarded-for'],
+        'user-agent': upgradeReq.headers['user-agent'],
+      },
+      socket: upgradeReq.socket,
+    } as any;
+
+    try {
+      const resolved = await auth.resolveSessionFromRequest(syntheticReq);
+      if (resolved.user && !resolved.user.isSuspended) {
+        hydrateClientFromUser(meta, resolved.user);
+        return resolved.user;
+      }
+    } catch {
+      // Ignore auth failure; caller decides how to respond
+    }
+    return null;
+  };
 
   server.on('upgrade', (req, socket, head) => {
     try {
@@ -441,13 +507,14 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
     }
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
     const meta: ClientMeta = {
       ws,
+      verifiedUserId: null,
       roomId: null,
       subscribedUserId: null,
       subscribedPlaylistIds: new Set<string>(),
-      userId: `guest-${crypto.randomUUID().slice(0, 6)}`,
+      userId: `unauth-${crypto.randomUUID().slice(0, 6)}`,
       displayName: 'Listener',
       username: 'listener',
       avatarUrl: '',
@@ -459,9 +526,12 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
     };
     clients.add(meta);
 
+    // Pre-resolve cookie auth asynchronously if present on upgrade
+    void resolveVerifiedClient(meta, req);
+
     ws.send(JSON.stringify({ type: 'jam:connected', serverTimeMs: Date.now() }));
 
-    ws.on('message', (rawData) => {
+    ws.on('message', async (rawData) => {
       try {
         const msg = JSON.parse(String(rawData)) as Record<string, unknown>;
         const type = String(msg.type || '');
@@ -491,18 +561,28 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
           return;
         }
 
+        if (type === 'jam:auth') {
+          const parsedAuth = authSchema.safeParse(msg);
+          if (!parsedAuth.success) return;
+          const authed = await resolveVerifiedClient(meta, req, parsedAuth.data.token);
+          if (!authed) {
+            ws.send(JSON.stringify({ type: 'jam:error', error: 'Invalid or expired session.' }));
+          }
+          return;
+        }
+
         if (type === 'presence:subscribe') {
           const parsedSub = presenceSubscribeSchema.safeParse(msg);
           if (!parsedSub.success) return;
-          const dbUser = aurixDb.state.users.find(
-            (u) => u.id === parsedSub.data.userId && !u.isSuspended
-          );
-          if (!dbUser) return;
-          meta.subscribedUserId = dbUser.id;
-          meta.userId = dbUser.id;
+          const verified = await resolveVerifiedClient(meta, req, parsedSub.data.token);
+          if (!verified || verified.id !== parsedSub.data.userId) {
+            ws.send(JSON.stringify({ type: 'jam:error', error: 'Authentication required for presence updates.' }));
+            return;
+          }
+          meta.subscribedUserId = verified.id;
           const sanitizedUsers = aurixDb.state.users.map((u) => aurixDb.sanitizeUser(u));
           const items = buildFriendsActivityFeed({
-            viewerUserId: dbUser.id,
+            viewerUserId: verified.id,
             users: sanitizedUsers,
             friendships: aurixDb.state.friendships,
             livePresence: aurixDb.state.livePresence ?? {},
@@ -523,45 +603,51 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
         if (type === 'presence:update') {
           const parsedUpd = presenceUpdateSchema.safeParse(msg);
           if (!parsedUpd.success) return;
-          const dbUser = aurixDb.state.users.find(
-            (u) => u.id === parsedUpd.data.userId && !u.isSuspended
-          );
-          if (!dbUser) return;
-          meta.subscribedUserId = dbUser.id;
-          meta.userId = dbUser.id;
+          const verified = await resolveVerifiedClient(meta, req, parsedUpd.data.token);
+          if (!verified || verified.id !== parsedUpd.data.userId) {
+            return;
+          }
+          meta.subscribedUserId = verified.id;
           const activeTrack = parsedUpd.data.track
             ? upsertVerifiedTrack(parsedUpd.data.track) ?? parsedUpd.data.track
             : null;
           aurixDb.updateUserLivePresence({
-            userId: dbUser.id,
+            userId: verified.id,
             trackId: parsedUpd.data.trackId ?? activeTrack?.id ?? null,
             trackSnapshot: activeTrack,
             isPlaying: parsedUpd.data.isPlaying,
           });
-          broadcastFriendsActivityUpdate(dbUser.id);
+          broadcastFriendsActivityUpdate(verified.id);
           return;
         }
 
         if (type === 'playlist:subscribe') {
           const parsedPl = playlistSubscribeSchema.safeParse(msg);
           if (!parsedPl.success) return;
-          if (parsedPl.data.userId) {
-            const dbUser = aurixDb.state.users.find(
-              (u) => u.id === parsedPl.data.userId && !u.isSuspended
-            );
-            if (dbUser) meta.subscribedUserId = dbUser.id;
+          const verified = await resolveVerifiedClient(meta, req, parsedPl.data.token);
+          if (!verified) {
+            ws.send(JSON.stringify({ type: 'jam:error', error: 'Authentication required for playlist sync.' }));
+            return;
           }
           const playlist = aurixDb.state.playlists.find((p) => p.id === parsedPl.data.playlistId);
-          if (playlist && canViewPlaylist(playlist, meta.subscribedUserId || meta.userId)) {
-            meta.subscribedPlaylistIds.add(playlist.id);
-            ws.send(
-              JSON.stringify({
-                type: 'playlist:sync',
-                playlist,
-                serverTimeMs: Date.now(),
-              })
-            );
+          if (!playlist || !isStrictPlaylistOwner(playlist, verified.id)) {
+            ws.send(JSON.stringify({ type: 'jam:error', error: 'Private playlists can only be accessed by their owner.' }));
+            return;
           }
+          meta.subscribedUserId = verified.id;
+          meta.subscribedPlaylistIds.add(playlist.id);
+          ws.send(
+            JSON.stringify({
+              type: 'playlist:sync',
+              playlist: {
+                ...playlist,
+                isPublic: false,
+                isCollaborative: false,
+                inviteCode: null,
+              },
+              serverTimeMs: Date.now(),
+            })
+          );
           return;
         }
 
@@ -571,25 +657,51 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
             ws.send(JSON.stringify({ type: 'jam:error', error: 'Invalid Jam Room join payload.' }));
             return;
           }
-          const { roomId, userId, displayName, username, avatarUrl } = parsedJoin.data;
+          const verified = await resolveVerifiedClient(meta, req, parsedJoin.data.token);
+          if (!verified) {
+            ws.send(
+              JSON.stringify({
+                type: 'jam:error',
+                error: 'Sign in with your AURIX account to join this Jam Room.',
+              })
+            );
+            return;
+          }
+          if (parsedJoin.data.userId && parsedJoin.data.userId !== verified.id) {
+            ws.send(
+              JSON.stringify({
+                type: 'jam:error',
+                error: 'Session user mismatch. Please refresh and try again.',
+              })
+            );
+            return;
+          }
+
+          const { roomId, roomCode } = parsedJoin.data;
           const room = aurixDb.state.jamRooms.find((r) => r.id === roomId && r.isActive);
           if (!room) {
-            ws.send(JSON.stringify({ type: 'jam:error', error: 'Jam Room not found or ended.' }));
+            ws.send(JSON.stringify({ type: 'jam:ended', roomId }));
+            return;
+          }
+
+          const isAlreadyMember =
+            room.hostId === verified.id || room.participants.some((p) => p.userId === verified.id);
+          const hasMatchingCode = Boolean(
+            roomCode && roomCode.trim().toUpperCase() === room.roomCode.toUpperCase()
+          );
+          if (!room.isPublic && !isAlreadyMember && !hasMatchingCode) {
+            ws.send(
+              JSON.stringify({
+                type: 'jam:error',
+                error: 'This Jam Room is private. Use an invite code from a friend to join.',
+              })
+            );
             return;
           }
 
           meta.roomId = room.id;
-          if (userId && userId.trim()) meta.userId = userId.trim();
-          if (displayName && displayName.trim()) meta.displayName = displayName.trim().slice(0, 48);
-          if (username && username.trim()) meta.username = username.trim().slice(0, 32);
-          const dbUser = aurixDb.state.users.find((u) => u.id === meta.userId);
-          if (dbUser) {
-            meta.avatarUrl = aurixDb.sanitizeUser(dbUser).avatarUrl;
-          } else if (isAllowedJamAvatarUrl(avatarUrl)) {
-            meta.avatarUrl = avatarUrl;
-          }
 
-          const existingParticipant = room.participants.find((p) => p.userId === meta.userId);
+          const existingParticipant = room.participants.find((p) => p.userId === verified.id);
           if (!existingParticipant) {
             if (room.participants.length >= MAX_JAM_PARTICIPANTS) {
               meta.roomId = null;
@@ -602,33 +714,59 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
               return;
             }
             room.participants.push({
-              userId: meta.userId,
+              userId: verified.id,
               displayName: meta.displayName,
               username: meta.username,
               avatarUrl: meta.avatarUrl,
-              avatarId: dbUser?.avatarId ?? extractBuiltInAvatarId(meta.avatarUrl),
-              isHost: room.hostId === meta.userId,
+              avatarId: verified.avatarId ?? extractBuiltInAvatarId(meta.avatarUrl),
+              isHost: room.hostId === verified.id,
               joinedAt: new Date().toISOString(),
             });
             aurixDb.save();
-          } else if (meta.avatarUrl && existingParticipant.avatarUrl !== meta.avatarUrl) {
-            existingParticipant.avatarUrl = meta.avatarUrl;
-            existingParticipant.avatarId = dbUser?.avatarId ?? extractBuiltInAvatarId(meta.avatarUrl);
+          } else {
+            existingParticipant.displayName = meta.displayName;
+            existingParticipant.username = meta.username;
+            if (meta.avatarUrl) {
+              existingParticipant.avatarUrl = meta.avatarUrl;
+              existingParticipant.avatarId =
+                verified.avatarId ?? extractBuiltInAvatarId(meta.avatarUrl);
+            }
             aurixDb.save();
           }
 
           broadcastRoomState(room.id);
-          if (dbUser) {
-            aurixDb.recordUserJamParticipation(dbUser.id);
-            broadcastFriendsActivityUpdate(dbUser.id);
-          }
+          aurixDb.recordUserJamParticipation(verified.id);
+          broadcastFriendsActivityUpdate(verified.id);
           return;
         }
 
-        if (!meta.roomId) return;
+        if (!meta.roomId || !meta.verifiedUserId) {
+          ws.send(
+            JSON.stringify({
+              type: 'jam:error',
+              error: 'Join an active Jam Room first.',
+            })
+          );
+          return;
+        }
         const room = aurixDb.state.jamRooms.find((r) => r.id === meta.roomId && r.isActive);
         if (!room) {
-          ws.send(JSON.stringify({ type: 'jam:ended', roomId: meta.roomId }));
+          const endedRoomId = meta.roomId;
+          meta.roomId = null;
+          ws.send(JSON.stringify({ type: 'jam:ended', roomId: endedRoomId }));
+          return;
+        }
+        const isActiveMember =
+          room.hostId === meta.verifiedUserId ||
+          room.participants.some((p) => p.userId === meta.verifiedUserId);
+        if (!isActiveMember) {
+          meta.roomId = null;
+          ws.send(
+            JSON.stringify({
+              type: 'jam:error',
+              error: 'You are no longer a participant in this Jam Room.',
+            })
+          );
           return;
         }
 
@@ -878,6 +1016,22 @@ export function attachJamWebSocketServer(server: HttpServer): WebSocketServer {
           const targetUserId = parsedRemoveParticipant.data.targetUserId;
           if (targetUserId === room.hostId) return;
           room.participants = room.participants.filter((p) => p.userId !== targetUserId);
+          for (const client of clients) {
+            if (
+              client.roomId === room.id &&
+              client.userId === targetUserId &&
+              client.ws.readyState === WebSocket.OPEN
+            ) {
+              client.roomId = null;
+              client.ws.send(
+                JSON.stringify({
+                  type: 'jam:ended',
+                  roomId: room.id,
+                  reason: 'removed',
+                })
+              );
+            }
+          }
           aurixDb.save();
           broadcastRoomState(room.id);
           return;

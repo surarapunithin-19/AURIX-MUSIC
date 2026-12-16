@@ -320,8 +320,20 @@ export const aurixApi = {
         throw new Error('Invalid catalog payload received from server.');
       }
       try {
-        // Cache only public catalog data offline, never user credentials/profile/private descriptors
-        const { currentUser: _ignored, panel: _ignoredPanel, ...publicCatalog } = data;
+        // Cache only public catalog data offline, never user credentials, playlists, friends, or private history
+        const publicCatalog = {
+          tracks: data.tracks,
+          albums: data.albums,
+          artists: data.artists,
+          jamRooms: data.jamRooms,
+          featuredPicks: data.featuredPicks,
+          announcement: data.announcement,
+          maintenance: data.maintenance,
+          signupPolicy: data.signupPolicy,
+          supabaseConfigured: data.supabaseConfigured,
+          persistenceStatus: data.persistenceStatus,
+          youtubeConfigured: data.youtubeConfigured,
+        };
         localStorage.setItem(OFFLINE_CATALOG_KEY, JSON.stringify(publicCatalog));
       } catch {
         // Ignore storage quota errors
@@ -333,7 +345,19 @@ export const aurixApi = {
         if (cached) {
           const parsed = JSON.parse(cached) as CatalogPayload;
           if (parsed && Array.isArray(parsed.tracks)) {
-            return parsed;
+            return {
+              ...parsed,
+              currentUser: null,
+              panel: null,
+              playlists: [],
+              friends: [],
+              favourites: [],
+              likedPlaylists: [],
+              follows: [],
+              listeningHistory: [],
+              notifications: [],
+              friendRequests: [],
+            };
           }
         }
       } catch {

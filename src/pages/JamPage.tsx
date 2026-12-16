@@ -55,6 +55,7 @@ export const JamPage: React.FC = () => {
     friends,
     bootstrap,
     mergeCatalogTracks,
+    setAuthModalOpen,
     pushToast,
   } = useAurixStore();
   const { currentTime, duration, isPlaying } = usePlayer();
@@ -161,18 +162,29 @@ export const JamPage: React.FC = () => {
     return combined;
   }, [requestQuery, tracks, requestRemoteSongs]);
 
-  const joinRoomById = (roomId: string) => {
+  const joinRoomById = (roomId: string, roomCode?: string) => {
+    if (!user) {
+      setAuthModalOpen(true);
+      pushToast('Sign in to join a Jam Room');
+      return;
+    }
     jamSyncService.connectToRoom({
       roomId,
-      userId: actorId,
-      displayName: actorName,
-      username: actorUsername,
-      avatarUrl: actorAvatar,
+      roomCode,
+      userId: user.id,
+      displayName: user.displayName,
+      username: user.username,
+      avatarUrl: user.avatarUrl || '',
     });
   };
 
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) {
+      setAuthModalOpen(true);
+      pushToast('Sign in to create a Jam Room');
+      return;
+    }
     if (!roomName.trim()) return;
     setCreating(true);
     try {
@@ -181,12 +193,10 @@ export const JamPage: React.FC = () => {
         isPublic,
         allowParticipantControls: allowControls,
         initialTrackId: tracks[0]?.id,
-        guestId: actorId,
-        guestName: actorName,
       });
       setRoomName('');
       await bootstrap();
-      joinRoomById(res.room.id);
+      joinRoomById(res.room.id, res.room.roomCode);
       pushToast(`Created Jam Room "${res.room.name}" (${res.room.roomCode})`);
       void useAurixStore.getState().syncAchievements();
     } catch (err) {
@@ -197,12 +207,17 @@ export const JamPage: React.FC = () => {
   };
 
   const joinByCodeValue = async (rawCode: string) => {
+    if (!user) {
+      setAuthModalOpen(true);
+      pushToast('Sign in to join a Jam Room');
+      return;
+    }
     const clean = rawCode.trim();
     if (!clean) return;
     try {
       const res = await aurixApi.findJamRoomByCode(clean);
       setJoinCode('');
-      joinRoomById(res.room.id);
+      joinRoomById(res.room.id, res.room.roomCode);
       pushToast(`Joined "${res.room.name}"`);
       void useAurixStore.getState().syncAchievements();
     } catch (err) {
@@ -447,7 +462,7 @@ export const JamPage: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      onClick={() => joinRoomById(room.id)}
+                      onClick={() => joinRoomById(room.id, room.roomCode)}
                       className="w-full min-h-[44px] py-2.5 rounded-xl bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white transition-colors"
                     >
                       Join Room

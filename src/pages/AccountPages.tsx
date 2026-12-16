@@ -30,12 +30,15 @@ import {
   configureSessionAfterAuth,
   setAuthToken,
 } from '../services/api';
+import { jamSyncService } from '../services/jamSyncService';
+import { liveSyncService } from '../services/liveSyncService';
 import {
   disablePushNotifications,
   enablePushNotifications,
   getPushSupportState,
 } from '../services/pushClient';
 import { useAurixStore } from '../store/useAurixStore';
+import { clearAllUserLocalCaches } from '../utils/userCacheCleanup';
 import type { DeviceSessionSummary, UserPreferences } from '../types/aurix';
 import { validateDisplayName, validatePassword } from '../utils/authValidation';
 import { formatOpenedByFriendsLabel, formatReadableShortLink } from '../utils/songShareLink';
@@ -216,7 +219,30 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
     try {
       await aurixApi.deleteAccount(deletePassword);
       setAuthToken(null);
-      setUser(null);
+      liveSyncService.disconnect();
+      jamSyncService.leaveRoom();
+      await clearAllUserLocalCaches();
+      useAurixStore.setState({
+        user: null,
+        authStatus: 'guest',
+        selectedPlaylistId: null,
+        playlists: [],
+        friends: [],
+        friendsActivity: [],
+        favourites: [],
+        libraryTrackIds: [],
+        likedPlaylists: [],
+        follows: [],
+        listeningHistory: [],
+        guestHistory: [],
+        notifications: [],
+        friendRequests: [],
+        homeFeed: null,
+        songOfTheDay: null,
+        consolePanel: null,
+        consoleOpen: false,
+        achievements: null,
+      });
       setDeletePassword('');
       setShowDeleteConfirm(false);
       await bootstrap();
@@ -581,15 +607,6 @@ export const AccountPages: React.FC<{ mode: 'profile' | 'settings' | 'notificati
                 type="checkbox"
                 checked={user.preferences.appearOnline}
                 onChange={(e) => void updatePref({ appearOnline: e.target.checked })}
-                className="w-4 h-4 accent-white"
-              />
-            </label>
-            <label className="flex items-center justify-between gap-4 cursor-pointer min-h-[36px]">
-              <span className="text-[#A0A0A0]">Make new playlists public by default</span>
-              <input
-                type="checkbox"
-                checked={user.preferences.publicPlaylistsDefault}
-                onChange={(e) => void updatePref({ publicPlaylistsDefault: e.target.checked })}
                 className="w-4 h-4 accent-white"
               />
             </label>

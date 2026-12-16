@@ -19,8 +19,7 @@ import { runArtistReleaseCheckCycle } from './server/releaseMonitor.ts';
 import {
   applyPlaylistTracksMutation,
   areAcceptedFriends,
-  canManagePlaylistMetadata,
-  canViewPlaylist,
+  isStrictPlaylistOwner,
   generateJamRoomCode,
 } from './server/socialAndCollab.ts';
 import { lookupTrackLyrics } from './server/lyrics.ts';
@@ -338,8 +337,22 @@ async function startServer() {
       blockedContent
     );
     const visibleArtists = state.artists.filter((a) => !isArtistBlocked(a.name, blockedContent));
-    const visiblePlaylists = state.playlists.filter((p) => canViewPlaylist(p, userId));
-    const activeRooms = state.jamRooms.filter((r) => r.isActive && (r.isPublic || (userId && r.hostId === userId)));
+    const visiblePlaylists = userId
+      ? state.playlists
+          .filter((p) => isStrictPlaylistOwner(p, userId))
+          .map((p) => ({
+            ...p,
+            isPublic: false,
+            isCollaborative: false,
+            inviteCode: null,
+          }))
+      : [];
+    const activeRooms = state.jamRooms.filter(
+      (r) =>
+        r.isActive &&
+        (r.isPublic ||
+          (userId && (r.hostId === userId || r.participants.some((p) => p.userId === userId))))
+    );
 
     const friendUsers = userId
       ? state.friendships
@@ -1800,9 +1813,46 @@ async function startServer() {
     trackIds: z.array(z.string()).optional(),
   });
 
+  app.get('/api/playlists', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const playlists = aurixDb.state.playlists
+      .filter((p) => isStrictPlaylistOwner(p, uid))
+      .map((p) => ({
+        ...p,
+        isPublic: false,
+        isCollaborative: false,
+        inviteCode: null,
+      }));
+    res.json({ playlists });
+  });
+
+  app.get('/api/playlists/:id', requireAuth, (req: AuthedRequest, res) => {
+    const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
+    if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
+    if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+      return res.status(403).json({ error: 'Private playlists can only be accessed by their owner.' });
+    }
+    res.json({
+      playlist: {
+        ...playlist,
+        isPublic: false,
+        isCollaborative: false,
+        inviteCode: null,
+      },
+    });
+  });
+
   app.post('/api/playlists', requireAuth, (req: AuthedRequest, res) => {
     const parsed = playlistSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Playlist title is required.' });
+    if (
+      req.body &&
+      typeof req.body.ownerId === 'string' &&
+      req.body.ownerId.trim() &&
+      req.body.ownerId.trim() !== req.user!.id
+    ) {
+      return res.status(403).json({ error: 'You cannot assign playlist ownership to another user.' });
+    }
     const now = new Date().toISOString();
     const cover =
       parsed.data.coverUrl && isSafeMediaUrl(parsed.data.coverUrl)
@@ -1816,8 +1866,9 @@ async function startServer() {
       title: parsed.data.title.trim(),
       description: parsed.data.description?.trim() ?? '',
       coverUrl: cover,
-      isPublic: parsed.data.isPublic ?? req.user!.preferences.publicPlaylistsDefault,
-      isCollaborative: parsed.data.isCollaborative ?? false,
+      isPublic: false,
+      isCollaborative: false,
+      inviteCode: null,
       likeCount: 0,
       trackIds: parsed.data.trackIds ?? [],
       createdAt: now,
@@ -1832,36 +1883,26 @@ async function startServer() {
   app.patch('/api/playlists/:id', requireAuth, async (req: AuthedRequest, res) => {
     const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-    const isOwner = canManagePlaylistMetadata(playlist, req.user!.id);
-    const isTrackEditOnly = Array.isArray(req.body?.trackIds);
-    const hasMetaChange =
-      typeof req.body?.title === 'string' ||
-      typeof req.body?.description === 'string' ||
-      typeof req.body?.isPublic === 'boolean' ||
-      typeof req.body?.isCollaborative === 'boolean';
-
-    if (hasMetaChange && !isOwner) {
-      return res.status(403).json({ error: 'Only the playlist owner can change playlist details.' });
+    if (
+      typeof req.body?.ownerId === 'string' &&
+      req.body.ownerId.trim() !== playlist.ownerId
+    ) {
+      return res.status(403).json({ error: 'Playlist ownership cannot be transferred.' });
     }
-    if (!isOwner && !isTrackEditOnly) {
-      return res.status(403).json({ error: 'You cannot edit this playlist.' });
+    if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+      return res.status(403).json({ error: 'Private playlists can only be modified by their owner.' });
     }
 
-    if (isOwner) {
-      if (typeof req.body?.title === 'string' && req.body.title.trim()) {
-        playlist.title = req.body.title.trim().slice(0, 80);
-      }
-      if (typeof req.body?.description === 'string') {
-        playlist.description = req.body.description.trim().slice(0, 280);
-      }
-      if (typeof req.body?.isPublic === 'boolean') {
-        playlist.isPublic = req.body.isPublic;
-      }
-      if (typeof req.body?.isCollaborative === 'boolean') {
-        playlist.isCollaborative = req.body.isCollaborative;
-      }
-      playlist.revision = (playlist.revision ?? 1) + 1;
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+      playlist.title = req.body.title.trim().slice(0, 80);
     }
+    if (typeof req.body?.description === 'string') {
+      playlist.description = req.body.description.trim().slice(0, 280);
+    }
+    playlist.isPublic = false;
+    playlist.isCollaborative = false;
+    playlist.inviteCode = null;
+    playlist.revision = (playlist.revision ?? 1) + 1;
 
     let conflictMerged = false;
     if (Array.isArray(req.body?.trackIds)) {
@@ -1890,8 +1931,11 @@ async function startServer() {
 
   app.post('/api/playlists/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
     const source = aurixDb.state.playlists.find((p) => p.id === req.params.id);
-    if (!source || (!source.isPublic && source.ownerId !== req.user!.id)) {
+    if (!source) {
       return res.status(404).json({ error: 'Playlist not found.' });
+    }
+    if (!isStrictPlaylistOwner(source, req.user!.id)) {
+      return res.status(403).json({ error: 'Private playlists can only be duplicated by their owner.' });
     }
     const now = new Date().toISOString();
     const copy = {
@@ -1900,6 +1944,9 @@ async function startServer() {
       ownerId: req.user!.id,
       ownerName: req.user!.displayName,
       title: `${source.title} (Copy)`,
+      isPublic: false,
+      isCollaborative: false,
+      inviteCode: null,
       likeCount: 0,
       trackIds: [...source.trackIds],
       createdAt: now,
@@ -1912,8 +1959,11 @@ async function startServer() {
 
   app.post('/api/playlists/:id/like', requireAuth, (req: AuthedRequest, res) => {
     const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
-    if (!playlist || (!playlist.isPublic && playlist.ownerId !== req.user!.id)) {
+    if (!playlist) {
       return res.status(404).json({ error: 'Playlist not found.' });
+    }
+    if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+      return res.status(403).json({ error: 'Private playlists can only be accessed by their owner.' });
     }
     const uid = req.user!.id;
     const list = aurixDb.state.likedPlaylists[uid] ?? [];
@@ -1932,10 +1982,11 @@ async function startServer() {
   app.delete('/api/playlists/:id', requireAuth, (req: AuthedRequest, res) => {
     const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
     if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-    if (playlist.ownerId !== req.user!.id && !req.user!.roles.includes('admin')) {
-      return res.status(403).json({ error: 'You can only delete your own playlists.' });
+    if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+      return res.status(403).json({ error: 'Only the playlist owner can delete this playlist.' });
     }
     aurixDb.state.playlists = aurixDb.state.playlists.filter((p) => p.id !== playlist.id);
+    invalidateHomeFeedForUser(req.user!.id);
     aurixDb.save();
     res.json({ ok: true });
   });
@@ -2160,24 +2211,22 @@ async function startServer() {
   // ------------------------------------------------------------------
   // 7. AURIX JAM ROOMS REST ENDPOINTS
   // ------------------------------------------------------------------
-  app.post('/api/jam/rooms', attachOptionalAuth, (req: AuthedRequest, res) => {
+  app.post('/api/jam/rooms', requireAuth, (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().min(2).max(60),
       isPublic: z.boolean().optional(),
       allowParticipantControls: z.boolean().optional(),
       initialTrackId: z.string().optional(),
-      guestId: z.string().optional(),
-      guestName: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Room name must be between 2 and 60 characters.' });
     }
 
-    const hostId = req.user?.id || parsed.data.guestId || `guest-${crypto.randomUUID().slice(0, 6)}`;
-    const hostName = req.user?.displayName || parsed.data.guestName || 'Session Host';
-    const hostUsername = req.user?.username || 'host';
-    const hostAvatar = req.user ? aurixDb.sanitizeUser(req.user).avatarUrl : '';
+    const hostId = req.user!.id;
+    const hostName = req.user!.displayName;
+    const hostUsername = req.user!.username;
+    const hostAvatar = aurixDb.sanitizeUser(req.user!).avatarUrl;
 
     let roomCode = generateJamRoomCode();
     while (aurixDb.state.jamRooms.some((r) => r.isActive && r.roomCode === roomCode)) {
@@ -2206,7 +2255,7 @@ async function startServer() {
           displayName: hostName,
           username: hostUsername,
           avatarUrl: hostAvatar,
-          avatarId: req.user?.avatarId ?? null,
+          avatarId: req.user!.avatarId ?? null,
           isHost: true,
           joinedAt: now,
         },
@@ -2235,30 +2284,26 @@ async function startServer() {
     room.messages[0].roomId = room.id;
 
     aurixDb.state.jamRooms.unshift(room);
-    if (req.user) {
-      aurixDb.recordUserJamParticipation(req.user.id);
-    }
+    aurixDb.recordUserJamParticipation(req.user!.id);
     aurixDb.save();
 
-    if (req.user) {
-      broadcastFriendsActivityUpdate(req.user.id);
-      const acceptedFriends = aurixDb.state.users.filter((u) =>
-        areAcceptedFriends(aurixDb.state.friendships, req.user!.id, u.id)
-      );
-      for (const friend of acceptedFriends) {
-        triggerUserPush(friend.id, {
-          title: `${req.user.displayName} started a Jam`,
-          body: `Tap to join "${room.name}" live on AURIX.`,
-          url: `/j/${room.roomCode}`,
-          category: 'jam_started',
-        });
-      }
+    broadcastFriendsActivityUpdate(req.user!.id);
+    const acceptedFriends = aurixDb.state.users.filter((u) =>
+      areAcceptedFriends(aurixDb.state.friendships, req.user!.id, u.id)
+    );
+    for (const friend of acceptedFriends) {
+      triggerUserPush(friend.id, {
+        title: `${req.user!.displayName} started a Jam`,
+        body: `Tap to join "${room.name}" live on AURIX.`,
+        url: `/j/${room.roomCode}`,
+        category: 'jam_started',
+      });
     }
 
     res.status(201).json({ room });
   });
 
-  app.get('/api/jam/rooms/by-code/:code', rateLimit(30, 60_000), (req, res) => {
+  app.get('/api/jam/rooms/by-code/:code', requireAuth, rateLimit(30, 60_000), (req: AuthedRequest, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
     const room = aurixDb.state.jamRooms.find((r) => r.roomCode === code && r.isActive);
     if (!room) return res.status(404).json({ error: 'No active Jam Room matches that code.' });
@@ -2268,10 +2313,22 @@ async function startServer() {
   app.post('/api/jam/rooms/:id/invite', requireAuth, rateLimit(30, 60_000), (req: AuthedRequest, res) => {
     const room = aurixDb.state.jamRooms.find((r) => r.id === req.params.id && r.isActive);
     const friendId = String(req.body?.friendId || '');
-    const friend = aurixDb.state.users.find((u) => u.id === friendId);
+    const friend = aurixDb.state.users.find((u) => u.id === friendId && !u.isSuspended);
     if (!room || !friend) return res.status(404).json({ error: 'Room or user not found.' });
+    const isRoomMember =
+      room.hostId === req.user!.id ||
+      room.participants.some((p) => p.userId === req.user!.id);
+    if (!isRoomMember) {
+      return res.status(403).json({ error: 'Only active Jam participants can send invites.' });
+    }
     if (friend.preferences.allowJamInvites === 'nobody') {
       return res.status(403).json({ error: 'This user has disabled Jam invitations.' });
+    }
+    if (
+      friend.preferences.allowJamInvites === 'friends' &&
+      !areAcceptedFriends(aurixDb.state.friendships, req.user!.id, friend.id)
+    ) {
+      return res.status(403).json({ error: 'You can only invite accepted friends to this Jam.' });
     }
     aurixDb.addNotification(
       friend.id,
@@ -2425,7 +2482,7 @@ async function startServer() {
   // 10. HTTP + WEBSOCKET SERVER & VITE MIDDLEWARE
   // ------------------------------------------------------------------
   const server = http.createServer(app);
-  attachJamWebSocketServer(server);
+  attachJamWebSocketServer(server, { auth });
 
   const distDir = resolveSubdirWithFallback({
     serverDir: SERVER_DIR,

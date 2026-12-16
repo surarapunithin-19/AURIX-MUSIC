@@ -165,6 +165,7 @@ const AurixShell: React.FC = () => {
         setNav('jam');
         jamSyncService.connectToRoom({
           roomId: res.room.id,
+          roomCode: res.room.roomCode,
           userId: latestUser.id,
           displayName: latestUser.displayName,
           username: latestUser.username,
@@ -416,20 +417,7 @@ const AurixShell: React.FC = () => {
       // Support legacy deep-linked Jam Room invitation URLs (?room=AURX-01)
       const roomCode = params.get('room');
       if (roomCode) {
-        aurixApi
-          .findJamRoomByCode(roomCode)
-          .then((res) => {
-            setNav('jam');
-            const latestUser = useAurixStore.getState().user;
-            jamSyncService.connectToRoom({
-              roomId: res.room.id,
-              userId: latestUser?.id || guestId,
-              displayName: latestUser?.displayName || 'Guest Listener',
-              username: latestUser?.username || guestId,
-              avatarUrl: latestUser?.avatarUrl || '',
-            });
-          })
-          .catch(() => {});
+        joinJamCodeIfAuthed(roomCode);
       }
 
       // Support shared song deep links (/?track=<id>) using only loaded catalog / server preview (0 YouTube Search)

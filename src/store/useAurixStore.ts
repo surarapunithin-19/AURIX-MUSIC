@@ -28,6 +28,7 @@ import {
 } from '../utils/homeCache';
 import { clearAllUserLocalCaches } from '../utils/userCacheCleanup';
 import { jamSyncService } from '../services/jamSyncService';
+import { liveSyncService } from '../services/liveSyncService';
 import type {
   AchievementsSummary,
   Album,
@@ -53,6 +54,8 @@ import { isPlayableYouTubeTrack, isResolvableCatalogTrack } from '../utils/audio
 import { loadKeepScreenOnPref, saveKeepScreenOnPref } from '../utils/wakeLock';
 import { matchesNotInterested } from '../utils/industryTrending';
 import type { RebelwoodSortMode, RebelwoodViewMode } from '../utils/rebelwood';
+import type { BhaaiSortMode, BhaaiViewMode } from '../utils/bhaai';
+import type { BobSortMode, BobViewMode } from '../utils/bob';
 import {
   buildTasteProfile,
   GUEST_HISTORY_STORAGE_KEY,
@@ -130,6 +133,12 @@ interface AurixStore {
   rebelwoodSort: RebelwoodSortMode;
   rebelwoodView: RebelwoodViewMode;
   rebelwoodIncludeBgm: boolean;
+  bhaaiSort: BhaaiSortMode;
+  bhaaiView: BhaaiViewMode;
+  bhaaiIncludeBgm: boolean;
+  bobSort: BobSortMode;
+  bobView: BobViewMode;
+  bobIncludeBgm: boolean;
   tastePrefs: TastePrefsState;
   notInterestedTrackIds: string[];
   notInterestedArtists: string[];
@@ -178,6 +187,12 @@ interface AurixStore {
   setRebelwoodSort: (sort: RebelwoodSortMode) => void;
   setRebelwoodView: (view: RebelwoodViewMode) => void;
   setRebelwoodIncludeBgm: (includeBgm: boolean) => void;
+  setBhaaiSort: (sort: BhaaiSortMode) => void;
+  setBhaaiView: (view: BhaaiViewMode) => void;
+  setBhaaiIncludeBgm: (includeBgm: boolean) => void;
+  setBobSort: (sort: BobSortMode) => void;
+  setBobView: (view: BobViewMode) => void;
+  setBobIncludeBgm: (includeBgm: boolean) => void;
   openSongMenu: (track: Track) => void;
   openShareSong: (track: Track, lyricLines?: string[]) => void;
   openShareLyrics: (track: Track) => void;
@@ -275,10 +290,18 @@ const VALID_INDUSTRIES = new Set<IndustryFilter>([
   'kollywood',
   'sandalwood',
   'rebelwood',
+  'bhaai',
+  'bob',
 ]);
 const REBELWOOD_SORT_STORAGE_KEY = 'aurix_rebelwood_sort_v1';
 const REBELWOOD_VIEW_STORAGE_KEY = 'aurix_rebelwood_view_v1';
 const REBELWOOD_BGM_STORAGE_KEY = 'aurix_rebelwood_bgm_v1';
+const BHAAI_SORT_STORAGE_KEY = 'aurix_bhaai_sort_v1';
+const BHAAI_VIEW_STORAGE_KEY = 'aurix_bhaai_view_v1';
+const BHAAI_BGM_STORAGE_KEY = 'aurix_bhaai_bgm_v1';
+const BOB_SORT_STORAGE_KEY = 'aurix_bob_sort_v1';
+const BOB_VIEW_STORAGE_KEY = 'aurix_bob_view_v1';
+const BOB_BGM_STORAGE_KEY = 'aurix_bob_bgm_v1';
 
 function loadSavedTrendingIndustry(): IndustryFilter {
   if (typeof window === 'undefined') return 'all';
@@ -320,6 +343,64 @@ function loadSavedRebelwoodIncludeBgm(): boolean {
   }
 }
 
+function loadSavedBhaaiSort(): BhaaiSortMode {
+  if (typeof window === 'undefined') return 'latest';
+  try {
+    const val = window.localStorage.getItem(BHAAI_SORT_STORAGE_KEY);
+    return val === 'popular' ? 'popular' : 'latest';
+  } catch {
+    return 'latest';
+  }
+}
+
+function loadSavedBhaaiView(): BhaaiViewMode {
+  if (typeof window === 'undefined') return 'list';
+  try {
+    const val = window.localStorage.getItem(BHAAI_VIEW_STORAGE_KEY);
+    return val === 'by-movie' ? 'by-movie' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function loadSavedBhaaiIncludeBgm(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(BHAAI_BGM_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedBobSort(): BobSortMode {
+  if (typeof window === 'undefined') return 'latest';
+  try {
+    const val = window.localStorage.getItem(BOB_SORT_STORAGE_KEY);
+    return val === 'popular' ? 'popular' : 'latest';
+  } catch {
+    return 'latest';
+  }
+}
+
+function loadSavedBobView(): BobViewMode {
+  if (typeof window === 'undefined') return 'list';
+  try {
+    const val = window.localStorage.getItem(BOB_VIEW_STORAGE_KEY);
+    return val === 'by-movie' ? 'by-movie' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function loadSavedBobIncludeBgm(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(BOB_BGM_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 function loadCachedCatalog() {
   try {
     const raw = localStorage.getItem(OFFLINE_CATALOG_KEY);
@@ -327,18 +408,18 @@ function loadCachedCatalog() {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.tracks)) {
         const cleanTracks = parsed.tracks.filter((t: Track) => isPlayableYouTubeTrack(t));
-        const cleanIds = new Set(cleanTracks.map((t: Track) => t.id));
         return {
-          ...parsed,
           tracks: cleanTracks,
-          playlists: Array.isArray(parsed.playlists)
-            ? parsed.playlists.map((p: Playlist) => ({
-                ...p,
-                trackIds: Array.isArray(p.trackIds)
-                  ? p.trackIds.filter((id) => cleanIds.has(id))
-                  : [],
-              }))
-            : [],
+          albums: Array.isArray(parsed.albums) ? parsed.albums : [],
+          artists: Array.isArray(parsed.artists) ? parsed.artists : [],
+          jamRooms: Array.isArray(parsed.jamRooms) ? parsed.jamRooms : [],
+          featuredPicks: Array.isArray(parsed.featuredPicks) ? parsed.featuredPicks : [],
+          announcement: parsed.announcement ?? null,
+          maintenance: parsed.maintenance ?? null,
+          signupPolicy: parsed.signupPolicy ?? { allowSignups: true, requireInviteCode: false },
+          supabaseConfigured: Boolean(parsed.supabaseConfigured),
+          persistenceStatus: parsed.persistenceStatus ?? null,
+          youtubeConfigured: Boolean(parsed.youtubeConfigured),
         };
       }
     }
@@ -452,17 +533,17 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   tracks: initialCache?.tracks ?? [],
   albums: initialCache?.albums ?? [],
   artists: initialCache?.artists ?? [],
-  playlists: initialCache?.playlists ?? [],
+  playlists: [],
   jamRooms: initialJamRooms,
-  friends: initialCache?.friends ?? [],
+  friends: [],
   friendsActivity: initialHomeCache?.friendsActivity ?? [],
   songOfTheDay: initialHomeCache?.songOfTheDay ?? null,
   keepScreenOn: typeof window !== 'undefined' ? loadKeepScreenOnPref() : false,
-  favourites: initialCache?.favourites ?? [],
+  favourites: [],
   libraryTrackIds: initialLibraryTrackIds,
-  likedPlaylists: initialCache?.likedPlaylists ?? [],
-  follows: initialCache?.follows ?? [],
-  listeningHistory: initialCache?.listeningHistory ?? [],
+  likedPlaylists: [],
+  follows: [],
+  listeningHistory: [],
   guestHistory: initialGuestHistory,
   homeFeed: initialHomeFeed,
   homeFeedLoading: false,
@@ -470,14 +551,20 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   rebelwoodSort: loadSavedRebelwoodSort(),
   rebelwoodView: loadSavedRebelwoodView(),
   rebelwoodIncludeBgm: loadSavedRebelwoodIncludeBgm(),
+  bhaaiSort: loadSavedBhaaiSort(),
+  bhaaiView: loadSavedBhaaiView(),
+  bhaaiIncludeBgm: loadSavedBhaaiIncludeBgm(),
+  bobSort: loadSavedBobSort(),
+  bobView: loadSavedBobView(),
+  bobIncludeBgm: loadSavedBobIncludeBgm(),
   tastePrefs: initialTastePrefs,
   notInterestedTrackIds: initialNotInterested.trackIds,
   notInterestedArtists: initialNotInterested.artists,
   reduceEffects: initialReduceEffects,
   activeSheet: null,
 
-  notifications: initialCache?.notifications ?? [],
-  friendRequests: initialCache?.friendRequests ?? [],
+  notifications: [],
+  friendRequests: [],
   consolePanel: null,
   consoleOpen: false,
   featuredPicks: initialFeaturedPicks,
@@ -671,6 +758,84 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     }
   },
 
+  setBhaaiSort: (sort) => {
+    const clean: BhaaiSortMode = sort === 'popular' ? 'popular' : 'latest';
+    set({ bhaaiSort: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BHAAI_SORT_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setBhaaiView: (view) => {
+    const clean: BhaaiViewMode = view === 'by-movie' ? 'by-movie' : 'list';
+    set({ bhaaiView: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BHAAI_VIEW_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setBhaaiIncludeBgm: (includeBgm) => {
+    const clean = Boolean(includeBgm);
+    set({ bhaaiIncludeBgm: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BHAAI_BGM_STORAGE_KEY, clean ? 'true' : 'false');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    if (get().trendingIndustry === 'bhaai') {
+      void get().fetchTrendingSection(true, 'bhaai');
+    }
+  },
+
+  setBobSort: (sort) => {
+    const clean: BobSortMode = sort === 'popular' ? 'popular' : 'latest';
+    set({ bobSort: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BOB_SORT_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setBobView: (view) => {
+    const clean: BobViewMode = view === 'by-movie' ? 'by-movie' : 'list';
+    set({ bobView: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BOB_VIEW_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  },
+
+  setBobIncludeBgm: (includeBgm) => {
+    const clean = Boolean(includeBgm);
+    set({ bobIncludeBgm: clean });
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(BOB_BGM_STORAGE_KEY, clean ? 'true' : 'false');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    if (get().trendingIndustry === 'bob') {
+      void get().fetchTrendingSection(true, 'bob');
+    }
+  },
+
   openSongMenu: (track) => {
     get().mergeCatalogTracks([track]);
     set({ activeSheet: { kind: 'song-menu', track } });
@@ -758,6 +923,15 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
               consolePanel: restoredPanel,
               ...(mismatchedOwner
                 ? {
+                    playlists: [],
+                    selectedPlaylistId: null,
+                    friends: [],
+                    favourites: [],
+                    likedPlaylists: [],
+                    follows: [],
+                    listeningHistory: [],
+                    notifications: [],
+                    friendRequests: [],
                     songOfTheDay: null,
                     friendsActivity: [],
                     homeFeed: s.homeFeed
@@ -776,6 +950,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
           } catch (err) {
             if (err instanceof ApiError && shouldClearSessionOnStatus(err.status)) {
               setAuthToken(null);
+              liveSyncService.disconnect();
+              jamSyncService.leaveRoom();
               void clearAllUserLocalCaches();
               restoredUser = null;
               restoredPanel = null;
@@ -784,6 +960,15 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
                 authStatus: 'guest',
                 consolePanel: null,
                 consoleOpen: false,
+                selectedPlaylistId: null,
+                playlists: [],
+                friends: [],
+                favourites: [],
+                likedPlaylists: [],
+                follows: [],
+                listeningHistory: [],
+                notifications: [],
+                friendRequests: [],
                 friendsActivity: [],
                 songOfTheDay: null,
                 achievements: null,
@@ -976,13 +1161,29 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       try {
         const s = get();
         const activeIndustry = industryOverride ?? s.trendingIndustry;
+        const activeIncludeBgm =
+          activeIndustry === 'rebelwood'
+            ? s.rebelwoodIncludeBgm
+            : activeIndustry === 'bhaai'
+              ? s.bhaaiIncludeBgm
+              : activeIndustry === 'bob'
+                ? s.bobIncludeBgm
+                : undefined;
+        const activeSort =
+          activeIndustry === 'rebelwood'
+            ? s.rebelwoodSort
+            : activeIndustry === 'bhaai'
+              ? s.bhaaiSort
+              : activeIndustry === 'bob'
+                ? s.bobSort
+                : undefined;
         const res = await runWithTimeout(
           (signal) =>
             aurixApi.fetchHomeTrending(
               {
                 industry: activeIndustry,
-                includeBgm: activeIndustry === 'rebelwood' ? s.rebelwoodIncludeBgm : undefined,
-                sort: activeIndustry === 'rebelwood' ? s.rebelwoodSort : undefined,
+                includeBgm: activeIncludeBgm,
+                sort: activeSort,
                 notInterestedTrackIds: s.notInterestedTrackIds,
                 notInterestedArtists: s.notInterestedArtists,
               },
@@ -1010,7 +1211,7 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
                 cachedAt: res.cachedAt ?? new Date().toISOString(),
                 quotaLimited: res.quotaLimited,
                 notice: res.notice,
-                includeBgm: activeIndustry === 'rebelwood' ? s.rebelwoodIncludeBgm : undefined,
+                includeBgm: activeIncludeBgm,
               },
             },
           },
@@ -1333,9 +1534,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
     const prevUserId = get().user?.id ?? null;
     const res = await aurixApi.login({ identifier, password });
     // Wipe previous account's memory, localStorage, and SW caches before hydrating the new account
-    if (prevUserId && prevUserId !== res.user.id) {
+    if (prevUserId !== res.user.id) {
+      liveSyncService.disconnect();
+      jamSyncService.leaveRoom();
       await clearAllUserLocalCaches();
       set({
+        selectedPlaylistId: null,
         friends: [],
         friendsActivity: [],
         favourites: [],
@@ -1371,7 +1575,9 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   register: async (payload) => {
     const prevUserId = get().user?.id ?? null;
     const res = await aurixApi.register(payload);
-    if (prevUserId && prevUserId !== res.user.id) {
+    if (prevUserId !== res.user.id) {
+      liveSyncService.disconnect();
+      jamSyncService.leaveRoom();
       await clearAllUserLocalCaches();
     }
     await configureSessionAfterAuth(res.token, res.expiresAt);
@@ -1380,6 +1586,8 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       authStatus: 'authenticated',
       authModalOpen: false,
       consolePanel: res.panel ?? null,
+      selectedPlaylistId: null,
+      playlists: [],
       friends: [],
       friendsActivity: [],
       favourites: [],
@@ -1404,9 +1612,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       // Clear local session regardless
     }
     setAuthToken(null);
+    liveSyncService.disconnect();
+    jamSyncService.leaveRoom();
     await clearAllUserLocalCaches();
     set({
       activeNav: 'home',
+      selectedPlaylistId: null,
       user: null,
       authStatus: 'guest',
       consolePanel: null,
@@ -1437,9 +1648,12 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
   clearExpiredSession: () => {
     if (!get().user) return;
     setAuthToken(null);
+    liveSyncService.disconnect();
+    jamSyncService.leaveRoom();
     void clearAllUserLocalCaches();
     set({
       activeNav: 'home',
+      selectedPlaylistId: null,
       user: null,
       authStatus: 'guest',
       consolePanel: null,
@@ -1573,7 +1787,11 @@ export const useAurixStore = create<AurixStore>((set, get) => ({
       get().pushToast('Sign in to create playlists');
       return null;
     }
-    const res = await aurixApi.createPlaylist(payload);
+    const res = await aurixApi.createPlaylist({
+      ...payload,
+      isPublic: false,
+      isCollaborative: false,
+    });
     set((s) => ({
       playlists: [res.playlist, ...s.playlists],
       selectedPlaylistId: res.playlist.id,

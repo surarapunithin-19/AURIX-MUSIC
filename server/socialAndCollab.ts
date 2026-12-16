@@ -201,6 +201,14 @@ export function isPlaylistOwner(playlist: Playlist, userId: string): boolean {
   return Boolean(userId && playlist.ownerId === userId);
 }
 
+/**
+ * Strict personal-playlist access check:
+ * Every playlist belongs exclusively to its owner; no cross-user visibility, editing, or collaboration.
+ */
+export function isStrictPlaylistOwner(playlist: Playlist, userId?: string | null): boolean {
+  return Boolean(userId && playlist.ownerId === userId);
+}
+
 export function isPlaylistCollaborator(playlist: Playlist, userId: string): boolean {
   if (!userId) return false;
   if (playlist.ownerId === userId) return true;

@@ -88,6 +88,7 @@ interface CachedGlobalSearch {
 
 export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mode }) => {
   const {
+    user,
     tracks,
     albums,
     artists,
@@ -439,14 +440,15 @@ export const SearchExplorePage: React.FC<{ mode: 'search' | 'explore' }> = ({ mo
   };
 
   const matchedPlaylists = useMemo(() => {
-    if (!q) return [];
+    if (!q || !user) return [];
     return playlists.filter(
       (p) =>
-        p.title.toLowerCase().includes(q) ||
-        p.description.toLowerCase().includes(q) ||
-        p.ownerName.toLowerCase().includes(q)
+        p.ownerId === user.id &&
+        (p.title.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q) ||
+          p.ownerName.toLowerCase().includes(q))
     );
-  }, [playlists, q]);
+  }, [playlists, q, user]);
 
   const matchedRooms = useMemo(() => {
     if (!q) return [];

@@ -1,7 +1,7 @@
 export type UserRole = 'listener' | 'artist' | 'admin';
 
 export type FilmIndustry = 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood';
-export type IndustryFilter = 'all' | FilmIndustry | 'rebelwood';
+export type IndustryFilter = 'all' | FilmIndustry | 'rebelwood' | 'bhaai' | 'bob';
 
 export interface UserPreferences {
   showListeningActivity: 'everyone' | 'friends' | 'nobody';
@@ -115,6 +115,7 @@ export interface Track {
   moods: string[];
   region: string;
   industry?: FilmIndustry;
+  composer?: string;
   movieTitle?: string;
   movieYear?: number;
   isBgm?: boolean;

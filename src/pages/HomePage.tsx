@@ -27,6 +27,8 @@ import {
   isResolvableCatalogTrack,
 } from '../utils/audioSync';
 import { INDUSTRY_OPTIONS } from '../utils/industryTrending';
+import { groupBhaaiByMovie, sortBhaaiTracks, type BhaaiMovieGroup } from '../utils/bhaai';
+import { groupBobByMovie, sortBobTracks, type BobMovieGroup } from '../utils/bob';
 import { groupRebelwoodByMovie, sortRebelwoodTracks } from '../utils/rebelwood';
 import {
   buildTasteProfile,
@@ -80,6 +82,18 @@ export const HomePage: React.FC = () => {
     setRebelwoodView,
     rebelwoodIncludeBgm,
     setRebelwoodIncludeBgm,
+    bhaaiSort,
+    setBhaaiSort,
+    bhaaiView,
+    setBhaaiView,
+    bhaaiIncludeBgm,
+    setBhaaiIncludeBgm,
+    bobSort,
+    setBobSort,
+    bobView,
+    setBobView,
+    bobIncludeBgm,
+    setBobIncludeBgm,
     tastePrefs,
     saveTastePreferences,
     markNotInterested,
@@ -179,17 +193,80 @@ export const HomePage: React.FC = () => {
     });
   }, [homeFeed?.trendingIndia]);
   const isRebelwoodActive = trendingIndustry === 'rebelwood';
+  const isBhaaiActive = trendingIndustry === 'bhaai';
+  const isBobActive = trendingIndustry === 'bob';
+  const isActorFilterActive = isRebelwoodActive || isBhaaiActive || isBobActive;
+  const activeActorSort = isBobActive ? bobSort : isBhaaiActive ? bhaaiSort : rebelwoodSort;
+  const activeActorView = isBobActive ? bobView : isBhaaiActive ? bhaaiView : rebelwoodView;
+  const activeActorIncludeBgm = isBobActive
+    ? bobIncludeBgm
+    : isBhaaiActive
+      ? bhaaiIncludeBgm
+      : rebelwoodIncludeBgm;
+  const setActiveActorSort = isBobActive ? setBobSort : isBhaaiActive ? setBhaaiSort : setRebelwoodSort;
+  const setActiveActorView = isBobActive ? setBobView : isBhaaiActive ? setBhaaiView : setRebelwoodView;
+  const setActiveActorIncludeBgm = isBobActive
+    ? setBobIncludeBgm
+    : isBhaaiActive
+      ? setBhaaiIncludeBgm
+      : setRebelwoodIncludeBgm;
+  const actorPrefix = isBobActive ? 'bob' : isBhaaiActive ? 'bhaai' : 'rebelwood';
+
   const displayedTrendingTracks = useMemo(() => {
-    if (!isRebelwoodActive) return trendingIndia;
-    const base = rebelwoodIncludeBgm
-      ? trendingIndia
-      : trendingIndia.filter((t) => !t.isBgm);
-    return sortRebelwoodTracks(base, rebelwoodSort);
-  }, [isRebelwoodActive, trendingIndia, rebelwoodIncludeBgm, rebelwoodSort]);
-  const rebelwoodMovieGroups = useMemo(() => {
-    if (!isRebelwoodActive || rebelwoodView !== 'by-movie') return [];
-    return groupRebelwoodByMovie(displayedTrendingTracks, rebelwoodSort);
-  }, [isRebelwoodActive, rebelwoodView, displayedTrendingTracks, rebelwoodSort]);
+    if (isRebelwoodActive) {
+      const base = rebelwoodIncludeBgm
+        ? trendingIndia
+        : trendingIndia.filter((t) => !t.isBgm);
+      return sortRebelwoodTracks(base, rebelwoodSort);
+    }
+    if (isBhaaiActive) {
+      const base = bhaaiIncludeBgm
+        ? trendingIndia
+        : trendingIndia.filter((t) => !t.isBgm);
+      return sortBhaaiTracks(base, bhaaiSort);
+    }
+    if (isBobActive) {
+      const base = bobIncludeBgm
+        ? trendingIndia
+        : trendingIndia.filter((t) => !t.isBgm);
+      return sortBobTracks(base, bobSort);
+    }
+    return trendingIndia;
+  }, [
+    isRebelwoodActive,
+    isBhaaiActive,
+    isBobActive,
+    trendingIndia,
+    rebelwoodIncludeBgm,
+    rebelwoodSort,
+    bhaaiIncludeBgm,
+    bhaaiSort,
+    bobIncludeBgm,
+    bobSort,
+  ]);
+  const actorMovieGroups = useMemo<Array<BhaaiMovieGroup | BobMovieGroup>>(() => {
+    if (isRebelwoodActive && rebelwoodView === 'by-movie') {
+      return groupRebelwoodByMovie(displayedTrendingTracks, rebelwoodSort);
+    }
+    if (isBhaaiActive && bhaaiView === 'by-movie') {
+      return groupBhaaiByMovie(displayedTrendingTracks, bhaaiSort);
+    }
+    if (isBobActive && bobView === 'by-movie') {
+      return groupBobByMovie(displayedTrendingTracks, bobSort);
+    }
+    return [];
+  }, [
+    isRebelwoodActive,
+    isBhaaiActive,
+    isBobActive,
+    rebelwoodView,
+    bhaaiView,
+    bobView,
+    displayedTrendingTracks,
+    rebelwoodSort,
+    bhaaiSort,
+    bobSort,
+  ]);
   const activeIndustryOption =
     INDUSTRY_OPTIONS.find((opt) => opt.id === trendingIndustry) ?? INDUSTRY_OPTIONS[0];
   const topArtists = useMemo(() => {
@@ -769,9 +846,11 @@ export const HomePage: React.FC = () => {
         </motion.section>
       )}
 
-      {/* Trending Section (All, Tollywood, Bollywood, Kollywood, Sandalwood, Rebelwood) */}
+      {/* Trending Section (All, Tollywood, Bollywood, Kollywood, Sandalwood, Rebelwood, bhAAi, Bob) */}
       {(trendingIndia.length > 0 ||
         isRebelwoodActive ||
+        isBhaaiActive ||
+        isBobActive ||
         sectionStatus.trending.status === 'loading' ||
         sectionStatus.trending.status === 'timeout' ||
         sectionStatus.trending.status === 'error' ||
@@ -829,25 +908,31 @@ export const HomePage: React.FC = () => {
             })}
           </div>
 
-          {isRebelwoodActive && (
+          {isActorFilterActive && (
             <div
-              data-testid="rebelwood-controls"
+              data-testid={`${actorPrefix}-controls`}
               className="flex flex-wrap items-center justify-between gap-2 pt-0.5"
             >
               <div className="flex flex-wrap items-center gap-2">
                 {/* Sort control */}
                 <div
                   role="group"
-                  aria-label="Sort Rebelwood songs"
+                  aria-label={
+                    isBobActive
+                      ? 'Sort Bob songs'
+                      : isBhaaiActive
+                        ? 'Sort bhAAi songs'
+                        : 'Sort Rebelwood songs'
+                  }
                   className="inline-flex items-center p-0.5 rounded-xl bg-white/[0.06] border border-white/[0.1]"
                 >
                   <button
                     type="button"
-                    aria-pressed={rebelwoodSort === 'latest'}
-                    data-testid="rebelwood-sort-latest"
-                    onClick={() => setRebelwoodSort('latest')}
+                    aria-pressed={activeActorSort === 'latest'}
+                    data-testid={`${actorPrefix}-sort-latest`}
+                    onClick={() => setActiveActorSort('latest')}
                     className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
-                      rebelwoodSort === 'latest'
+                      activeActorSort === 'latest'
                         ? 'bg-[#F5F5F7] text-[#08080A]'
                         : 'text-[#C8C8D2] hover:text-white'
                     }`}
@@ -856,11 +941,11 @@ export const HomePage: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    aria-pressed={rebelwoodSort === 'popular'}
-                    data-testid="rebelwood-sort-popular"
-                    onClick={() => setRebelwoodSort('popular')}
+                    aria-pressed={activeActorSort === 'popular'}
+                    data-testid={`${actorPrefix}-sort-popular`}
+                    onClick={() => setActiveActorSort('popular')}
                     className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
-                      rebelwoodSort === 'popular'
+                      activeActorSort === 'popular'
                         ? 'bg-[#F5F5F7] text-[#08080A]'
                         : 'text-[#C8C8D2] hover:text-white'
                     }`}
@@ -872,16 +957,22 @@ export const HomePage: React.FC = () => {
                 {/* View control */}
                 <div
                   role="group"
-                  aria-label="Rebelwood view mode"
+                  aria-label={
+                    isBobActive
+                      ? 'Bob view mode'
+                      : isBhaaiActive
+                        ? 'bhAAi view mode'
+                        : 'Rebelwood view mode'
+                  }
                   className="inline-flex items-center p-0.5 rounded-xl bg-white/[0.06] border border-white/[0.1]"
                 >
                   <button
                     type="button"
-                    aria-pressed={rebelwoodView === 'list'}
-                    data-testid="rebelwood-view-list"
-                    onClick={() => setRebelwoodView('list')}
+                    aria-pressed={activeActorView === 'list'}
+                    data-testid={`${actorPrefix}-view-list`}
+                    onClick={() => setActiveActorView('list')}
                     className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
-                      rebelwoodView === 'list'
+                      activeActorView === 'list'
                         ? 'bg-[#F5F5F7] text-[#08080A]'
                         : 'text-[#C8C8D2] hover:text-white'
                     }`}
@@ -891,11 +982,11 @@ export const HomePage: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    aria-pressed={rebelwoodView === 'by-movie'}
-                    data-testid="rebelwood-view-by-movie"
-                    onClick={() => setRebelwoodView('by-movie')}
+                    aria-pressed={activeActorView === 'by-movie'}
+                    data-testid={`${actorPrefix}-view-by-movie`}
+                    onClick={() => setActiveActorView('by-movie')}
                     className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] text-xs font-medium transition-colors whitespace-nowrap ${
-                      rebelwoodView === 'by-movie'
+                      activeActorView === 'by-movie'
                         ? 'bg-[#F5F5F7] text-[#08080A]'
                         : 'text-[#C8C8D2] hover:text-white'
                     }`}
@@ -910,11 +1001,11 @@ export const HomePage: React.FC = () => {
               <button
                 type="button"
                 role="switch"
-                aria-checked={rebelwoodIncludeBgm}
-                data-testid="rebelwood-include-bgm"
-                onClick={() => setRebelwoodIncludeBgm(!rebelwoodIncludeBgm)}
+                aria-checked={activeActorIncludeBgm}
+                data-testid={`${actorPrefix}-include-bgm`}
+                onClick={() => setActiveActorIncludeBgm(!activeActorIncludeBgm)}
                 className={`glass-tap min-h-[36px] inline-flex items-center gap-2 px-3 py-1 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
-                  rebelwoodIncludeBgm
+                  activeActorIncludeBgm
                     ? 'bg-[#F5F5F7] text-[#08080A] border-transparent'
                     : 'bg-white/[0.06] text-[#C8C8D2] border-white/[0.1] hover:text-white'
                 }`}
@@ -922,7 +1013,7 @@ export const HomePage: React.FC = () => {
                 <span
                   aria-hidden="true"
                   className={`w-2 h-2 rounded-full ${
-                    rebelwoodIncludeBgm ? 'bg-[#08080A]' : 'bg-[#8E8E98]'
+                    activeActorIncludeBgm ? 'bg-[#08080A]' : 'bg-[#8E8E98]'
                   }`}
                 />
                 <span>Include BGM</span>
@@ -930,7 +1021,11 @@ export const HomePage: React.FC = () => {
             </div>
           )}
 
-          {homeFeed?.quotaLimited && homeFeed.notice && !isRebelwoodActive && (
+          {homeFeed?.quotaLimited &&
+            homeFeed.notice &&
+            !isRebelwoodActive &&
+            !isBhaaiActive &&
+            !isBobActive && (
             <div
               role="status"
               data-testid="home-quota-notice"
@@ -972,9 +1067,9 @@ export const HomePage: React.FC = () => {
                 <span>Retry</span>
               </button>
             </div>
-          ) : isRebelwoodActive && rebelwoodView === 'by-movie' && rebelwoodMovieGroups.length > 0 ? (
-            <div data-testid="rebelwood-by-movie-list" className="space-y-4">
-              {rebelwoodMovieGroups.map((group) => {
+          ) : isActorFilterActive && activeActorView === 'by-movie' && actorMovieGroups.length > 0 ? (
+            <div data-testid={`${actorPrefix}-by-movie-list`} className="space-y-4">
+              {actorMovieGroups.map((group) => {
                 const handlePlayMovieAll = () => {
                   if (group.tracks.length === 0) return;
                   mergeCatalogTracks(group.tracks);
@@ -993,7 +1088,7 @@ export const HomePage: React.FC = () => {
                 return (
                   <div
                     key={`${group.movieTitle}-${group.movieYear}`}
-                    data-testid="rebelwood-movie-card"
+                    data-testid={`${actorPrefix}-movie-card`}
                     className="liquid-glass rounded-[24px] p-3.5 sm:p-4 space-y-3"
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1008,8 +1103,11 @@ export const HomePage: React.FC = () => {
                           <h3 className="text-base font-semibold text-[#F5F5F7] truncate">
                             {group.movieTitle}
                           </h3>
-                          <p className="text-xs text-[#A8A8B2] mt-0.5">
+                          <p className="text-xs text-[#A8A8B2] mt-0.5 truncate">
                             {group.movieYear > 0 ? `${group.movieYear} · ` : ''}
+                            {(isBhaaiActive || isBobActive) && group.composer
+                              ? `Music: ${group.composer} · `
+                              : ''}
                             {group.tracks.length} {group.tracks.length === 1 ? 'song' : 'songs'}
                           </p>
                         </div>
@@ -1042,7 +1140,18 @@ export const HomePage: React.FC = () => {
                           track={track}
                           index={idx}
                           queueContext={group.tracks}
-                          subtitleExtra={group.movieYear > 0 ? String(group.movieYear) : undefined}
+                          subtitleExtra={
+                            isBhaaiActive || isBobActive
+                              ? [
+                                  track.composer ? `Music: ${track.composer}` : null,
+                                  group.movieYear > 0 ? String(group.movieYear) : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || undefined
+                              : group.movieYear > 0
+                                ? String(group.movieYear)
+                                : undefined
+                          }
                         />
                       ))}
                     </div>
@@ -1063,18 +1172,32 @@ export const HomePage: React.FC = () => {
                       ? track.movieYear
                         ? `${track.movieTitle || track.albumTitle} · ${track.movieYear}`
                         : track.movieTitle || track.albumTitle
-                      : formatIndustryLabel(track.industry) || track.albumTitle
+                      : isBhaaiActive || isBobActive
+                        ? [
+                            track.movieTitle || track.albumTitle,
+                            track.composer ? `Music: ${track.composer}` : null,
+                            track.movieYear ? String(track.movieYear) : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : formatIndustryLabel(track.industry) || track.albumTitle
                   }
                 />
               ))}
             </div>
-          ) : isRebelwoodActive ? (
+          ) : isRebelwoodActive || isBhaaiActive || isBobActive ? (
             <div
-              data-testid="rebelwood-empty"
+              data-testid={
+                isBobActive ? 'bob-empty' : isBhaaiActive ? 'bhaai-empty' : 'rebelwood-empty'
+              }
               className="liquid-glass rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
             >
               <p className="text-xs sm:text-sm text-[#B8B8C2]">
-                No Rebelwood songs are currently available. Try refreshing the list.
+                {isBobActive
+                  ? 'No Bob songs are currently available. Try refreshing the list.'
+                  : isBhaaiActive
+                    ? 'No bhAAi songs are currently available. Try refreshing the list.'
+                    : 'No Rebelwood songs are currently available. Try refreshing the list.'}
               </p>
               <button
                 type="button"

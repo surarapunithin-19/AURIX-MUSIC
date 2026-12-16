@@ -280,7 +280,7 @@ export function defaultPreferences(): UserPreferences {
     keepScreenOn: false,
     allowFriendRequests: 'everyone',
     allowJamInvites: 'friends',
-    publicPlaylistsDefault: true,
+    publicPlaylistsDefault: false,
     appearOnline: true,
     pushEnabled: false,
     notifyFriendRequests: true,
@@ -481,11 +481,20 @@ export function sanitizePersistedCatalog(schema: DatabaseSchema): {
     .map((p) => {
       const nextTrackIds = (p.trackIds ?? []).filter((tid) => validTrackIds.has(tid));
       const nextCover = isLegacyDemoImageUrl(p.coverUrl) ? '' : p.coverUrl;
-      if (nextTrackIds.length !== (p.trackIds ?? []).length || nextCover !== p.coverUrl) {
+      if (
+        nextTrackIds.length !== (p.trackIds ?? []).length ||
+        nextCover !== p.coverUrl ||
+        p.isPublic ||
+        p.isCollaborative ||
+        p.inviteCode
+      ) {
         changed = true;
       }
       return {
         ...p,
+        isPublic: false,
+        isCollaborative: false,
+        inviteCode: null,
         coverUrl: nextCover,
         trackIds: nextTrackIds,
       };

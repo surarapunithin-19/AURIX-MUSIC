@@ -212,7 +212,7 @@ const AddToPlaylistSheet: React.FC<{
     try {
       const created = await createPlaylist({
         title,
-        isPublic: true,
+        isPublic: false,
         coverUrl: track.coverUrl,
         trackIds: [track.id],
       });

@@ -92,7 +92,9 @@ const clearTrackCacheSchema = z.object({
 });
 
 const refreshTrendingSchema = z.object({
-  industry: z.enum(['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood', 'rebelwood']).optional(),
+  industry: z
+    .enum(['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood', 'rebelwood', 'bhaai', 'bob'])
+    .optional(),
   refreshAll: z.boolean().optional(),
 });
 
@@ -940,7 +942,7 @@ export function registerAdminRoutes(app: Express, options: RegisterAdminRoutesOp
         aurixDb.sanitizeUser(req.user!, { isOwnerAdmin: true }),
         'TRENDING_FORCE_REFRESHED',
         'trending',
-        'all-plus-rebelwood',
+        'all-plus-specials',
         `Refreshed all trending (${summary.industriesWarmed.join(', ')}; ${summary.totalTracks} tracks)`,
         { ipAddress: extractTrustedClientIp(req), outcome: 'allowed' }
       );

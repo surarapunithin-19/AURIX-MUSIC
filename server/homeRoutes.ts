@@ -19,6 +19,8 @@ import {
   matchesNotInterested,
 } from '../src/utils/industryTrending.ts';
 import { sortRebelwoodTracks } from '../src/utils/rebelwood.ts';
+import { sortBhaaiTracks } from '../src/utils/bhaai.ts';
+import { sortBobTracks } from '../src/utils/bob.ts';
 import { buildTasteProfile, selectMadeForYouTracks } from '../src/utils/tasteEngine.ts';
 
 export const HOME_SUGGESTIONS_TTL_MS = 30 * 60 * 1000;
@@ -293,7 +295,11 @@ export function registerHomeRoutes(
       const tracks =
         industry === 'rebelwood'
           ? sortRebelwoodTracks(filteredTracks, sort).slice(0, 250)
-          : filteredTracks.slice(0, 20);
+          : industry === 'bhaai'
+            ? sortBhaaiTracks(filteredTracks, sort).slice(0, 250)
+            : industry === 'bob'
+              ? sortBobTracks(filteredTracks, sort).slice(0, 250)
+              : filteredTracks.slice(0, 20);
 
       const quotaStatus = youtubeQuota.getStatus();
       const quotaLimited = Boolean(trendingRes.quotaLimited || quotaStatus.quotaLimited);
@@ -376,7 +382,9 @@ export function registerHomeRoutes(
       const inputs = buildTasteInputs(req);
       const sig = [
         industry,
-        industry === 'rebelwood' ? `${includeBgm ? 'bgm' : 'nobgm'}:${sort}` : '',
+        industry === 'rebelwood' || industry === 'bhaai' || industry === 'bob'
+          ? `${includeBgm ? 'bgm' : 'nobgm'}:${sort}`
+          : '',
         inputs.preferredArtists.join('|'),
         inputs.tasteProfile.topArtists.slice(0, 3).join('|'),
         inputs.tasteProfile.topIndustries.slice(0, 3).join('|'),
@@ -416,7 +424,11 @@ export function registerHomeRoutes(
         const trendingIndia =
           industry === 'rebelwood'
             ? sortRebelwoodTracks(filteredTrending, sort).slice(0, 250)
-            : filteredTrending.slice(0, 20);
+            : industry === 'bhaai'
+              ? sortBhaaiTracks(filteredTrending, sort).slice(0, 250)
+              : industry === 'bob'
+                ? sortBobTracks(filteredTrending, sort).slice(0, 250)
+                : filteredTrending.slice(0, 20);
 
         const quotaStatus = youtubeQuota.getStatus();
         const isQuotaLimited = Boolean(

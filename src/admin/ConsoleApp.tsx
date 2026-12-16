@@ -1202,7 +1202,16 @@ export const ConsoleApp: React.FC<{
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {(
-                    ['all', 'tollywood', 'bollywood', 'kollywood', 'sandalwood', 'rebelwood'] as const
+                    [
+                      'all',
+                      'tollywood',
+                      'bollywood',
+                      'kollywood',
+                      'sandalwood',
+                      'rebelwood',
+                      'bhaai',
+                      'bob',
+                    ] as const
                   ).map((ind) => (
                     <button
                       key={ind}

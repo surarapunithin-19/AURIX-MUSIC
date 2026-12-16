@@ -27,14 +27,11 @@ import {
   type PushCategory,
 } from './pushService.ts';
 import {
-  addCollaboratorToPlaylist,
   applyPlaylistTracksMutation,
   areAcceptedFriends,
   buildFriendsActivityFeed,
-  canManagePlaylistMetadata,
-  canViewPlaylist,
-  generatePlaylistInviteCode,
   getUtcDateKey,
+  isStrictPlaylistOwner,
   pickSongOfTheDay,
   validateFeedbackPayload,
 } from './socialAndCollab.ts';
@@ -184,68 +181,16 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
   });
 
   // ------------------------------------------------------------------
-  // 2. COLLABORATIVE PLAYLISTS (INVITES, REVOCABLE /p/<code>, TRACKS)
+  // 2. PERSONAL PLAYLIST TRACKS (OWNER-ONLY) & PRIVATE LOCKDOWN
   // ------------------------------------------------------------------
   app.post(
     '/api/playlists/:id/collaborators',
     requireAuth,
     rateLimit(30, 60_000),
-    async (req: AuthedRequest, res) => {
-      const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
-      if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-      if (!canManagePlaylistMetadata(playlist, req.user!.id)) {
-        return res.status(403).json({ error: 'Only the playlist owner can invite collaborators.' });
-      }
-      const schema = z.object({
-        username: z.string().trim().min(2).max(40).optional(),
-        userId: z.string().trim().min(2).max(80).optional(),
+    (_req: AuthedRequest, res) => {
+      return res.status(403).json({
+        error: 'Playlists are strictly private to each account. Use a Jam Session to share songs live.',
       });
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success || (!parsed.data.username && !parsed.data.userId)) {
-        return res.status(400).json({ error: 'Provide a username to invite.' });
-      }
-
-      const targetUser = aurixDb.state.users.find(
-        (u) =>
-          !u.isSuspended &&
-          ((parsed.data.userId && u.id === parsed.data.userId) ||
-            (parsed.data.username &&
-              u.username.toLowerCase() === parsed.data.username.replace(/^@/, '').toLowerCase()))
-      );
-      if (!targetUser) {
-        return res.status(404).json({ error: 'No AURIX listener matches that username.' });
-      }
-      if (targetUser.id === req.user!.id) {
-        return res.status(400).json({ error: 'You are already the owner of this playlist.' });
-      }
-
-      if (!playlist.isCollaborative) {
-        playlist.isCollaborative = true;
-      }
-
-      await ensureFreshSignedAvatarUrl(targetUser);
-      const sanitizedTarget = aurixDb.sanitizeUser(targetUser);
-      const result = addCollaboratorToPlaylist(playlist, sanitizedTarget);
-      if (result.ok === false) {
-        return res.status(400).json({ error: result.error });
-      }
-
-      aurixDb.addNotification(
-        targetUser.id,
-        'playlist_collab',
-        `Invited to "${playlist.title}"`,
-        `${req.user!.displayName} added you as a collaborator on "${playlist.title}".`
-      );
-      triggerUserPush(targetUser.id, {
-        title: `Playlist invite: ${playlist.title}`,
-        body: `${req.user!.displayName} invited you to collaborate on "${playlist.title}".`,
-        url: playlist.inviteCode ? `/p/${playlist.inviteCode}` : '/?tab=playlists',
-        category: 'playlist_invite',
-      });
-
-      aurixDb.save();
-      broadcastPlaylistSync(playlist);
-      return res.status(201).json({ playlist, collaborator: result.collaborator });
     }
   );
 
@@ -256,17 +201,13 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     (req: AuthedRequest, res) => {
       const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
       if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-      const targetUserId = String(req.params.userId || '').trim();
-      const isSelfLeave = targetUserId === req.user!.id && targetUserId !== playlist.ownerId;
-      if (!canManagePlaylistMetadata(playlist, req.user!.id) && !isSelfLeave) {
-        return res.status(403).json({ error: 'Only the playlist owner can remove collaborators.' });
+      if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+        return res.status(403).json({ error: 'Only the playlist owner can manage this playlist.' });
       }
-      if (targetUserId === playlist.ownerId) {
-        return res.status(400).json({ error: 'The playlist owner cannot be removed.' });
-      }
-      playlist.collaborators = (playlist.collaborators ?? []).filter(
-        (c) => c.userId !== targetUserId
-      );
+      playlist.collaborators = [];
+      playlist.isCollaborative = false;
+      playlist.isPublic = false;
+      playlist.inviteCode = null;
       playlist.revision = (playlist.revision ?? 1) + 1;
       playlist.updatedAt = new Date().toISOString();
       aurixDb.save();
@@ -279,32 +220,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     '/api/playlists/:id/invite-link',
     requireAuth,
     rateLimit(20, 60_000),
-    (req: AuthedRequest, res) => {
-      const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
-      if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-      if (!canManagePlaylistMetadata(playlist, req.user!.id)) {
-        return res.status(403).json({ error: 'Only the playlist owner can manage invite links.' });
-      }
-      const rotate = Boolean(req.body?.rotate);
-      if (!playlist.isCollaborative) {
-        playlist.isCollaborative = true;
-      }
-      if (!playlist.inviteCode || rotate) {
-        let code = generatePlaylistInviteCode();
-        while (aurixDb.state.playlists.some((p) => p.inviteCode === code)) {
-          code = generatePlaylistInviteCode();
-        }
-        playlist.inviteCode = code;
-        playlist.revision = (playlist.revision ?? 1) + 1;
-        playlist.updatedAt = new Date().toISOString();
-        aurixDb.save();
-        broadcastPlaylistSync(playlist);
-      }
-      const origin = resolvePublicOrigin(req);
-      return res.json({
-        inviteCode: playlist.inviteCode,
-        inviteUrl: `${origin}/p/${playlist.inviteCode}`,
-        playlist,
+    (_req: AuthedRequest, res) => {
+      return res.status(403).json({
+        error: 'Playlists are strictly private and cannot generate shareable invite links.',
       });
     }
   );
@@ -316,10 +234,12 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     (req: AuthedRequest, res) => {
       const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
       if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
-      if (!canManagePlaylistMetadata(playlist, req.user!.id)) {
+      if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
         return res.status(403).json({ error: 'Only the playlist owner can revoke invite links.' });
       }
       playlist.inviteCode = null;
+      playlist.isCollaborative = false;
+      playlist.isPublic = false;
       playlist.revision = (playlist.revision ?? 1) + 1;
       playlist.updatedAt = new Date().toISOString();
       aurixDb.save();
@@ -328,50 +248,19 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     }
   );
 
-  // Preview a /p/<code> collaborative playlist invite before joining
-  app.get('/api/playlists/invite/:code', attachOptionalAuth, rateLimit(40, 60_000), (req: AuthedRequest, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    const playlist = aurixDb.state.playlists.find(
-      (p) => p.isCollaborative && p.inviteCode && p.inviteCode.toUpperCase() === code
-    );
-    if (!playlist) {
-      return res.status(404).json({ error: 'This playlist invite link is invalid or has been revoked.' });
-    }
-    return res.json({
-      preview: {
-        id: playlist.id,
-        title: playlist.title,
-        description: playlist.description,
-        ownerName: playlist.ownerName,
-        trackCount: playlist.trackIds.length,
-        collaboratorCount: (playlist.collaborators ?? []).length + 1,
-        coverUrl: playlist.coverUrl,
-      },
-      alreadyMember: req.user ? canViewPlaylist(playlist, req.user.id) && (playlist.ownerId === req.user.id || Boolean(playlist.collaborators?.some((c) => c.userId === req.user!.id))) : false,
+  app.get('/api/playlists/invite/:code', attachOptionalAuth, rateLimit(40, 60_000), (_req: AuthedRequest, res) => {
+    return res.status(403).json({
+      error: 'Playlists are private to each account. Ask your friend for a Jam Room invite code instead.',
     });
   });
 
-  // Join a collaborative playlist via /p/<code>
-  app.post('/api/playlists/join/:code', requireAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
-    const code = String(req.params.code || '').trim().toUpperCase();
-    const playlist = aurixDb.state.playlists.find(
-      (p) => p.isCollaborative && p.inviteCode && p.inviteCode.toUpperCase() === code
-    );
-    if (!playlist) {
-      return res.status(404).json({ error: 'This playlist invite link is invalid or has been revoked.' });
-    }
-    await ensureFreshSignedAvatarUrl(req.user!);
-    const actor = aurixDb.sanitizeUser(req.user!);
-    const result = addCollaboratorToPlaylist(playlist, actor);
-    if (result.ok === false) {
-      return res.status(400).json({ error: result.error });
-    }
-    aurixDb.save();
-    broadcastPlaylistSync(playlist);
-    return res.json({ playlist, joined: result.added });
+  app.post('/api/playlists/join/:code', requireAuth, rateLimit(20, 60_000), (_req: AuthedRequest, res) => {
+    return res.status(403).json({
+      error: 'Playlists are private to each account and cannot be joined by another user.',
+    });
   });
 
-  // Explicit track list update with optimistic revision conflict merging + attribution
+  // Explicit track list update with owner-only enforcement & optimistic revision conflict merging
   app.put(
     '/api/playlists/:id/tracks',
     requireAuth,
@@ -379,6 +268,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
     async (req: AuthedRequest, res) => {
       const playlist = aurixDb.state.playlists.find((p) => p.id === req.params.id);
       if (!playlist) return res.status(404).json({ error: 'Playlist not found.' });
+      if (!isStrictPlaylistOwner(playlist, req.user!.id)) {
+        return res.status(403).json({ error: 'Private playlists can only be edited by their owner.' });
+      }
       const schema = z.object({
         trackIds: z.array(z.string().min(1).max(120)).max(500),
         baseRevision: z.number().int().min(1).optional(),
@@ -389,6 +281,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
       }
       await ensureFreshSignedAvatarUrl(req.user!);
       const actor = aurixDb.sanitizeUser(req.user!);
+      playlist.isPublic = false;
+      playlist.isCollaborative = false;
+      playlist.inviteCode = null;
       const result = applyPlaylistTracksMutation({
         playlist,
         actor,
@@ -775,8 +670,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
         `${req.user!.displayName} × ${friendUser.displayName} Blend`,
       description: `${activeBlend.matchPercent}% taste match.${sharedText}`,
       coverUrl: playable[0]?.coverUrl || '',
-      isPublic: parsedBody.data.isPublic ?? false,
+      isPublic: false,
       isCollaborative: false,
+      inviteCode: null,
       likeCount: 0,
       trackIds,
       revision: 1,
@@ -1013,8 +909,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureRoutesDeps): vo
       title: parsed.data.title,
       description: parsed.data.description || 'Imported from YouTube playlist link.',
       coverUrl: validTracks[0]?.coverUrl || '',
-      isPublic: parsed.data.isPublic ?? req.user!.preferences.publicPlaylistsDefault,
+      isPublic: false,
       isCollaborative: false,
+      inviteCode: null,
       likeCount: 0,
       trackIds: validTracks.map((t) => t.id),
       revision: 1,

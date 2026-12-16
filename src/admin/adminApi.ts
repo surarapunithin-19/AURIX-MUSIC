@@ -439,7 +439,7 @@ export const adminApi = {
   },
 
   refreshTrending(
-    industry: 'all' | 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood' | 'rebelwood',
+    industry: 'all' | 'tollywood' | 'bollywood' | 'kollywood' | 'sandalwood' | 'rebelwood' | 'bhaai' | 'bob',
     options?: { refreshAll?: boolean }
   ) {
     return adminRequest<{ ok: boolean; industry: string; count: number; industries?: string[] }>(

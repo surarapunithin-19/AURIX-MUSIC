@@ -1,34 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  Check,
   Copy,
   Heart,
   Link2,
   Lock,
   Play,
   Plus,
-  RefreshCw,
-  Share2,
   Shuffle,
   Sparkles,
   Trash2,
-  UserMinus,
-  UserPlus,
-  Users,
-  X,
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { aurixApi } from '../services/api';
-import { liveSyncService } from '../services/liveSyncService';
 import { useAurixStore } from '../store/useAurixStore';
 import type { Track } from '../types/aurix';
 import { formatDuration, isPlayableYouTubeTrack, reorderList } from '../utils/audioSync';
-import { buildPlaylistInviteUrl } from '../utils/deepLinkRoutes';
 import { dedupeRecentHistory } from '../utils/tasteEngine';
 import { Artwork } from '../components/common/Artwork';
-import { UserAvatar } from '../components/common/UserAvatar';
 import { CreateAiPlaylistModal } from '../components/music/CreateAiPlaylistModal';
 import { TrackRow } from '../components/music/TrackRow';
 import { ImportPlaylistModal } from '../components/playlists/ImportPlaylistModal';
@@ -39,7 +29,6 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     tracks,
     artists,
     playlists,
-    friends,
     favourites,
     libraryTrackIds,
     likedPlaylists,
@@ -51,7 +40,6 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     openPlaylist,
     openArtist,
     createPlaylist,
-    updatePlaylist,
     applySyncedPlaylist,
     duplicatePlaylist,
     likePlaylist,
@@ -64,32 +52,10 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [isPublic, setIsPublic] = useState(true);
-  const [isCollaborative, setIsCollaborative] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [addingTrackId, setAddingTrackId] = useState('');
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
-
-  // Collaborative playlist controls
-  const [collabPanelOpen, setCollabPanelOpen] = useState(false);
-  const [inviteUsername, setInviteUsername] = useState('');
-  const [invitingUser, setInvitingUser] = useState(false);
-  const [linkBusy, setLinkBusy] = useState(false);
-  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
-
-  const activePlaylistForSync =
-    mode === 'playlists'
-      ? playlists.find((p) => p.id === selectedPlaylistId) || playlists[0] || null
-      : null;
-
-  useEffect(() => {
-    if (!activePlaylistForSync?.id || !user) return;
-    liveSyncService.subscribePlaylist(activePlaylistForSync.id);
-    return () => {
-      liveSyncService.unsubscribePlaylist(activePlaylistForSync.id);
-    };
-  }, [activePlaylistForSync?.id, user]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,8 +68,8 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
       const created = await createPlaylist({
         title: title.trim(),
         description: description.trim(),
-        isPublic,
-        isCollaborative,
+        isPublic: false,
+        isCollaborative: false,
       });
       if (created) {
         setTitle('');
@@ -243,8 +209,10 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     );
   }
 
-  // PLAYLISTS VIEW
-  const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId) || playlists[0] || null;
+  // PLAYLISTS VIEW (strictly owned & private per account)
+  const ownPlaylists = user ? playlists.filter((p) => p.ownerId === user.id) : [];
+  const activePlaylist =
+    ownPlaylists.find((p) => p.id === selectedPlaylistId) || ownPlaylists[0] || null;
   const activeTracks = activePlaylist
     ? activePlaylist.trackIds
         .map((id) => tracks.find((t) => t.id === id))
@@ -252,18 +220,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     : [];
   const totalDurationSec = activeTracks.reduce((sum, t) => sum + t.durationSeconds, 0);
   const isOwner = Boolean(activePlaylist && user && activePlaylist.ownerId === user.id);
-  const isCollaborator = Boolean(
-    activePlaylist &&
-      user &&
-      activePlaylist.isCollaborative &&
-      activePlaylist.collaborators?.some((c) => c.userId === user.id)
-  );
-  const canEditActive = isOwner || isCollaborator;
-  const collaborators = activePlaylist?.collaborators ?? [];
-  const activeInviteUrl =
-    activePlaylist?.inviteCode && typeof window !== 'undefined'
-      ? buildPlaylistInviteUrl(window.location.origin, activePlaylist.inviteCode)
-      : null;
+  const canEditActive = isOwner;
 
   const commitPlaylistTrackMutation = async (nextTrackIds: string[], successToast?: string) => {
     if (!activePlaylist) return;
@@ -274,9 +231,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
         activePlaylist.revision
       );
       applySyncedPlaylist(res.playlist);
-      if (res.conflictMerged) {
-        pushToast('Merged concurrent collaborator edits');
-      } else if (successToast) {
+      if (successToast) {
         pushToast(successToast);
       }
     } catch (err) {
@@ -284,78 +239,34 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
     }
   };
 
-  const handleToggleCollaborative = async () => {
-    if (!activePlaylist || !isOwner) return;
-    try {
-      await updatePlaylist(activePlaylist.id, {
-        isCollaborative: !activePlaylist.isCollaborative,
-      });
-      pushToast(
-        activePlaylist.isCollaborative
-          ? 'Collaborative mode turned off'
-          : 'Playlist is now collaborative'
-      );
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not update playlist', 'error');
-    }
-  };
-
-  const handleInviteByUsername = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activePlaylist || !inviteUsername.trim()) return;
-    setInvitingUser(true);
-    try {
-      const res = await aurixApi.invitePlaylistCollaborator(activePlaylist.id, {
-        username: inviteUsername.trim().replace(/^@/, ''),
-      });
-      applySyncedPlaylist(res.playlist);
-      setInviteUsername('');
-      pushToast(`Invited ${res.collaborator.displayName} to collaborate`);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not invite user', 'error');
-    } finally {
-      setInvitingUser(false);
-    }
-  };
-
-  const handleGenerateInviteLink = async (rotate = false) => {
-    if (!activePlaylist || !isOwner) return;
-    setLinkBusy(true);
-    try {
-      const res = await aurixApi.createPlaylistInviteLink(activePlaylist.id, rotate);
-      applySyncedPlaylist(res.playlist);
-      pushToast(rotate ? 'Invite link rotated' : 'Invite link ready');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not create invite link', 'error');
-    } finally {
-      setLinkBusy(false);
-    }
-  };
-
-  const handleRevokeInviteLink = async () => {
-    if (!activePlaylist || !isOwner) return;
-    setLinkBusy(true);
-    try {
-      const res = await aurixApi.revokePlaylistInviteLink(activePlaylist.id);
-      applySyncedPlaylist(res.playlist);
-      pushToast('Invite link revoked');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not revoke invite link', 'error');
-    } finally {
-      setLinkBusy(false);
-    }
-  };
-
-  const handleRemoveCollaborator = async (targetUserId: string, label: string) => {
-    if (!activePlaylist) return;
-    try {
-      const res = await aurixApi.removePlaylistCollaborator(activePlaylist.id, targetUserId);
-      applySyncedPlaylist(res.playlist);
-      pushToast(targetUserId === user?.id ? 'Left collaborative playlist' : `Removed ${label}`);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not update collaborators', 'error');
-    }
-  };
+  if (!user) {
+    return (
+      <div className="space-y-8 pb-8">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Playlists</h1>
+          <p className="text-sm text-[#A0A0A0] mt-1">
+            All playlists on AURIX are private to your account.
+          </p>
+        </div>
+        <div className="liquid-glass rounded-2xl p-8 text-center space-y-4 max-w-lg">
+          <Lock className="w-7 h-7 text-[#F5F5F5] mx-auto" />
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-[#F5F5F5]">Sign in to view your playlists</h2>
+            <p className="text-xs text-[#A0A0A0]">
+              Your playlists are private to your account. To share songs live with friends, start or join a Jam Room.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            className="min-h-[44px] px-5 py-2.5 rounded-full bg-[#F5F5F5] text-[#080808] text-xs font-semibold hover:bg-white"
+          >
+            Sign In / Create Account
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8 pb-8">
@@ -363,7 +274,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold text-[#F5F5F5]">Playlists</h1>
           <p className="text-sm text-[#A0A0A0] mt-1">
-            Curate private, public, and collaborative collections.
+            Your private collections. Share songs live anytime in a Jam Room.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -399,7 +310,7 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
       {/* Create Playlist Form */}
       {showCreateForm && (
         <form onSubmit={handleCreate} className="liquid-glass rounded-2xl p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-[#F5F5F5]">Create New Playlist</h2>
+          <h2 className="text-sm font-semibold text-[#F5F5F5]">Create New Private Playlist</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="pl-title" className="block text-xs text-[#A0A0A0] mb-1.5">
@@ -430,26 +341,10 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5 text-xs text-[#A0A0A0]">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isPublic}
-                onChange={(e) => setIsPublic(e.target.checked)}
-                className="accent-white"
-              />
-              <span>Public playlist</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isCollaborative}
-                onChange={(e) => setIsCollaborative(e.target.checked)}
-                className="accent-white"
-              />
-              <span>Collaborative (friends can add tracks)</span>
-            </label>
-          </div>
+          <p className="flex items-center gap-1.5 text-xs text-[#8E8E98]">
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span>Private to your account — only you can view or edit this playlist.</span>
+          </p>
 
           {formError && <p className="text-xs text-[#F5F5F5]">{formError}</p>}
 
@@ -474,27 +369,32 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
       {/* Split Layout: Playlist List + Active Playlist Details */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-4 space-y-2">
-          {playlists.map((pl) => (
-            <button
-              key={pl.id}
-              type="button"
-              onClick={() => openPlaylist(pl.id)}
-              className={`w-full flex items-center gap-3 p-3 rounded-2xl border text-left transition-colors ${
-                activePlaylist?.id === pl.id
-                  ? 'bg-[#171717] border-white/20'
-                  : 'bg-[#111111] border-white/10 hover:bg-[#171717]'
-              }`}
-            >
-              <Artwork src={pl.coverUrl} alt={pl.title} className="w-12 h-12" rounded="lg" />
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium text-[#F5F5F5] truncate">{pl.title}</p>
-                <p className="text-xs text-[#666666] truncate">
-                  {pl.ownerName} · {pl.trackIds.length} tracks
-                  {!pl.isPublic ? ' · Private' : ''}
-                </p>
-              </div>
-            </button>
-          ))}
+          {ownPlaylists.length === 0 ? (
+            <div className="p-5 rounded-2xl bg-[#111111] border border-white/10 text-xs text-[#A0A0A0]">
+              You have no playlists yet. Create one above to get started.
+            </div>
+          ) : (
+            ownPlaylists.map((pl) => (
+              <button
+                key={pl.id}
+                type="button"
+                onClick={() => openPlaylist(pl.id)}
+                className={`w-full flex items-center gap-3 p-3 rounded-2xl border text-left transition-colors ${
+                  activePlaylist?.id === pl.id
+                    ? 'bg-[#171717] border-white/20'
+                    : 'bg-[#111111] border-white/10 hover:bg-[#171717]'
+                }`}
+              >
+                <Artwork src={pl.coverUrl} alt={pl.title} className="w-12 h-12" rounded="lg" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-[#F5F5F5] truncate">{pl.title}</p>
+                  <p className="text-xs text-[#666666] truncate">
+                    {pl.trackIds.length} tracks · Private
+                  </p>
+                </div>
+              </button>
+            ))
+          )}
         </div>
 
         <div className="lg:col-span-8">
@@ -508,13 +408,12 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
                   rounded="2xl"
                 />
                 <div className="min-w-0 flex-1">
-                  <p className="text-xs text-[#666666] flex items-center gap-1.5">
-                    {!activePlaylist.isPublic && <Lock className="w-3 h-3" />}
-                    {activePlaylist.isCollaborative && <Users className="w-3 h-3" />}
-                    <span>
-                      {activePlaylist.isPublic ? 'Public Playlist' : 'Private Playlist'}
-                      {activePlaylist.isCollaborative ? ' · Collaborative' : ''}
-                    </span>
+                  <p
+                    data-testid="playlist-privacy-badge"
+                    className="text-xs text-[#A0A0AA] flex items-center gap-1.5"
+                  >
+                    <Lock className="w-3 h-3" />
+                    <span>Private Playlist</span>
                   </p>
                   <h2 className="text-2xl font-semibold text-[#F5F5F5] mt-1">
                     {activePlaylist.title}
@@ -573,259 +472,20 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
                       <Copy className="w-3.5 h-3.5" />
                       <span>Duplicate</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(
-                            `${window.location.origin}/?playlist=${activePlaylist.id}`
-                          );
-                          pushToast('Playlist share link copied');
-                        } catch {
-                          pushToast('Share link ready');
-                        }
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>Share</span>
-                    </button>
                     {isOwner && (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="toggle-collaborative-btn"
-                          onClick={() => void handleToggleCollaborative()}
-                          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs transition-colors ${
-                            activePlaylist.isCollaborative
-                              ? 'bg-white/15 border-white/30 text-[#F5F5F5]'
-                              : 'bg-[#171717] border-white/10 text-[#A0A0A0] hover:text-[#F5F5F5]'
-                          }`}
-                        >
-                          <Users className="w-3.5 h-3.5" />
-                          <span>
-                            {activePlaylist.isCollaborative ? 'Collaborative: On' : 'Make Collaborative'}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="manage-collaborators-btn"
-                          onClick={() => setCollabPanelOpen((v) => !v)}
-                          className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#F5F5F5] hover:bg-[#202020]"
-                        >
-                          <Link2 className="w-3.5 h-3.5 text-[#FFB347]" />
-                          <span>Invite ({collaborators.length}/20)</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void deletePlaylist(activePlaylist.id)}
-                          aria-label={`Delete playlist ${activePlaylist.title}`}
-                          className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
-                        </button>
-                      </>
-                    )}
-                    {isCollaborator && !isOwner && user && (
                       <button
                         type="button"
-                        onClick={() => void handleRemoveCollaborator(user.id, 'yourself')}
-                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-rose-300"
+                        onClick={() => void deletePlaylist(activePlaylist.id)}
+                        aria-label={`Delete playlist ${activePlaylist.title}`}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#171717] border border-white/10 text-xs text-[#A0A0A0] hover:text-[#F5F5F5]"
                       >
-                        <UserMinus className="w-3.5 h-3.5" />
-                        <span>Leave</span>
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
                       </button>
                     )}
                   </div>
                 </div>
               </div>
-
-              {/* Collaborative Playlist Management Panel (Owner & Members) */}
-              {(collabPanelOpen || activePlaylist.isCollaborative) && (
-                <div
-                  data-testid="collaborative-panel"
-                  className="liquid-glass rounded-[22px] p-4 space-y-4 border border-white/15"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Users className="w-4 h-4 text-[#FFB347]" />
-                      <h3 className="text-xs font-semibold uppercase tracking-[0.12em] text-[#F5F5F7]">
-                        Collaborators ({collaborators.length + 1} / 20)
-                      </h3>
-                    </div>
-                    <span className="text-[11px] font-mono-tabular text-[#9A9AA6]">
-                      {activePlaylist.trackIds.length} / 500 tracks
-                    </span>
-                  </div>
-
-                  {/* Collaborator pills */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 text-xs text-[#F5F5F7]">
-                      <span>{activePlaylist.ownerName}</span>
-                      <span className="text-[10px] text-[#FFB347]">Owner</span>
-                    </span>
-                    {collaborators.map((c) => (
-                      <span
-                        key={c.userId}
-                        className="inline-flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-full bg-white/[0.08] border border-white/12 text-xs text-[#E5E5EC]"
-                      >
-                        <UserAvatar
-                          avatarUrl={c.avatarUrl}
-                          avatarId={c.avatarId}
-                          displayName={c.displayName}
-                          username={c.username}
-                          className="w-5 h-5"
-                          textClassName="text-[9px]"
-                        />
-                        <span>{c.displayName}</span>
-                        {isOwner && (
-                          <button
-                            type="button"
-                            aria-label={`Remove ${c.displayName}`}
-                            onClick={() => void handleRemoveCollaborator(c.userId, c.displayName)}
-                            className="ml-0.5 text-[#A0A0AA] hover:text-rose-300"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        )}
-                      </span>
-                    ))}
-                  </div>
-
-                  {/* Owner-only invite controls */}
-                  {isOwner && (
-                    <div className="space-y-3 pt-2 border-t border-white/10">
-                      <form onSubmit={(e) => void handleInviteByUsername(e)} className="flex gap-2">
-                        <input
-                          type="text"
-                          value={inviteUsername}
-                          onChange={(e) => setInviteUsername(e.target.value)}
-                          placeholder="Invite friend by @username…"
-                          aria-label="Invite collaborator by username"
-                          className="flex-1 min-w-0 min-h-[40px] rounded-xl bg-white/[0.06] border border-white/15 px-3 py-1.5 text-xs text-[#F5F5F7] placeholder:text-[#8E8E98] focus:outline-none focus:border-white/35"
-                        />
-                        <button
-                          type="submit"
-                          disabled={invitingUser || !inviteUsername.trim()}
-                          className="glass-tap min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white disabled:opacity-40 shrink-0"
-                        >
-                          <UserPlus className="w-3.5 h-3.5" />
-                          <span>{invitingUser ? 'Inviting…' : 'Invite'}</span>
-                        </button>
-                      </form>
-
-                      {friends.filter((f) => !collaborators.some((c) => c.userId === f.id)).length >
-                        0 && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] text-[#8E8E98]">Quick invite:</span>
-                          {friends
-                            .filter((f) => !collaborators.some((c) => c.userId === f.id))
-                            .slice(0, 6)
-                            .map((f) => (
-                              <button
-                                key={f.id}
-                                type="button"
-                                onClick={async () => {
-                                  try {
-                                    const res = await aurixApi.invitePlaylistCollaborator(
-                                      activePlaylist.id,
-                                      { userId: f.id }
-                                    );
-                                    applySyncedPlaylist(res.playlist);
-                                    pushToast(`Invited ${f.displayName}`);
-                                  } catch (err) {
-                                    pushToast(
-                                      err instanceof Error ? err.message : 'Invite failed',
-                                      'error'
-                                    );
-                                  }
-                                }}
-                                className="px-2.5 py-1 rounded-full bg-white/[0.08] border border-white/12 text-[11px] text-[#D8D8E2] hover:text-white"
-                              >
-                                + {f.displayName}
-                              </button>
-                            ))}
-                        </div>
-                      )}
-
-                      {/* Revocable /p/<code> invite link */}
-                      <div className="space-y-2 pt-2 border-t border-white/10">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs text-[#C8C8D2]">
-                            Revocable invite link (/p/code)
-                          </span>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {!activeInviteUrl ? (
-                              <button
-                                type="button"
-                                disabled={linkBusy}
-                                data-testid="create-playlist-invite-link-btn"
-                                onClick={() => void handleGenerateInviteLink(false)}
-                                className="glass-tap min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white disabled:opacity-45"
-                              >
-                                <Link2 className="w-3.5 h-3.5" />
-                                <span>Create invite link</span>
-                              </button>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={linkBusy}
-                                  onClick={async () => {
-                                    try {
-                                      await navigator.clipboard.writeText(activeInviteUrl);
-                                      setCopiedInviteLink(true);
-                                      pushToast('Collaborative invite link copied');
-                                      window.setTimeout(() => setCopiedInviteLink(false), 1800);
-                                    } catch {
-                                      pushToast(activeInviteUrl);
-                                    }
-                                  }}
-                                  className="glass-tap min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F5F5F7] text-[#08080A] text-xs font-semibold hover:bg-white"
-                                >
-                                  {copiedInviteLink ? (
-                                    <Check className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <Copy className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>{copiedInviteLink ? 'Copied' : 'Copy link'}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={linkBusy}
-                                  onClick={() => void handleGenerateInviteLink(true)}
-                                  className="glass-tap min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-glass-pill text-xs text-[#D8D8E2] hover:text-white"
-                                >
-                                  <RefreshCw className="w-3 h-3" />
-                                  <span>Rotate</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={linkBusy}
-                                  onClick={() => void handleRevokeInviteLink()}
-                                  className="glass-tap min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-full liquid-glass-pill text-xs text-rose-300 hover:bg-rose-500/20"
-                                >
-                                  <X className="w-3 h-3" />
-                                  <span>Revoke</span>
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        {activeInviteUrl && (
-                          <p
-                            data-testid="playlist-invite-url"
-                            className="text-[11px] font-mono-tabular text-[#FFB347] bg-black/30 border border-white/10 rounded-xl px-3 py-2 truncate"
-                          >
-                            {activeInviteUrl}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
 
               {/* Add Track Control */}
               {canEditActive && (
@@ -897,28 +557,12 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
                     This playlist has no tracks yet.
                   </p>
                 ) : (
-                  activeTracks.map((track, idx) => {
-                    const attr = activePlaylist.trackAttribution?.[track.id];
-                    return (
-                      <div key={track.id} className="flex items-center gap-2">
-                        <div className="flex-1 min-w-0">
-                          <TrackRow track={track} index={idx} queueContext={activeTracks} />
-                        </div>
-                        {activePlaylist.isCollaborative && attr && (
-                          <div
-                            title={`Added by ${attr.addedByName}`}
-                            className="shrink-0 flex items-center gap-1 pr-1"
-                          >
-                            <UserAvatar
-                              avatarUrl={attr.addedByAvatarUrl}
-                              avatarId={attr.addedByAvatarId}
-                              displayName={attr.addedByName}
-                              className="w-6 h-6 ring-1 ring-white/20"
-                              textClassName="text-[9px]"
-                            />
-                          </div>
-                        )}
-                        {canEditActive && (
+                  activeTracks.map((track, idx) => (
+                    <div key={track.id} className="flex items-center gap-2">
+                      <div className="flex-1 min-w-0">
+                        <TrackRow track={track} index={idx} queueContext={activeTracks} />
+                      </div>
+                      {canEditActive && (
                           <div className="flex items-center gap-1 pr-2 shrink-0">
                             <button
                               type="button"
@@ -960,9 +604,8 @@ export const LibraryPlaylistsPage: React.FC<{ mode: 'library' | 'playlists' }> =
                             </button>
                           </div>
                         )}
-                      </div>
-                    );
-                  })
+                    </div>
+                  ))
                 )}
               </div>
             </div>

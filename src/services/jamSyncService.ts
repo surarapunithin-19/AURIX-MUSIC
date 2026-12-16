@@ -2,6 +2,7 @@ import type { JamFloatingReaction, JamRoom, Track } from '../types/aurix';
 import { computeExpectedJamPosition, shouldCorrectJamDrift } from '../utils/audioSync';
 import { resolveJamWebSocketUrl } from '../utils/endpoints';
 import { audioPlayerService } from './audioPlayerService';
+import { getAuthToken } from './api';
 
 export type JamConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
@@ -30,6 +31,7 @@ class JamSyncService {
 
   private activeJoinParams: {
     roomId: string;
+    roomCode?: string;
     userId: string;
     displayName: string;
     username: string;
@@ -87,6 +89,7 @@ class JamSyncService {
 
   public connectToRoom(params: {
     roomId: string;
+    roomCode?: string;
     userId: string;
     displayName: string;
     username: string;
@@ -128,8 +131,16 @@ class JamSyncService {
 
     socket.onopen = () => {
       this.patch({ status: 'connected', lastError: null });
+      const token = getAuthToken();
+      if (token) {
+        this.send({ type: 'jam:auth', token });
+      }
       if (this.activeJoinParams) {
-        this.send({ type: 'jam:join', ...this.activeJoinParams });
+        this.send({
+          type: 'jam:join',
+          ...this.activeJoinParams,
+          ...(token ? { token } : {}),
+        });
       }
       this.send({ type: 'jam:ping', clientTimeMs: Date.now() });
 
@@ -176,14 +187,24 @@ class JamSyncService {
           this.patch({
             room: null,
             status: 'disconnected',
-            lastError: 'The host ended this Jam Room.',
+            lastError:
+              typeof msg.reason === 'string' && msg.reason.trim()
+                ? msg.reason
+                : 'The host ended this Jam Room.',
           });
           this.clearTimers();
           return;
         }
 
         if (type === 'jam:error') {
-          this.patch({ lastError: String(msg.error || 'Jam Room error') });
+          const errText = String(msg.error || 'Jam Room error');
+          if (/sign in|not authorized|removed from this jam|invite code/i.test(errText)) {
+            this.activeJoinParams = null;
+            this.clearTimers();
+            this.patch({ room: null, status: 'disconnected', lastError: errText });
+            return;
+          }
+          this.patch({ lastError: errText });
         }
       } catch {
         // Ignore malformed packets
